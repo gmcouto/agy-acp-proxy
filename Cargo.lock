@@ -240,8 +240,10 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "sysinfo",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tower",
  "tracing",
 ]

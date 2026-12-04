@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use agy_proxy_core::{DaemonSettings, DaemonSettingsPatch, IpcClientRole, IpcRequest, IpcResponse};
+use agy_proxy_core::{
+    DaemonSettings, DaemonSettingsPatch, IpcClientRole, IpcRequest, IpcResponse, WebUiBindMode,
+};
 use agy_proxy_ipc::RuntimePaths;
 use agy_proxy_storage::ReadOnlyStorage;
 
@@ -81,6 +83,15 @@ async fn handle_set(data_dir: &Path, key: &str, value: &str, json: bool) -> anyh
         println!("{}", serde_json::to_string_pretty(&updated)?);
     } else {
         println!("Updated setting '{key}'.");
+        if matches!(
+            key.trim().to_ascii_lowercase().replace('_', "-").as_str(),
+            "web-ui-host" | "web-ui-bind"
+        ) {
+            println!(
+                "Note: run `agy-acp-proxy ui --host {}` (or restart the daemon) to apply to the running Web UI.",
+                updated.web_ui_host
+            );
+        }
         print_human_settings(&updated);
     }
     Ok(())
@@ -158,6 +169,10 @@ pub fn parse_config_set_patch(key: &str, value: &str) -> anyhow::Result<DaemonSe
             }
             patch.hot_tier_size = Some(parsed);
         }
+        "web-ui-host" | "web-ui-bind" => {
+            let parsed = WebUiBindMode::parse(trimmed_val).map_err(anyhow::Error::msg)?;
+            patch.web_ui_host = Some(parsed.as_canonical_str());
+        }
         "web-ui-port" => {
             let parsed = trimmed_val
                 .parse::<u16>()
@@ -179,7 +194,7 @@ pub fn parse_config_set_patch(key: &str, value: &str) -> anyhow::Result<DaemonSe
         }
         other => {
             anyhow::bail!(
-                "unknown config key '{other}'; supported keys: shared-dir, t3-profile, agy-bin, probe-concurrency, max-concurrent-sessions, proactive-switch-threshold, idle-evict-secs, max-failovers, hot-tier-size, web-ui-port, custom-models"
+                "unknown config key '{other}'; supported keys: shared-dir, t3-profile, agy-bin, probe-concurrency, max-concurrent-sessions, proactive-switch-threshold, idle-evict-secs, max-failovers, hot-tier-size, web-ui-host, web-ui-port, custom-models"
             );
         }
     }
@@ -208,6 +223,7 @@ fn print_human_settings(settings: &DaemonSettings) {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "none".to_owned())
     );
+    println!("web-ui-host:                 {}", settings.web_ui_host);
     println!("web-ui-port:                 {}", settings.web_ui_port);
     println!(
         "probe-concurrency:           {}",
@@ -320,6 +336,36 @@ mod tests {
             Some(4)
         );
         assert!(parse_config_set_patch("hot-tier-size", "0").is_err());
+
+        assert_eq!(
+            parse_config_set_patch("web-ui-host", "tailscale")
+                .expect("web-ui-host tailscale")
+                .web_ui_host
+                .as_deref(),
+            Some("tailscale")
+        );
+        assert_eq!(
+            parse_config_set_patch("web-ui-bind", "0.0.0.0")
+                .expect("web-ui-bind 0.0.0.0")
+                .web_ui_host
+                .as_deref(),
+            Some("0.0.0.0")
+        );
+        assert_eq!(
+            parse_config_set_patch("web-ui-host", "auto")
+                .expect("web-ui-host auto")
+                .web_ui_host
+                .as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            parse_config_set_patch("web-ui-host", "localhost")
+                .expect("web-ui-host localhost")
+                .web_ui_host
+                .as_deref(),
+            Some("127.0.0.1")
+        );
+        assert!(parse_config_set_patch("web-ui-host", "not-an-ip.example").is_err());
 
         assert_eq!(
             parse_config_set_patch("web-ui-port", "4545")

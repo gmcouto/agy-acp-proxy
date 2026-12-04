@@ -32,6 +32,36 @@ pub const CSP_HEADER_VALUE: &str = "default-src 'self'; frame-ancestors 'none'";
 
 const SEC_FETCH_SITE_HEADER: &str = "sec-fetch-site";
 
+/// Host/Origin validation policy enforced by [`security_middleware`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostPolicy {
+    /// Strict allowlist of lowercase hostnames/IPs without port (e.g. `127.0.0.1`, `localhost`,
+    /// `100.99.24.73`, `[::1]`, `node.tail1234.ts.net`). Provides DNS rebinding protection.
+    Allowlist(Vec<String>),
+    /// Wildcard bind (`0.0.0.0` or `::`): allows any syntactically valid host on the exact bound
+    /// port, and requires mutating `Origin` headers (when present) to match `http://<Host>`.
+    AnyHostOnBoundPort,
+}
+
+impl HostPolicy {
+    /// Default strict loopback allowlist (`127.0.0.1` and `localhost`).
+    pub fn loopback() -> Self {
+        Self::Allowlist(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
+    }
+
+    /// Strict allowlist normalized to lowercase unique entries.
+    pub fn allowlist(hosts: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let mut normalized = Vec::new();
+        for host in hosts {
+            let entry = host.into().trim().to_ascii_lowercase();
+            if !entry.is_empty() && !normalized.contains(&entry) {
+                normalized.push(entry);
+            }
+        }
+        Self::Allowlist(normalized)
+    }
+}
+
 /// Runtime security configuration enforced on every incoming HTTP request.
 ///
 /// Custom [`fmt::Debug`] implementation redacts the bearer token and derived HMAC secrets.
@@ -39,14 +69,25 @@ const SEC_FETCH_SITE_HEADER: &str = "sec-fetch-site";
 pub struct SecurityConfig {
     bound_port: u16,
     expected_port_str: String,
+    host_policy: HostPolicy,
     auth_token: String,
     csrf_hmac_lower: String,
     csrf_hmac_upper: String,
 }
 
 impl SecurityConfig {
-    /// Constructs a [`SecurityConfig`] bound to `bound_port` and guarded by `auth_token`.
+    /// Constructs a [`SecurityConfig`] bound to `bound_port` with the default loopback-only
+    /// `Host` allowlist (`127.0.0.1` and `localhost`) and guarded by `auth_token`.
     pub fn new(bound_port: u16, auth_token: impl Into<String>) -> Result<Self, WebUiError> {
+        Self::with_host_policy(bound_port, auth_token, HostPolicy::loopback())
+    }
+
+    /// Constructs a [`SecurityConfig`] with an explicit [`HostPolicy`] for `bound_port`.
+    pub fn with_host_policy(
+        bound_port: u16,
+        auth_token: impl Into<String>,
+        host_policy: HostPolicy,
+    ) -> Result<Self, WebUiError> {
         let auth_token = auth_token.into();
         if auth_token.is_empty() || auth_token.chars().any(char::is_control) {
             return Err(WebUiError::InvalidAuthToken);
@@ -58,15 +99,21 @@ impl SecurityConfig {
         Ok(Self {
             bound_port,
             expected_port_str: bound_port.to_string(),
+            host_policy,
             auth_token,
             csrf_hmac_lower,
             csrf_hmac_upper,
         })
     }
 
-    /// Returns the actual bound loopback TCP port.
+    /// Returns the actual bound TCP port.
     pub fn bound_port(&self) -> u16 {
         self.bound_port
+    }
+
+    /// Returns the active [`HostPolicy`].
+    pub fn host_policy(&self) -> &HostPolicy {
+        &self.host_policy
     }
 }
 
@@ -74,6 +121,7 @@ impl fmt::Debug for SecurityConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecurityConfig")
             .field("bound_port", &self.bound_port)
+            .field("host_policy", &self.host_policy)
             .field("auth_token", &"[REDACTED]")
             .field("csrf_hmac_lower", &"[REDACTED]")
             .finish()
@@ -103,9 +151,10 @@ pub async fn security_middleware(
     let path = req.uri().path().to_owned();
     let is_api = is_api_path(&path);
 
-    if let Err(err_resp) = validate_request_host(&req, &config) {
-        return finalize_error_response(err_resp, is_api);
-    }
+    let request_host = match validate_request_host(&req, &config) {
+        Ok(host) => host,
+        Err(err_resp) => return finalize_error_response(err_resp, is_api),
+    };
 
     if !is_safe_uri_path(&path) {
         return finalize_error_response(
@@ -120,7 +169,7 @@ pub async fn security_middleware(
         }
 
         if is_mutating_method(req.method()) {
-            match validate_mutation_and_buffer_body(req, &config).await {
+            match validate_mutation_and_buffer_body(req, &config, &request_host).await {
                 Ok(rebuilt_req) => rebuilt_req,
                 Err(err_resp) => return finalize_error_response(err_resp, true),
             }
@@ -170,9 +219,30 @@ fn is_safe_uri_path(path: &str) -> bool {
     true
 }
 
-fn is_allowed_host_value(raw: &str, expected_port_str: &str) -> bool {
+fn is_valid_host_syntax(host: &str) -> bool {
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    if let Some(ipv6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ipv6.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host.contains('[') || host.contains(']') || host.contains(':') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn is_allowed_host_value(raw: &str, config: &SecurityConfig) -> bool {
     if raw.is_empty()
-        || raw.chars().any(char::is_whitespace)
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
         || raw.contains('/')
         || raw.contains('@')
         || raw.contains('\\')
@@ -182,15 +252,20 @@ fn is_allowed_host_value(raw: &str, expected_port_str: &str) -> bool {
     let Some((host, port)) = raw.rsplit_once(':') else {
         return false;
     };
-    if port != expected_port_str {
+    if port != config.expected_port_str {
         return false;
     }
-    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+    match &config.host_policy {
+        HostPolicy::Allowlist(allowed) => allowed
+            .iter()
+            .any(|candidate| host.eq_ignore_ascii_case(candidate)),
+        HostPolicy::AnyHostOnBoundPort => is_valid_host_syntax(host),
+    }
 }
 
-fn validate_request_host(req: &Request<Body>, config: &SecurityConfig) -> Result<(), Response> {
+fn validate_request_host(req: &Request<Body>, config: &SecurityConfig) -> Result<String, Response> {
     if let Some(authority) = req.uri().authority()
-        && !is_allowed_host_value(authority.as_str(), &config.expected_port_str)
+        && !is_allowed_host_value(authority.as_str(), config)
     {
         return Err(ApiError::forbidden("forbidden request URI authority").into_response());
     }
@@ -206,11 +281,18 @@ fn validate_request_host(req: &Request<Body>, config: &SecurityConfig) -> Result
     let Ok(host_str) = host_val.to_str() else {
         return Err(ApiError::forbidden("invalid Host header encoding").into_response());
     };
-    if !is_allowed_host_value(host_str, &config.expected_port_str) {
+    if !is_allowed_host_value(host_str, config) {
         return Err(ApiError::forbidden("forbidden Host header").into_response());
     }
+    if let Some(authority) = req.uri().authority()
+        && !authority.as_str().eq_ignore_ascii_case(host_str)
+    {
+        return Err(
+            ApiError::forbidden("request URI authority does not match Host header").into_response(),
+        );
+    }
 
-    Ok(())
+    Ok(host_str.to_owned())
 }
 
 fn validate_bearer_auth(headers: &HeaderMap, config: &SecurityConfig) -> Result<(), Response> {
@@ -249,8 +331,9 @@ fn unauthorized_response() -> Response {
 async fn validate_mutation_and_buffer_body(
     req: Request<Body>,
     config: &SecurityConfig,
+    request_host: &str,
 ) -> Result<Request<Body>, Response> {
-    validate_origin_header(req.headers(), config)?;
+    validate_origin_header(req.headers(), config, request_host)?;
     validate_sec_fetch_site_header(req.headers())?;
     validate_csrf_header(req.headers(), config)?;
 
@@ -271,7 +354,11 @@ async fn validate_mutation_and_buffer_body(
     Ok(Request::from_parts(parts, Body::from(bytes)))
 }
 
-fn validate_origin_header(headers: &HeaderMap, config: &SecurityConfig) -> Result<(), Response> {
+fn validate_origin_header(
+    headers: &HeaderMap,
+    config: &SecurityConfig,
+    request_host: &str,
+) -> Result<(), Response> {
     let mut origin_iter = headers.get_all(ORIGIN).iter();
     let Some(origin_val) = origin_iter.next() else {
         return Ok(());
@@ -285,7 +372,7 @@ fn validate_origin_header(headers: &HeaderMap, config: &SecurityConfig) -> Resul
     let Some(host_port) = origin_str.strip_prefix("http://") else {
         return Err(ApiError::forbidden("forbidden Origin scheme").into_response());
     };
-    if !is_allowed_host_value(host_port, &config.expected_port_str) {
+    if !host_port.eq_ignore_ascii_case(request_host) || !is_allowed_host_value(host_port, config) {
         return Err(ApiError::forbidden("forbidden Origin header").into_response());
     }
     Ok(())

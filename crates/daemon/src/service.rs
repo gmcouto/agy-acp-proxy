@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use agy_proxy_core::{
     APP_NAME, ControlPlane, DaemonDiscoveryInfo, IPC_PROTOCOL_VERSION, PROXY_BINARY_VERSION,
-    tmp_root,
+    WebUiBindMode, tmp_root,
 };
 use agy_proxy_ipc::{DaemonLockGuard, IpcServer, RuntimePaths, generate_auth_token};
 use agy_proxy_quota::SchedulerConfig;
@@ -26,7 +26,7 @@ use crate::control::prune_missing_sessions_from_disk;
 use crate::error::{DaemonError, DaemonResult};
 use crate::flows::{cancel_all_active_flows, sync_drop_in_sentinel};
 use crate::ipc_handler::DaemonIpcHandler;
-use crate::state::{DaemonState, DaemonStateInit};
+use crate::state::{ActiveWebUi, DaemonState, DaemonStateInit, spawn_web_ui_task};
 
 const DEFAULT_LEASE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_SCHEDULER_TICK_INTERVAL: Duration = Duration::from_secs(5);
@@ -37,11 +37,14 @@ const SHUTDOWN_SUBTASK_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct DaemonConfig {
     /// Root proxy data directory (`AGY_ACP_PROXY_DATA_DIR`, sidecar, or OS default).
     pub data_dir: PathBuf,
-    /// Optional override for the embedded Web UI loopback TCP port (`0` selects ephemeral port).
+    /// Optional override for the embedded Web UI bind host (`127.0.0.1`, `tailscale`, `auto`,
+    /// `0.0.0.0`, or an IP address). Defaults to `DaemonSettings.web_ui_host` (`127.0.0.1`).
+    pub web_ui_host_override: Option<String>,
+    /// Optional override for the embedded Web UI TCP port (`0` selects ephemeral port).
     pub web_ui_port_override: Option<u16>,
     /// Allow falling back to port `0` if `preferred_port` is already in use.
     pub allow_web_ui_port_fallback: bool,
-    /// Whether to start the embedded loopback Web UI server.
+    /// Whether to start the embedded Web UI server.
     pub enable_web_ui: bool,
     /// Whether to start the background tiered quota scheduler loop.
     pub enable_quota_scheduler: bool,
@@ -65,6 +68,7 @@ impl DaemonConfig {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
+            web_ui_host_override: None,
             web_ui_port_override: None,
             allow_web_ui_port_fallback: true,
             enable_web_ui: true,
@@ -174,6 +178,8 @@ impl DaemonService {
             base_env,
             lease_drain_timeout: config.lease_drain_timeout,
             scheduler_tick_interval: config.scheduler_tick_interval,
+            enable_web_ui: config.enable_web_ui,
+            allow_web_ui_port_fallback: config.allow_web_ui_port_fallback,
         });
 
         // Prune stale session DB references, backfill cached metadata without spawning agy,
@@ -195,6 +201,11 @@ impl DaemonService {
 
         let (web_server, web_ui_url) = if config.enable_web_ui {
             let preferred_port = config.web_ui_port_override.unwrap_or(settings.web_ui_port);
+            let raw_host = config
+                .web_ui_host_override
+                .as_deref()
+                .unwrap_or(&settings.web_ui_host);
+            let bind_mode = WebUiBindMode::parse(raw_host).map_err(DaemonError::InvalidInput)?;
             let control_plane: Arc<dyn ControlPlane> = Arc::clone(&state) as Arc<dyn ControlPlane>;
             let server = WebUiServer::bind(
                 control_plane,
@@ -202,7 +213,8 @@ impl DaemonService {
                     preferred_port,
                     config.allow_web_ui_port_fallback,
                     auth_token.clone(),
-                ),
+                )
+                .with_bind_mode(bind_mode),
             )
             .await?;
             let url = server.base_url();
@@ -235,14 +247,26 @@ impl DaemonService {
             None
         };
 
-        let web_handle = web_server.map(|server| {
-            let web_shutdown = shutdown_token.clone();
-            tokio::spawn(async move {
-                server
-                    .serve_with_shutdown(async move { web_shutdown.cancelled().await })
-                    .await
-            })
-        });
+        {
+            let mut web_mgr = state.web_ui.lock().await;
+            web_mgr.discovery = Some(discovery.clone());
+            if let Some(server) = web_server {
+                let bind_mode = server.bind_mode().clone();
+                let bound_port = server.bound_port();
+                let bound_addrs = server.bound_addrs().to_vec();
+                let url = server.base_url();
+                let stop_token = shutdown_token.child_token();
+                let task = spawn_web_ui_task(server, stop_token.clone());
+                web_mgr.active = Some(ActiveWebUi {
+                    bind_mode,
+                    bound_port,
+                    bound_addrs,
+                    web_ui_url: url,
+                    stop_token,
+                    task,
+                });
+            }
+        }
 
         let ipc_handler = Arc::new(DaemonIpcHandler::new(Arc::clone(&state)));
         let ipc_shutdown = shutdown_token.clone();
@@ -258,7 +282,6 @@ impl DaemonService {
             lock_guard,
             shutdown_token: shutdown_token.clone(),
             scheduler_handle,
-            web_handle,
             ipc_handle,
         }));
 
@@ -301,7 +324,6 @@ struct CoordinatorArgs {
     lock_guard: DaemonLockGuard,
     shutdown_token: CancellationToken,
     scheduler_handle: Option<JoinHandle<()>>,
-    web_handle: Option<JoinHandle<Result<(), agy_proxy_web_ui::WebUiError>>>,
     ipc_handle: JoinHandle<Result<(), agy_proxy_ipc::IpcError>>,
 }
 
@@ -320,17 +342,6 @@ async fn run_daemon_coordinator(mut args: CoordinatorArgs) -> DaemonResult<()> {
             }
             args.shutdown_token.cancel();
         }
-        web_res = await_optional_join(&mut args.web_handle) => {
-            if !args.shutdown_token.is_cancelled() {
-                match web_res {
-                    Some(Ok(Ok(()))) => {}
-                    Some(Ok(Err(err))) => fatal_error = Some(DaemonError::WebUi(err)),
-                    Some(Err(err)) => fatal_error = Some(DaemonError::Internal(format!("Web UI server task panicked: {err}"))),
-                    None => {}
-                }
-            }
-            args.shutdown_token.cancel();
-        }
     }
 
     // Cancel any active `--login` flows and stop the background scheduler cleanly.
@@ -342,11 +353,7 @@ async fn run_daemon_coordinator(mut args: CoordinatorArgs) -> DaemonResult<()> {
     if !args.ipc_handle.is_finished() {
         await_with_timeout(args.ipc_handle, SHUTDOWN_SUBTASK_TIMEOUT, "IPC server").await;
     }
-    if let Some(web) = args.web_handle
-        && !web.is_finished()
-    {
-        await_with_timeout(web, SHUTDOWN_SUBTASK_TIMEOUT, "Web UI server").await;
-    }
+    args.state.shutdown_web_ui(SHUTDOWN_SUBTASK_TIMEOUT).await;
 
     if let Err(err) = args.state.storage.flush().await {
         tracing::warn!(error = %err, "failed to flush SQLite storage on daemon shutdown");
@@ -360,15 +367,6 @@ async fn run_daemon_coordinator(mut args: CoordinatorArgs) -> DaemonResult<()> {
     match fatal_error {
         Some(err) => Err(err),
         None => Ok(()),
-    }
-}
-
-async fn await_optional_join<T>(
-    handle: &mut Option<JoinHandle<T>>,
-) -> Option<Result<T, tokio::task::JoinError>> {
-    match handle.as_mut() {
-        Some(h) => Some(h.await),
-        None => std::future::pending().await,
     }
 }
 

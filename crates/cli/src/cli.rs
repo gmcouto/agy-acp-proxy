@@ -55,9 +55,19 @@ pub struct AcpArgs {
 /// Arguments accepted by `agy-acp-proxy daemon [start|status|stop]`.
 #[derive(Debug, Args)]
 pub struct DaemonArgs {
-    /// Preferred loopback TCP port for the embedded Web UI (`--port <port>`).
+    /// Preferred TCP port for the embedded Web UI (`--port <port>`).
     #[arg(long, value_name = "PORT")]
     pub port: Option<u16>,
+
+    /// Bind host for the embedded Web UI: `127.0.0.1` (default), `tailscale`, `auto`
+    /// (Tailscale if detected, else `127.0.0.1`), `0.0.0.0` (all interfaces), or an explicit IP.
+    #[arg(long, visible_alias = "bind", value_name = "HOST")]
+    pub host: Option<String>,
+
+    /// Shorthand for `--host tailscale`: bind the Web UI to the detected Tailscale/Tailnet IP
+    /// (plus `127.0.0.1` loopback).
+    #[arg(long, conflicts_with = "host")]
+    pub tailscale: bool,
 
     /// Run the daemon in the foreground (default behavior).
     #[arg(long)]
@@ -73,9 +83,17 @@ pub struct DaemonArgs {
 pub enum DaemonCommand {
     /// Start the daemon in the foreground until Ctrl-C, SIGTERM, or IPC Shutdown.
     Start {
-        /// Preferred loopback TCP port for the embedded Web UI.
+        /// Preferred TCP port for the embedded Web UI.
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
+
+        /// Bind host for the embedded Web UI (`127.0.0.1`, `tailscale`, `auto`, `0.0.0.0`, or an IP).
+        #[arg(long, visible_alias = "bind", value_name = "HOST")]
+        host: Option<String>,
+
+        /// Shorthand for `--host tailscale`: bind the Web UI to the detected Tailscale/Tailnet IP.
+        #[arg(long, conflicts_with = "host")]
+        tailscale: bool,
 
         /// Run the daemon in the foreground (default behavior).
         #[arg(long)]
@@ -94,11 +112,21 @@ pub enum DaemonCommand {
 /// Arguments accepted by `agy-acp-proxy ui`.
 #[derive(Debug, Args)]
 pub struct UiArgs {
-    /// Preferred loopback Web UI port when starting the daemon.
+    /// Preferred Web UI port when starting or rebinding the daemon.
     #[arg(long, value_name = "PORT")]
     pub port: Option<u16>,
 
-    /// Print the authenticated Web UI URL (`http://127.0.0.1:<port>/#token=<token>`) to stdout.
+    /// Bind host for the Web UI: `127.0.0.1` (default), `tailscale`, `auto`
+    /// (Tailscale if detected, else `127.0.0.1`), `0.0.0.0` (all interfaces), or an explicit IP.
+    #[arg(long, visible_alias = "bind", value_name = "HOST")]
+    pub host: Option<String>,
+
+    /// Shorthand for `--host tailscale`: bind the Web UI to the detected Tailscale/Tailnet IP
+    /// (plus `127.0.0.1` loopback).
+    #[arg(long, conflicts_with = "host")]
+    pub tailscale: bool,
+
+    /// Print the authenticated Web UI URL (`http://<host>:<port>/#token=<token>`) to stdout.
     #[arg(long = "print-url")]
     pub print_url: bool,
 
@@ -231,7 +259,7 @@ pub enum ConfigCommand {
     Set {
         /// Setting key (`shared-dir`, `t3-profile`, `agy-bin`, `probe-concurrency`,
         /// `max-concurrent-sessions`, `proactive-switch-threshold`, `idle-evict-secs`,
-        /// `max-failovers`, `hot-tier-size`, `web-ui-port`, `custom-models`).
+        /// `max-failovers`, `hot-tier-size`, `web-ui-host`, `web-ui-port`, `custom-models`).
         key: String,
 
         /// Setting value.
@@ -406,6 +434,8 @@ mod tests {
                 action:
                     Some(DaemonCommand::Start {
                         port,
+                        host: None,
+                        tailscale: false,
                         foreground: true,
                     }),
                 ..
@@ -444,6 +474,8 @@ mod tests {
                 "ui",
                 "--port",
                 "4321",
+                "--host",
+                "0.0.0.0",
                 "--print-url",
                 "--no-open"
             ])
@@ -451,9 +483,62 @@ mod tests {
             .command,
             Commands::Ui(UiArgs {
                 port: Some(4321),
+                host: Some(ref h),
+                tailscale: false,
+                print_url: true,
+                no_open: true,
+            }) if h == "0.0.0.0"
+        ));
+
+        assert!(matches!(
+            Cli::try_parse_from([
+                "agy-acp-proxy",
+                "ui",
+                "--tailscale",
+                "--print-url",
+                "--no-open"
+            ])
+            .expect("ui --tailscale")
+            .command,
+            Commands::Ui(UiArgs {
+                port: None,
+                host: None,
+                tailscale: true,
                 print_url: true,
                 no_open: true,
             })
+        ));
+
+        assert!(
+            Cli::try_parse_from(["agy-acp-proxy", "ui", "--tailscale", "--host", "0.0.0.0"])
+                .is_err(),
+            "--tailscale and --host must conflict"
+        );
+
+        assert!(matches!(
+            Cli::try_parse_from(["agy-acp-proxy", "ui", "--bind", "auto", "--no-open"])
+                .expect("ui --bind alias")
+                .command,
+            Commands::Ui(UiArgs {
+                host: Some(ref h),
+                tailscale: false,
+                no_open: true,
+                ..
+            }) if h == "auto"
+        ));
+
+        assert!(matches!(
+            Cli::try_parse_from(["agy-acp-proxy", "daemon", "start", "--bind", "tailscale"])
+                .expect("daemon start --bind alias")
+                .command,
+            Commands::Daemon(DaemonArgs {
+                action: Some(DaemonCommand::Start {
+                    host: Some(ref h),
+                    tailscale: false,
+                    ..
+                }),
+                ..
+            }) if h == "tailscale"
         ));
 
         assert!(matches!(

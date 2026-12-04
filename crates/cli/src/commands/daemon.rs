@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use agy_proxy_core::{
     AccountSummary, ActiveSessionSummary, IpcClientRole, IpcRequest, IpcResponse, PoolOverview,
+    WebUiBindMode,
 };
 use agy_proxy_daemon::{DaemonConfig, DaemonService};
 use agy_proxy_ipc::{
@@ -44,20 +45,54 @@ pub async fn run(args: DaemonArgs, data_dir: Option<&Path>) -> anyhow::Result<()
     let resolved_data_dir = resolve_effective_data_dir(data_dir)?;
 
     match args.action {
-        None => run_start(&resolved_data_dir, args.port).await,
-        Some(DaemonCommand::Start { port, .. }) => {
-            run_start(&resolved_data_dir, port.or(args.port)).await
+        None => {
+            let host = resolve_host_override(args.host.as_deref(), args.tailscale)?;
+            run_start(&resolved_data_dir, args.port, host).await
+        }
+        Some(DaemonCommand::Start {
+            port,
+            host,
+            tailscale,
+            ..
+        }) => {
+            let effective_host = resolve_host_override(
+                host.as_deref().or(args.host.as_deref()),
+                tailscale || args.tailscale,
+            )?;
+            run_start(&resolved_data_dir, port.or(args.port), effective_host).await
         }
         Some(DaemonCommand::Status { json }) => run_status(&resolved_data_dir, json).await,
         Some(DaemonCommand::Stop) => run_stop(&resolved_data_dir).await,
     }
 }
 
-async fn run_start(data_dir: &Path, port_override: Option<u16>) -> anyhow::Result<()> {
+fn resolve_host_override(host: Option<&str>, tailscale: bool) -> anyhow::Result<Option<String>> {
+    if host.is_some() && tailscale {
+        anyhow::bail!("cannot combine `--tailscale` with `--host` / `--bind`");
+    }
+    if tailscale {
+        return Ok(Some(WebUiBindMode::Tailscale.as_canonical_str()));
+    }
+    host.map(|raw| {
+        WebUiBindMode::parse(raw)
+            .map(|mode| mode.as_canonical_str())
+            .map_err(anyhow::Error::msg)
+    })
+    .transpose()
+}
+
+async fn run_start(
+    data_dir: &Path,
+    port_override: Option<u16>,
+    host_override: Option<String>,
+) -> anyhow::Result<()> {
     let mut config = DaemonConfig::new(data_dir);
     if let Some(port) = port_override {
         config.web_ui_port_override = Some(port);
         config.allow_web_ui_port_fallback = false;
+    }
+    if let Some(host) = host_override {
+        config.web_ui_host_override = Some(host);
     }
     DaemonService::run_until_signal(config).await?;
     Ok(())
@@ -250,6 +285,19 @@ fn print_human_status(status: &SafeDaemonStatus) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_host_override_rejects_cross_level_tailscale_and_host_conflict() {
+        assert!(resolve_host_override(Some("0.0.0.0"), true).is_err());
+        assert_eq!(
+            resolve_host_override(None, true).expect("tailscale"),
+            Some("tailscale".to_owned())
+        );
+        assert_eq!(
+            resolve_host_override(Some("all"), false).expect("all"),
+            Some("0.0.0.0".to_owned())
+        );
+    }
 
     #[test]
     fn daemon_status_serialization_never_contains_auth_token_or_fragment() {

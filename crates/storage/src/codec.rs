@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use agy_proxy_core::{
     AuthStatus, CachedBinaryKey, CooldownReason, DaemonSettings, DaemonSettingsPatch, QuotaSource,
-    SwitchReason, ThoughtLevelOption, normalize_path_best_effort, validate_google_https_url,
+    SwitchReason, ThoughtLevelOption, WebUiBindMode, normalize_path_best_effort,
+    validate_google_https_url,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use crate::error::{StorageError, StorageResult};
 pub(crate) const SETTING_AGY_BINARY_PATH: &str = "agy_binary_path";
 pub(crate) const SETTING_CANONICAL_SHARED_ROOT: &str = "canonical_shared_root";
 pub(crate) const SETTING_T3_PROFILE_DIR: &str = "t3_profile_dir";
+pub(crate) const SETTING_WEB_UI_HOST: &str = "web_ui_host";
 pub(crate) const SETTING_WEB_UI_PORT: &str = "web_ui_port";
 pub(crate) const SETTING_MAX_CONCURRENT_PROBES: &str = "max_concurrent_probes";
 pub(crate) const SETTING_MAX_CONCURRENT_SESSIONS_PER_ACCOUNT: &str =
@@ -206,6 +208,9 @@ pub(crate) fn normalize_daemon_settings(
     mut settings: DaemonSettings,
 ) -> StorageResult<DaemonSettings> {
     validate_proactive_switch_threshold(settings.proactive_switch_threshold)?;
+    let parsed_host =
+        WebUiBindMode::parse(&settings.web_ui_host).map_err(StorageError::InvalidInput)?;
+    settings.web_ui_host = parsed_host.as_canonical_str();
     settings.agy_binary_path = settings
         .agy_binary_path
         .as_deref()
@@ -238,6 +243,10 @@ pub(crate) fn serialize_daemon_settings_entries(
         (
             SETTING_T3_PROFILE_DIR,
             serde_json::to_string(&settings.t3_profile_dir)?,
+        ),
+        (
+            SETTING_WEB_UI_HOST,
+            serde_json::to_string(&settings.web_ui_host)?,
         ),
         (
             SETTING_WEB_UI_PORT,
@@ -292,6 +301,11 @@ fn apply_setting_key(settings: &mut DaemonSettings, key: &str, value: Value) -> 
         }
         SETTING_T3_PROFILE_DIR => {
             settings.t3_profile_dir = serde_json::from_value::<Option<PathBuf>>(value)?;
+        }
+        SETTING_WEB_UI_HOST => {
+            let raw = serde_json::from_value::<String>(value)?;
+            let parsed = WebUiBindMode::parse(&raw).map_err(StorageError::InvalidInput)?;
+            settings.web_ui_host = parsed.as_canonical_str();
         }
         SETTING_WEB_UI_PORT => {
             settings.web_ui_port = serde_json::from_value::<u16>(value)?;
@@ -369,6 +383,10 @@ pub(crate) fn apply_patch_to_settings(
     }
     if let Some(t3_profile_dir) = patch.t3_profile_dir {
         settings.t3_profile_dir = t3_profile_dir.as_deref().map(normalize_path).transpose()?;
+    }
+    if let Some(web_ui_host) = patch.web_ui_host {
+        let parsed = WebUiBindMode::parse(&web_ui_host).map_err(StorageError::InvalidInput)?;
+        settings.web_ui_host = parsed.as_canonical_str();
     }
     if let Some(web_ui_port) = patch.web_ui_port {
         settings.web_ui_port = web_ui_port;

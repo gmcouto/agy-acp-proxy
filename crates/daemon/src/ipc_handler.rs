@@ -476,6 +476,16 @@ async fn dispatch_ipc_request(
             Ok(events) => IpcResponse::FailoverEvents(events),
             Err(err) => control_error_to_ipc_response(err),
         },
+
+        IpcRequest::EnsureWebUi { bind_host, port } => {
+            match state.ensure_web_ui(bind_host.as_deref(), port).await {
+                Ok((web_ui_url, bound_addrs)) => IpcResponse::WebUiReady {
+                    web_ui_url,
+                    bound_addrs,
+                },
+                Err(err) => err.into_ipc_response(),
+            }
+        }
     }
 }
 

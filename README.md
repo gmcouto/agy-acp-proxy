@@ -72,7 +72,7 @@ In the Web UI:
 2. Open the generated Google OAuth URL **in an incognito/private window or a dedicated browser profile** for each subscription so Google doesn't auto-sign into the same account twice, then paste the authorization code (or redirect URL) back.
 3. Repeat for as many subscriptions as you want in your pool and set your preferred priority order.
 
-*(Tip: On headless/SSH machines, run `agy-acp-proxy accounts add` directly over SSH, or run `agy-acp-proxy ui --no-open --print-url` and forward the port with `ssh -L 4242:127.0.0.1:4242 <host>`.)*
+*(Tip: On headless/SSH machines, run `agy-acp-proxy accounts add` directly over SSH, forward the port with `ssh -L 4242:127.0.0.1:4242 <host>`, or bind the Web UI to your Tailscale network / all interfaces with `agy-acp-proxy ui --no-open --print-url --tailscale` or `agy-acp-proxy ui --no-open --print-url --host 0.0.0.0`.)*
 
 ### 2. Open T3 Code
 
@@ -198,8 +198,8 @@ Every subcommand accepts the global `--data-dir <PATH>` flag.
 | Command | Description |
 | ------- | ----------- |
 | `agy-acp-proxy acp [flags]` | Run the stdio ACP proxy server (auto-starts daemon if needed). Supports `agy acp` drop-in flags (`--gemini-dir`, `--app-data-dir`, `--add-dir`, `--agent`, `--sandbox`, `--dangerously-skip-permissions`, `--cli_log_file`, `--log-file`, `--ide-mcp-port`, `--login`, etc.). |
-| `agy-acp-proxy daemon [start\|status\|stop] [--port <PORT>] [--foreground]` | Run or manage the background daemon (`status [--json]` emits safe pool/session status without auth tokens; `stop` shuts down cleanly via IPC). |
-| `agy-acp-proxy ui [--port <PORT>] [--print-url] [--no-open]` | Ensure the daemon is running, print the loopback URL, and optionally open it in a browser. |
+| `agy-acp-proxy daemon [start\|status\|stop] [--port <PORT>] [--host <HOST> \| --tailscale] [--foreground]` | Run or manage the background daemon (`status [--json]` emits safe pool/session status without auth tokens; `stop` shuts down cleanly via IPC). |
+| `agy-acp-proxy ui [--port <PORT>] [--host <HOST> \| --tailscale] [--print-url] [--no-open]` | Ensure the daemon is running (dynamically rebinding the Web UI if `--host`/`--tailscale`/`--port` is passed), print the authenticated URL, and optionally open it in a browser. `--host` accepts `127.0.0.1` (default), `tailscale`, `auto` (Tailscale if detected, else loopback), `0.0.0.0`, or an explicit IP. |
 | `agy-acp-proxy usage [--json]` | Print pool quota summary or emit pool-aggregated `agy usage --json` output. |
 | `agy-acp-proxy accounts <subcmd>` | Manage pool accounts: `list [--json]`, `add [--label <LABEL>] [--email-hint <EMAIL>] [--notes <NOTES>] [--tier <TIER>]`, `refresh-auth <ID>`, `refresh-quota [ID]`, `refresh-models <ID>`, `clear-cooldown <ID>`, `reorder <ID>...`, `enable <ID>`, `disable <ID>`, `remove <ID> [--force-drain]`, `status [ID] [--json]`. |
 | `agy-acp-proxy config <get [--json] \| set <KEY> <VALUE> [--json]>` | Inspect or update persistent daemon settings (see keys below). |
@@ -220,7 +220,8 @@ Every subcommand accepts the global `--data-dir <PATH>` flag.
 | `idle-evict-secs` | — | `600` | Seconds of inactivity before evicting unused upstream `agy acp` processes. |
 | `max-failovers` | `max-failovers-per-turn` | `10` | Maximum reactive failover hops attempted on a single turn. |
 | `hot-tier-size` | — | `5` | Number of top-priority eligible accounts (`>= 1`) kept in the hot quota tier. |
-| `web-ui-port` | — | `4242` | Preferred loopback port for the embedded Web UI (`0` picks an ephemeral port). |
+| `web-ui-host` | `web-ui-bind` | `127.0.0.1` | Default bind host for the embedded Web UI (`127.0.0.1`, `tailscale`, `auto`, `0.0.0.0`, or an explicit IP). |
+| `web-ui-port` | — | `4242` | Preferred port for the embedded Web UI (`0` picks an ephemeral port). |
 | `custom-models` | — | `(none)` | Comma-separated list of custom model slugs preserved across catalog merges (empty clears). |
 
 ---
@@ -295,7 +296,7 @@ All integration and end-to-end tests run deterministically against an internal `
 ## Security, Privacy & Terms Notice
 
 - **Zero token extraction:** `agy-acp-proxy` never reads, parses, modifies, or transmits Google OAuth credentials outside unmodified `agy`.
-- **Local-only control plane:** The embedded Web UI binds strictly to `127.0.0.1` with dynamic `Host` allowlisting on all routes (DNS rebinding protection), constant-time `Authorization: Bearer` authentication on all `/api/*` endpoints (including `GET` and SSE), `Origin` + `Sec-Fetch-Site` + `Content-Type` + `X-Agy-Proxy-Csrf` checks on mutations, strict CSP/response headers, and `<data_dir_hash>`-scoped local IPC protected by per-boot tokens (`0o600` `daemon.json` and per-boot Windows Named Pipe suffixes). See [SECURITY.md](SECURITY.md) for full details and responsible disclosure instructions.
+- **Loopback-only by default (opt-in Tailscale / `0.0.0.0`):** The embedded Web UI binds strictly to `127.0.0.1` by default (with opt-in `--tailscale` / `--host auto` / `--host 0.0.0.0` for remote access) with dynamic `Host` validation on all routes (DNS rebinding protection), constant-time `Authorization: Bearer` authentication on all `/api/*` endpoints (including `GET` and SSE), `Origin` + `Sec-Fetch-Site` + `Content-Type` + `X-Agy-Proxy-Csrf` checks on mutations, strict CSP/response headers, and `<data_dir_hash>`-scoped local IPC protected by per-boot tokens (`0o600` `daemon.json` and per-boot Windows Named Pipe suffixes). See [SECURITY.md](SECURITY.md) for full details and responsible disclosure instructions.
 - **Terms & Compliance:** Wrapping the official unmodified `agy` binary via ACP (`agy acp`) aligns with Antigravity's supported harness model. Users are solely responsible for ensuring that their use of multiple Google accounts and subscriptions complies with Google's Antigravity Terms of Service and applicable plan rules.
 
 ---

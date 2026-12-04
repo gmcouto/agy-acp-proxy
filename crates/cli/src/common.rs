@@ -75,6 +75,17 @@ pub async fn connect_or_start_daemon(
     role: IpcClientRole,
     port_override: Option<u16>,
 ) -> anyhow::Result<ConnectedDaemon> {
+    connect_or_start_daemon_with_web_ui(data_dir, role, port_override, None).await
+}
+
+/// Connects to the daemon for `data_dir`, auto-starting a detached daemon (`Stdio::null()`) with
+/// optional Web UI port/host overrides when none is currently running.
+pub async fn connect_or_start_daemon_with_web_ui(
+    data_dir: &Path,
+    role: IpcClientRole,
+    port_override: Option<u16>,
+    host_override: Option<&str>,
+) -> anyhow::Result<ConnectedDaemon> {
     let runtime_paths = RuntimePaths::resolve(data_dir).with_context(|| {
         format!(
             "failed to resolve runtime IPC paths for '{}'",
@@ -93,6 +104,10 @@ pub async fn connect_or_start_daemon(
     if let Some(port) = port_override {
         spawn_args.push(OsString::from("--port"));
         spawn_args.push(OsString::from(port.to_string()));
+    }
+    if let Some(host) = host_override {
+        spawn_args.push(OsString::from("--host"));
+        spawn_args.push(OsString::from(host));
     }
 
     ensure_daemon_connected(

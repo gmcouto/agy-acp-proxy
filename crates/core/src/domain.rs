@@ -1,7 +1,9 @@
 //! Core domain models, classifications, usage DTOs, and control-plane types.
 
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -13,8 +15,8 @@ use uuid::Uuid;
 use crate::constants::{
     ANTIGRAVITY_OAUTH_CALLBACK_URI, COOLDOWN_GROUP_SCOPE_PREFIX, COOLDOWN_MODEL_SCOPE_PREFIX,
     DEFAULT_HOT_TIER_SIZE, DEFAULT_IDLE_EVICT_SECS, DEFAULT_MAX_CONCURRENT_SESSIONS_PER_ACCOUNT,
-    DEFAULT_MAX_FAILOVERS_PER_TURN, DEFAULT_PROACTIVE_SWITCH_THRESHOLD, DEFAULT_WEB_UI_PORT,
-    default_max_concurrent_probes,
+    DEFAULT_MAX_FAILOVERS_PER_TURN, DEFAULT_PROACTIVE_SWITCH_THRESHOLD, DEFAULT_WEB_UI_HOST,
+    DEFAULT_WEB_UI_PORT, default_max_concurrent_probes,
 };
 use crate::paths::default_shared_root;
 
@@ -669,6 +671,89 @@ pub struct CachedBinaryKey {
     pub agy_version: Option<String>,
 }
 
+fn default_web_ui_host() -> String {
+    DEFAULT_WEB_UI_HOST.to_owned()
+}
+
+/// Bind strategy for the embedded Web UI HTTP/SSE listener.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebUiBindMode {
+    /// Loopback only (`127.0.0.1`). Default and safest mode.
+    #[default]
+    Loopback,
+    /// Bind to the detected Tailscale/Tailnet IPv4 interface (plus `127.0.0.1` loopback);
+    /// returns an error if Tailscale is not detected.
+    Tailscale,
+    /// Automatically bind to Tailscale/Tailnet (plus `127.0.0.1`) when detected, otherwise fall
+    /// back to `127.0.0.1` loopback only.
+    Auto,
+    /// Bind to all IPv4 interfaces (`0.0.0.0`).
+    AllInterfaces,
+    /// Bind to an explicit IPv4 or IPv6 address (e.g., `100.64.1.2`, `192.168.1.50`, `::1`, `::`).
+    Explicit(IpAddr),
+}
+
+impl WebUiBindMode {
+    /// Parses a user-supplied host/bind specifier (`127.0.0.1`, `localhost`, `tailscale`,
+    /// `tailnet`, `auto`, `0.0.0.0`, `all`, or an IPv4/IPv6 literal).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "web UI bind host cannot be empty (use 127.0.0.1, tailscale, auto, 0.0.0.0, or an IP address)"
+                    .to_owned(),
+            );
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
+            "127.0.0.1" | "localhost" | "loopback" => return Ok(Self::Loopback),
+            "tailscale" | "tailnet" => return Ok(Self::Tailscale),
+            "auto" => return Ok(Self::Auto),
+            "0.0.0.0" | "all" | "any" => return Ok(Self::AllInterfaces),
+            _ => {}
+        }
+
+        let unbracketed = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed);
+        match unbracketed.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) if ip == Ipv4Addr::LOCALHOST => Ok(Self::Loopback),
+            Ok(IpAddr::V4(ip)) if ip == Ipv4Addr::UNSPECIFIED => Ok(Self::AllInterfaces),
+            Ok(ip) => Ok(Self::Explicit(ip)),
+            Err(_) => Err(format!(
+                "invalid web UI bind host '{trimmed}'; expected 127.0.0.1, tailscale, auto, 0.0.0.0, or a valid IPv4/IPv6 address"
+            )),
+        }
+    }
+
+    /// Returns the canonical string form persisted in `DaemonSettings.web_ui_host` and CLI flags.
+    pub fn as_canonical_str(&self) -> String {
+        match self {
+            Self::Loopback => DEFAULT_WEB_UI_HOST.to_owned(),
+            Self::Tailscale => "tailscale".to_owned(),
+            Self::Auto => "auto".to_owned(),
+            Self::AllInterfaces => "0.0.0.0".to_owned(),
+            Self::Explicit(ip) => ip.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for WebUiBindMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_canonical_str())
+    }
+}
+
+impl FromStr for WebUiBindMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 /// Persistent daemon configuration stored in SQLite `daemon_settings`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonSettings {
@@ -678,7 +763,10 @@ pub struct DaemonSettings {
     pub canonical_shared_root: PathBuf,
     /// Separate T3 Drop-In profile directory (`<t3_state>/providers/antigravity/<64-hex>`), if enabled.
     pub t3_profile_dir: Option<PathBuf>,
-    /// Preferred loopback Web UI port (default `4242`).
+    /// Preferred Web UI bind host (`127.0.0.1`, `tailscale`, `auto`, `0.0.0.0`, or an IP address).
+    #[serde(default = "default_web_ui_host")]
+    pub web_ui_host: String,
+    /// Preferred Web UI port (default `4242`).
     pub web_ui_port: u16,
     /// Bounded worker pool concurrency for `agy usage --json`.
     pub max_concurrent_probes: usize,
@@ -708,6 +796,7 @@ impl DaemonSettings {
             agy_binary_path: None,
             canonical_shared_root: default_shared_root(data_dir),
             t3_profile_dir: None,
+            web_ui_host: default_web_ui_host(),
             web_ui_port: DEFAULT_WEB_UI_PORT,
             max_concurrent_probes: default_max_concurrent_probes(),
             max_concurrent_sessions_per_account: DEFAULT_MAX_CONCURRENT_SESSIONS_PER_ACCOUNT,
@@ -731,6 +820,9 @@ pub struct DaemonSettingsPatch {
     pub canonical_shared_root: Option<PathBuf>,
     /// Update `t3_profile_dir` (`Some(None)` detaches Drop-In profile mode).
     pub t3_profile_dir: Option<Option<PathBuf>>,
+    /// Update preferred Web UI bind host (`127.0.0.1`, `tailscale`, `auto`, `0.0.0.0`, or an IP).
+    #[serde(default)]
+    pub web_ui_host: Option<String>,
     /// Update preferred Web UI port.
     pub web_ui_port: Option<u16>,
     /// Update bounded background quota probe concurrency.

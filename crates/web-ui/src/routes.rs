@@ -762,10 +762,20 @@ fn parse_settings_patch(value: Value) -> Result<DaemonSettingsPatch, ApiError> {
         None => None,
     };
 
+    let web_ui_host = match parse_optional_field::<String>(map, "web_ui_host")? {
+        Some(raw) => {
+            let parsed =
+                agy_proxy_core::WebUiBindMode::parse(&raw).map_err(ApiError::invalid_input)?;
+            Some(parsed.as_canonical_str())
+        }
+        None => None,
+    };
+
     Ok(DaemonSettingsPatch {
         agy_binary_path: parse_double_option_path(map, "agy_binary_path")?,
         canonical_shared_root,
         t3_profile_dir: parse_double_option_path(map, "t3_profile_dir")?,
+        web_ui_host,
         web_ui_port: parse_optional_field(map, "web_ui_port")?,
         max_concurrent_probes,
         max_concurrent_sessions_per_account: parse_optional_field(

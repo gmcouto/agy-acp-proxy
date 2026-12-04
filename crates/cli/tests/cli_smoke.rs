@@ -468,3 +468,104 @@ fn daemon_status_json_clears_stale_discovery_fields_when_not_locked() {
         "stale started_at must be null: {val}"
     );
 }
+
+#[test]
+fn cli_ui_no_open_print_url_with_host_0_0_0_0_starts_and_prints_reachable_url() {
+    use std::fs::File;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("ui-host-pool");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+
+    // Capture stdout/stderr via files rather than anonymous pipes so Windows detached-daemon
+    // handle inheritance cannot block waiting for pipe EOF.
+    let stdout_path = tmp.path().join("ui.stdout");
+    let stderr_path = tmp.path().join("ui.stderr");
+    let stdout_file = File::create(&stdout_path).expect("create stdout file");
+    let stderr_file = File::create(&stderr_path).expect("create stderr file");
+
+    let status = Command::new(proxy_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_string_lossy().as_ref(),
+            "ui",
+            "--no-open",
+            "--print-url",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+        ])
+        .env_remove(AGY_ACP_PROXY_ACTIVE_ENV)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .status()
+        .expect("run ui --no-open --print-url --host 0.0.0.0");
+
+    // Also verify dynamically rebinding the now-running daemon back to 127.0.0.1.
+    let rebind_stdout_path = tmp.path().join("rebind.stdout");
+    let rebind_stderr_path = tmp.path().join("rebind.stderr");
+    let rebind_status = Command::new(proxy_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_string_lossy().as_ref(),
+            "ui",
+            "--no-open",
+            "--print-url",
+            "--host",
+            "127.0.0.1",
+        ])
+        .env_remove(AGY_ACP_PROXY_ACTIVE_ENV)
+        .stdout(Stdio::from(
+            File::create(&rebind_stdout_path).expect("create rebind stdout"),
+        ))
+        .stderr(Stdio::from(
+            File::create(&rebind_stderr_path).expect("create rebind stderr"),
+        ))
+        .status()
+        .expect("run ui --host 127.0.0.1");
+
+    // Always clean up the auto-started daemon even if assertions fail.
+    let stop_status = Command::new(proxy_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_string_lossy().as_ref(),
+            "daemon",
+            "stop",
+        ])
+        .env_remove(AGY_ACP_PROXY_ACTIVE_ENV)
+        .status();
+
+    let stdout_str = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr_str = fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(
+        status.success(),
+        "ui --host 0.0.0.0 failed: stdout={stdout_str} stderr={stderr_str}"
+    );
+    let printed = stdout_str.trim();
+    assert!(
+        printed.starts_with("http://") && printed.contains("/#token="),
+        "expected tokenized HTTP URL, got: {printed:?}"
+    );
+    assert!(
+        !printed.starts_with("http://0.0.0.0:"),
+        "printed URL must advertise a reachable IP, never 0.0.0.0: {printed:?}"
+    );
+
+    let rebind_stdout = fs::read_to_string(&rebind_stdout_path).unwrap_or_default();
+    let rebind_stderr = fs::read_to_string(&rebind_stderr_path).unwrap_or_default();
+    assert!(
+        rebind_status.success(),
+        "ui --host 127.0.0.1 rebind failed: stdout={rebind_stdout} stderr={rebind_stderr}"
+    );
+    assert!(
+        rebind_stdout.trim().starts_with("http://127.0.0.1:") && rebind_stdout.contains("/#token="),
+        "expected rebound loopback URL, got: {rebind_stdout:?}"
+    );
+
+    assert!(
+        stop_status.is_ok_and(|s| s.success()),
+        "expected daemon stop to succeed cleanly"
+    );
+}

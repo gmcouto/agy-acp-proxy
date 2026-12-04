@@ -1689,6 +1689,8 @@ mod tests {
             base_env,
             lease_drain_timeout: Duration::from_secs(5),
             scheduler_tick_interval: Duration::from_secs(5),
+            enable_web_ui: false,
+            allow_web_ui_port_fallback: true,
         });
         state
             .update_settings(DaemonSettingsPatch {

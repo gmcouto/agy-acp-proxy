@@ -3091,3 +3091,354 @@ function findNodes(root, predicate, acc = []) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[tokio::test]
+async fn host_policy_allowlist_for_tailscale_and_wildcard_for_all_interfaces() {
+    use agy_proxy_core::WebUiBindMode;
+    use agy_proxy_web_ui::{HostPolicy, TailscaleInfo, WebUiError};
+    use std::net::Ipv4Addr;
+
+    // 1. Tailscale allowlist accepts Tailscale IP, MagicDNS FQDN, short host, and loopback,
+    //    while still blocking DNS rebinding (`evil.com`) and wrong ports.
+    let cp = Arc::new(MockControlPlane::new());
+    let ts_policy = HostPolicy::allowlist([
+        "127.0.0.1",
+        "localhost",
+        "100.99.24.73",
+        "galadriel.tail798136.ts.net",
+        "galadriel",
+    ]);
+    let ts_sec = SecurityConfig::with_host_policy(TEST_PORT, TEST_TOKEN, ts_policy)
+        .expect("tailscale security config");
+    let ts_app = build_router(cp.clone(), ts_sec);
+
+    for good_host in [
+        "127.0.0.1:4242",
+        "localhost:4242",
+        "100.99.24.73:4242",
+        "galadriel.tail798136.ts.net:4242",
+        "GALADRIEL.tail798136.ts.net:4242",
+        "galadriel:4242",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/overview")
+            .header(HOST, good_host)
+            .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .expect("req");
+        let resp = ts_app.clone().oneshot(req).await.expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "expected 200 OK for allowed Tailscale host {good_host}"
+        );
+    }
+
+    for bad_host in [
+        "evil.example:4242",
+        "100.99.24.74:4242",
+        "100.99.24.73:9999",
+        "100.99.24.73",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/overview")
+            .header(HOST, bad_host)
+            .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .expect("req");
+        let resp = ts_app.clone().oneshot(req).await.expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 Forbidden for disallowed host {bad_host}"
+        );
+    }
+
+    // 2. Wildcard policy (`0.0.0.0`) accepts any valid host on bound port, enforces exact
+    //    `Origin == http://<Host>` on mutations, and rejects wrong ports / cross-origin mutations.
+    let wild_sec =
+        SecurityConfig::with_host_policy(TEST_PORT, TEST_TOKEN, HostPolicy::AnyHostOnBoundPort)
+            .expect("wildcard security config");
+    let wild_app = build_router(cp.clone(), wild_sec);
+
+    for good_host in [
+        "192.168.1.15:4242",
+        "100.99.24.73:4242",
+        "my-server.local:4242",
+        "[::1]:4242",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/overview")
+            .header(HOST, good_host)
+            .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .expect("req");
+        let resp = wild_app.clone().oneshot(req).await.expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "expected 200 OK for wildcard host {good_host}"
+        );
+    }
+
+    // Same-origin mutation succeeds on LAN IP.
+    let ok_mut = Request::builder()
+        .method(Method::POST)
+        .uri("/api/accounts/refresh-all")
+        .header(HOST, "192.168.1.15:4242")
+        .header(ORIGIN, "http://192.168.1.15:4242")
+        .header("sec-fetch-site", "same-origin")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .body(Body::empty())
+        .expect("ok mut");
+    let ok_mut_resp = wild_app.clone().oneshot(ok_mut).await.expect("response");
+    assert_eq!(ok_mut_resp.status(), StatusCode::OK);
+
+    // Cross-origin mutation on wildcard mode is rejected even when Origin has the bound port!
+    let bad_origin_mut = Request::builder()
+        .method(Method::POST)
+        .uri("/api/accounts/refresh-all")
+        .header(HOST, "192.168.1.15:4242")
+        .header(ORIGIN, "http://evil.example:4242")
+        .header("sec-fetch-site", "same-origin")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .body(Body::empty())
+        .expect("bad origin mut");
+    let bad_origin_resp = wild_app
+        .clone()
+        .oneshot(bad_origin_mut)
+        .await
+        .expect("response");
+    assert_eq!(bad_origin_resp.status(), StatusCode::FORBIDDEN);
+
+    // Wrong port is rejected even in wildcard mode.
+    let bad_port_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/overview")
+        .header(HOST, "192.168.1.15:9999")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .body(Body::empty())
+        .expect("bad port");
+    assert_eq!(
+        wild_app
+            .clone()
+            .oneshot(bad_port_req)
+            .await
+            .expect("response")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. `WebUiServer::bind_with_detected`:
+    //    - Tailscale mode without Tailscale returns TailscaleNotDetected.
+    let err = WebUiServer::bind_with_detected(
+        cp.clone(),
+        WebUiConfig::new(0, true, TEST_TOKEN).with_bind_mode(WebUiBindMode::Tailscale),
+        None,
+        None,
+    )
+    .await
+    .expect_err("tailscale mode without tailscale must fail");
+    assert!(matches!(err, WebUiError::TailscaleNotDetected));
+
+    //    - Auto mode without Tailscale falls back to 127.0.0.1 loopback.
+    let auto_fallback = WebUiServer::bind_with_detected(
+        cp.clone(),
+        WebUiConfig::new(0, true, TEST_TOKEN).with_bind_mode(WebUiBindMode::Auto),
+        None,
+        None,
+    )
+    .await
+    .expect("auto fallback to loopback");
+    assert!(auto_fallback.bound_addr().ip().is_loopback());
+    assert!(auto_fallback.base_url().starts_with("http://127.0.0.1:"));
+
+    //    - AllInterfaces (0.0.0.0) binds 0.0.0.0 and advertises Tailscale IP when detected,
+    //      or LAN IP when Tailscale is absent.
+    let ts_mock = TailscaleInfo {
+        ipv4: Ipv4Addr::new(100, 99, 24, 73),
+        ipv6: None,
+        magic_dns_name: Some("node.tail1234.ts.net".to_owned()),
+        short_host_name: Some("node".to_owned()),
+    };
+    let all_with_ts = WebUiServer::bind_with_detected(
+        cp.clone(),
+        WebUiConfig::new(0, true, TEST_TOKEN).with_bind_mode(WebUiBindMode::AllInterfaces),
+        Some(ts_mock),
+        Some(Ipv4Addr::new(192, 168, 1, 15)),
+    )
+    .await
+    .expect("bind 0.0.0.0 with tailscale");
+    assert_eq!(
+        all_with_ts.bound_addr().ip(),
+        std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    );
+    assert_eq!(
+        all_with_ts.base_url(),
+        format!("http://100.99.24.73:{}", all_with_ts.bound_port())
+    );
+
+    let all_with_lan = WebUiServer::bind_with_detected(
+        cp.clone(),
+        WebUiConfig::new(0, true, TEST_TOKEN).with_bind_mode(WebUiBindMode::AllInterfaces),
+        None,
+        Some(Ipv4Addr::new(192, 168, 1, 15)),
+    )
+    .await
+    .expect("bind 0.0.0.0 with LAN");
+    assert_eq!(
+        all_with_lan.base_url(),
+        format!("http://192.168.1.15:{}", all_with_lan.bound_port())
+    );
+
+    // 4. Tailscale allowlist mutation Origin enforcement (same-origin allowed, cross-origin & https rejected).
+    let ts_ok_mut = Request::builder()
+        .method(Method::POST)
+        .uri("/api/accounts/refresh-all")
+        .header(HOST, "100.99.24.73:4242")
+        .header(ORIGIN, "http://100.99.24.73:4242")
+        .header("sec-fetch-site", "same-origin")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .body(Body::empty())
+        .expect("ts ok mut");
+    assert_eq!(
+        ts_app
+            .clone()
+            .oneshot(ts_ok_mut)
+            .await
+            .expect("resp")
+            .status(),
+        StatusCode::OK
+    );
+
+    for bad_origin in [
+        "https://100.99.24.73:4242",
+        "http://localhost:4242",
+        "http://evil.example:4242",
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/accounts/refresh-all")
+            .header(HOST, "100.99.24.73:4242")
+            .header(ORIGIN, bad_origin)
+            .header("sec-fetch-site", "same-origin")
+            .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(CSRF_HEADER_NAME, TEST_TOKEN)
+            .body(Body::empty())
+            .expect("ts bad origin");
+        assert_eq!(
+            ts_app.clone().oneshot(req).await.expect("resp").status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for Tailscale mutation Origin {bad_origin}"
+        );
+    }
+
+    // 5. Wildcard mode rejects malformed Hosts, https Origin, and URI authority mismatches.
+    for bad_host in [
+        "user@host:4242",
+        "-bad:4242",
+        "a.-bad.com:4242",
+        "bad..host:4242",
+        "::1:4242",
+        "[not-ipv6]:4242",
+        "192.168.1.15:04242",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/overview")
+            .header(HOST, bad_host)
+            .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .expect("malformed host req");
+        assert_eq!(
+            wild_app.clone().oneshot(req).await.expect("resp").status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for malformed Host {bad_host}"
+        );
+    }
+
+    let https_origin_mut = Request::builder()
+        .method(Method::POST)
+        .uri("/api/accounts/refresh-all")
+        .header(HOST, "192.168.1.15:4242")
+        .header(ORIGIN, "https://192.168.1.15:4242")
+        .header("sec-fetch-site", "same-origin")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .body(Body::empty())
+        .expect("https origin");
+    assert_eq!(
+        wild_app
+            .clone()
+            .oneshot(https_origin_mut)
+            .await
+            .expect("resp")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 6. Explicit(::) advertises IPv6 (Tailscale IPv6 or [::1]), never IPv4.
+    let ts_v6_mock = TailscaleInfo {
+        ipv4: Ipv4Addr::new(100, 99, 24, 73),
+        ipv6: Some("fd7a:115c:a1e0::1".parse().expect("ipv6")),
+        magic_dns_name: None,
+        short_host_name: None,
+    };
+    if let Ok(v6_wild) = WebUiServer::bind_with_detected(
+        cp.clone(),
+        WebUiConfig::new(0, true, TEST_TOKEN).with_bind_mode(WebUiBindMode::Explicit(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        )),
+        Some(ts_v6_mock),
+        Some(Ipv4Addr::new(192, 168, 1, 15)),
+    )
+    .await
+    {
+        assert_eq!(
+            v6_wild.base_url(),
+            format!("http://[fd7a:115c:a1e0::1]:{}", v6_wild.bound_port())
+        );
+    }
+
+    // 7. PATCH /api/settings validates and canonicalizes `web_ui_host`.
+    let patch_ok = Request::builder()
+        .method(Method::PATCH)
+        .uri("/api/settings")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"web_ui_host":"tailnet"}"#))
+        .expect("patch settings");
+    let patch_resp = ts_app.clone().oneshot(patch_ok).await.expect("resp");
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    assert_eq!(
+        cp.recorded
+            .lock()
+            .expect("lock")
+            .last_settings_patch
+            .as_ref()
+            .and_then(|p| p.web_ui_host.as_deref()),
+        Some("tailscale")
+    );
+
+    let patch_bad = Request::builder()
+        .method(Method::PATCH)
+        .uri("/api/settings")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"web_ui_host":"not-a-valid-host.example"}"#))
+        .expect("patch bad settings");
+    assert_eq!(
+        ts_app.oneshot(patch_bad).await.expect("resp").status(),
+        StatusCode::BAD_REQUEST
+    );
+}
