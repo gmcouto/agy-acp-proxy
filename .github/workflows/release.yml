@@ -65,7 +65,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: false
 
@@ -82,9 +82,18 @@ jobs:
 
       - name: Install Zig
         if: matrix.use_zigbuild
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.14.1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig_ver="0.14.1"
+          zig_dir="${RUNNER_TOOL_CACHE}/zig-${zig_ver}"
+          if [ ! -x "${zig_dir}/zig" ]; then
+            mkdir -p "${zig_dir}"
+            curl -fsSL --retry 5 "https://ziglang.org/download/${zig_ver}/zig-x86_64-linux-${zig_ver}.tar.xz" \
+              | tar -xJ --strip-components=1 -C "${zig_dir}"
+          fi
+          echo "${zig_dir}" >> "${GITHUB_PATH}"
+          "${zig_dir}/zig" version
 
       - name: Install cargo-zigbuild
         if: matrix.use_zigbuild
@@ -94,9 +103,40 @@ jobs:
 
       - name: Configure MSVC cross-compilation environment
         if: matrix.msvc_arch != ''
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.msvc_arch }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $vsPath) {
+            $vsPath = & $vswhere -latest -products * -property installationPath
+          }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (-not (Test-Path $vcvars)) {
+            throw "vcvarsall.bat not found at $vcvars"
+          }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          $beforePathSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($entry in ($before['PATH'] -split ';')) {
+            if ($entry) { [void]$beforePathSet.Add($entry) }
+          }
+          $lines = cmd.exe /s /c "`"$vcvars`" ${{ matrix.msvc_arch }} >nul && set"
+          if ($LASTEXITCODE -ne 0) {
+            throw "vcvarsall.bat exited with code $LASTEXITCODE"
+          }
+          foreach ($line in $lines) {
+            $idx = $line.IndexOf('=')
+            if ($idx -le 0) { continue }
+            $name = $line.Substring(0, $idx)
+            $value = $line.Substring($idx + 1)
+            $upper = $name.ToUpperInvariant()
+            if ($upper -eq 'PATH') {
+              $value -split ';' | Where-Object { $_ -and -not $beforePathSet.Contains($_) } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } elseif (-not $before.ContainsKey($upper) -or $before[$upper] -ne $value) {
+              "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
 
       - name: Build release binary (Linux cargo-zigbuild)
         if: matrix.use_zigbuild
@@ -143,7 +183,7 @@ jobs:
           "ARCHIVE_PATH=dist/$archiveName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Upload release archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: ${{ env.ARCHIVE_PATH }}
@@ -155,7 +195,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: artifacts
@@ -169,7 +209,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Upload checksums artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-checksums
           path: artifacts/SHA256SUMS
@@ -177,7 +217,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
