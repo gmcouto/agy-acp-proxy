@@ -530,6 +530,7 @@ pub fn check_data_dir_permissions_with(
 
 /// Returns `true` when `raw_path` points inside a shared/public Windows directory (`Users\Public`,
 /// `Users\Default`, `ProgramData`, `Windows\Temp`, drive-root `\Temp`, or UNC network share).
+#[cfg(any(windows, test))]
 pub fn is_shared_windows_location(raw_path: &str) -> bool {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -569,6 +570,7 @@ pub fn is_shared_windows_location(raw_path: &str) -> bool {
     false
 }
 
+#[cfg(any(windows, test))]
 fn contains_windows_prefix_dir(lower_clean_path: &str, needle: &str) -> bool {
     if let Some(pos) = lower_clean_path.find(needle) {
         let after = &lower_clean_path[pos + needle.len()..];
