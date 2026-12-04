@@ -43,7 +43,6 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          submodules: false
 
       - name: Compute and apply version bump
         id: bump

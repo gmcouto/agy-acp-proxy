@@ -9,25 +9,22 @@ High-level architecture lives in [docs/architecture.md](docs/architecture.md), a
 ## Prerequisites
 
 - **Rust toolchain:** Pinned in [rust-toolchain.toml](rust-toolchain.toml) (`1.99.1` with `rustfmt` and `clippy`; workspace `edition = "2024"`, `rust-version = "1.89"`).
-- **Clone without submodules:**
+- **Clone the repository:**
 
   ```bash
   git clone https://github.com/gmcouto/agy-acp-proxy.git
   cd agy-acp-proxy
   ```
 
-  *(Do **not** require `t3code/` submodule initialization for normal builds or CI. All tests run deterministically offline via `crates/mock-agy`.)*
+  *(All tests run deterministically offline via `crates/mock-agy`.)*
 
 - **Optional live CLI:** Official Antigravity CLI (`agy` `1.5.1+`, `1.5.22+` for proactive `agy usage --json`) is only needed if you want to run manual end-to-end checks against real Antigravity sessions.
 
 ---
 
-## Critical Rule: `t3code/` Is Strictly Read-Only
+## Upstream `pingdotgg/t3code` Reference
 
-The `t3code/` directory (`pingdotgg/t3code`) is a read-only protocol and architecture reference submodule:
-
-- **NEVER** edit, format, lint, or commit patches inside `t3code/`.
-- Keep `t3code/` excluded from Cargo workspaces, `rustfmt`, `clippy`, `cargo-deny`, and GitHub Actions checkouts (`submodules: false`).
+Compatibility with T3 Code's Antigravity and ACP integration is tracked against upstream `pingdotgg/t3code` via a pinned commit reference in [docs/t3code-reference.md](docs/t3code-reference.md) (see [AGENTS.md](AGENTS.md) §3 for the file map). Do not re-add `t3code` as a git submodule; when auditing upstream changes, update [docs/t3code-reference.md](docs/t3code-reference.md) with the newly verified commit.
 
 ---
 
@@ -109,5 +106,5 @@ All integration and end-to-end tests run offline against `crates/mock-agy`:
 ## Commit & Pull Request Guidelines
 
 - **Conventional Commits:** Prefix commit messages cleanly (`feat:`, `fix:`, `docs:`, `ci:`, `refactor:`, `test:`).
-- **Keep diffs focused:** Avoid unrelated formatting churn and never commit test `.db` artifacts, local credentials, or edits inside `t3code/`.
+- **Keep diffs focused:** Avoid unrelated formatting churn and never commit test `.db` artifacts or local credentials.
 - **Licensing:** By submitting a contribution, you agree that your contribution is dual-licensed under **MIT** and **Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
