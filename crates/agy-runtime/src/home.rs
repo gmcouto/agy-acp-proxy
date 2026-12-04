@@ -275,14 +275,14 @@ pub fn inspect_account_home(
     let settings_present = acp_dir.join(SETTINGS_FILENAME).is_file();
     let token_present = fs::symlink_metadata(acp_dir.join(OAUTH_TOKEN_FILENAME)).is_ok();
     let acp_token_present = fs::symlink_metadata(acp_dir.join("acp_token.json")).is_ok();
-    let usage_home_token_present = fs::symlink_metadata(
-        account_home
-            .join("usage-home")
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join(OAUTH_TOKEN_FILENAME),
-    )
-    .is_ok();
+    let usage_cli_dir = account_home
+        .join("usage-home")
+        .join(".gemini")
+        .join("antigravity-cli");
+    let usage_home_token_present = fs::symlink_metadata(usage_cli_dir.join(OAUTH_TOKEN_FILENAME))
+        .is_ok()
+        || dir_has_prefixed_entry(&usage_cli_dir, agy_proxy_core::USAGE_TEMP_PREFIX)
+        || dir_has_prefixed_entry(&acp_dir, agy_proxy_core::USAGE_SYNC_TEMP_PREFIX);
 
     let mut links = Vec::new();
     for shared_sub in SHARED_ANTIGRAVITY_SUBDIRS {
@@ -324,6 +324,15 @@ pub fn inspect_account_home(
         usage_home_token_present,
         links,
     })
+}
+
+fn dir_has_prefixed_entry(dir: &Path, prefix: &str) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
 }
 
 /// Safely deletes an isolated account home WITHOUT touching targets of any shared junctions or

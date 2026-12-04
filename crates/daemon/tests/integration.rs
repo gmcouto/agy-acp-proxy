@@ -4042,3 +4042,515 @@ async fn daemon_startup_backfills_discovered_email_from_existing_logs_without_sp
 
     daemon.shutdown_and_wait().await.expect("shutdown daemon");
 }
+
+#[tokio::test]
+async fn usage_probe_syncs_back_refreshed_token_to_account_home() {
+    let refreshed_payload = "tok-refreshed-by-usage-cli-longer-v2\n";
+    let harness = MockAgyHarness::new(json!({
+        "version": "1.6.0",
+        "usage_rewrite_token": refreshed_payload,
+    }));
+
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+    let control = daemon.control_plane();
+    control
+        .update_settings(DaemonSettingsPatch {
+            agy_binary_path: Some(Some(harness.upstream_bin_path.clone())),
+            ..Default::default()
+        })
+        .await
+        .expect("configure agy binary");
+
+    let acct = harness
+        .insert_account(&daemon, "acct-sync-back", "Sync Seat", 0, "tok-old")
+        .await;
+    let src_token = acct
+        .gemini_home
+        .join("antigravity-acp")
+        .join("antigravity-oauth-token");
+    assert_eq!(
+        fs::read_to_string(&src_token).expect("read initial token"),
+        "tok-old"
+    );
+
+    control
+        .refresh_quota(Some(&acct.id))
+        .await
+        .expect("refresh_quota should succeed");
+
+    assert_eq!(
+        fs::read_to_string(&src_token).expect("read synced token"),
+        refreshed_payload,
+        "refreshed opaque token from usage-home must be synced back to account home"
+    );
+    let usage_token = acct
+        .gemini_home
+        .join("usage-home")
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    assert!(
+        !usage_token.exists(),
+        "staged usage-home token must be removed after sync-back"
+    );
+
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn usage_probe_transient_sign_in_error_preserves_authenticated_status_while_missing_token_marks_needs_auth()
+ {
+    let harness = MockAgyHarness::new(json!({
+        "version": "1.6.0",
+        "usage_error": {
+            "exit_code": 1,
+            "stderr": "Error: Please sign in to view account usage."
+        }
+    }));
+
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+    let control = daemon.control_plane();
+    control
+        .update_settings(DaemonSettingsPatch {
+            agy_binary_path: Some(Some(harness.upstream_bin_path.clone())),
+            ..Default::default()
+        })
+        .await
+        .expect("configure agy binary");
+
+    let acct_present = harness
+        .insert_account(
+            &daemon,
+            "acct-transient-signin",
+            "Transient Signin",
+            0,
+            "tok-present",
+        )
+        .await;
+    let acct_missing = harness
+        .insert_account(
+            &daemon,
+            "acct-missing-token",
+            "Missing Token",
+            1,
+            "tok-to-remove",
+        )
+        .await;
+    fs::remove_file(
+        acct_missing
+            .gemini_home
+            .join("antigravity-acp")
+            .join("antigravity-oauth-token"),
+    )
+    .expect("remove missing-token account's token file");
+
+    // 1. Account with token file on disk hitting `Please sign in` returns error to manual caller
+    //    but MUST remain AuthStatus::Authenticated.
+    let err_present = control
+        .refresh_quota(Some(&acct_present.id))
+        .await
+        .expect_err("manual refresh_quota should surface usage error");
+    assert!(
+        err_present.to_string().contains("Sign in"),
+        "unexpected error: {err_present}"
+    );
+    let stored_present = daemon
+        .state()
+        .storage
+        .get_account(&acct_present.id)
+        .await
+        .expect("get acct_present")
+        .expect("acct_present exists");
+    assert_eq!(
+        stored_present.auth_status,
+        AuthStatus::Authenticated,
+        "transient usage CLI sign-in error must NOT flip Authenticated -> Unauthenticated when token exists"
+    );
+
+    // 2. Account whose token file is genuinely missing MUST flip to AuthStatus::Unauthenticated.
+    let _ = control
+        .refresh_quota(Some(&acct_missing.id))
+        .await
+        .expect_err("missing token should fail refresh_quota");
+    let stored_missing = daemon
+        .state()
+        .storage
+        .get_account(&acct_missing.id)
+        .await
+        .expect("get acct_missing")
+        .expect("acct_missing exists");
+    assert_eq!(
+        stored_missing.auth_status,
+        AuthStatus::Unauthenticated,
+        "missing token file must flip account to Unauthenticated"
+    );
+
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn needs_auth_account_recovers_via_manual_refresh_quota_refresh_models_and_test() {
+    let harness = MockAgyHarness::new(json!({
+        "version": "1.6.0",
+        "default_turn": {
+            "action": "success",
+            "reply": "pong"
+        }
+    }));
+
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+    let control = daemon.control_plane();
+    control
+        .update_settings(DaemonSettingsPatch {
+            agy_binary_path: Some(Some(harness.upstream_bin_path.clone())),
+            ..Default::default()
+        })
+        .await
+        .expect("configure agy binary");
+
+    let acct = harness
+        .insert_account(&daemon, "acct-recover", "Recoverable Seat", 0, "tok-valid")
+        .await;
+    let acct_no_token = harness
+        .insert_account(
+            &daemon,
+            "acct-no-token",
+            "No Token Seat",
+            1,
+            "tok-will-delete",
+        )
+        .await;
+    fs::remove_file(
+        acct_no_token
+            .gemini_home
+            .join("antigravity-acp")
+            .join("antigravity-oauth-token"),
+    )
+    .expect("remove token for acct_no_token");
+    daemon
+        .state()
+        .storage
+        .set_account_auth_status(
+            &acct_no_token.id,
+            AuthStatus::Unauthenticated,
+            Some(Utc::now()),
+        )
+        .await
+        .expect("mark acct_no_token unauthenticated");
+
+    // Missing token file -> manual refresh_quota and refresh_models still fail PreconditionFailed.
+    assert!(
+        control
+            .refresh_quota(Some(&acct_no_token.id))
+            .await
+            .is_err(),
+        "refresh_quota without token file must fail"
+    );
+    assert!(
+        control.refresh_models(&acct_no_token.id).await.is_err(),
+        "refresh_models without token file must fail"
+    );
+
+    // 1. Recover from Unauthenticated via manual refresh_quota(Some(&id)).
+    daemon
+        .state()
+        .storage
+        .set_account_auth_status(&acct.id, AuthStatus::Unauthenticated, Some(Utc::now()))
+        .await
+        .expect("mark unauth 1");
+    control
+        .refresh_quota(Some(&acct.id))
+        .await
+        .expect("manual refresh_quota should recover Unauthenticated seat with valid token");
+    let after_quota = daemon
+        .state()
+        .storage
+        .get_account(&acct.id)
+        .await
+        .expect("get after quota")
+        .expect("exists");
+    assert_eq!(after_quota.auth_status, AuthStatus::Authenticated);
+
+    // 2. Recover from Unauthenticated via manual refresh_models(&id).
+    daemon
+        .state()
+        .storage
+        .set_account_auth_status(&acct.id, AuthStatus::Unauthenticated, Some(Utc::now()))
+        .await
+        .expect("mark unauth 2");
+    control
+        .refresh_models(&acct.id)
+        .await
+        .expect("manual refresh_models should recover Unauthenticated seat with valid token");
+    let after_models = daemon
+        .state()
+        .storage
+        .get_account(&acct.id)
+        .await
+        .expect("get after models")
+        .expect("exists");
+    assert_eq!(after_models.auth_status, AuthStatus::Authenticated);
+
+    // 3. Recover from Unauthenticated via passing test_account(&id, ...).
+    daemon
+        .state()
+        .storage
+        .set_account_auth_status(&acct.id, AuthStatus::Unauthenticated, Some(Utc::now()))
+        .await
+        .expect("mark unauth 3");
+    let test_res = control
+        .test_account(
+            &acct.id,
+            AccountTestRequest {
+                model_id: None,
+                prompt: "ping".to_owned(),
+            },
+        )
+        .await
+        .expect("test_account should succeed");
+    assert!(test_res.ok, "expected passing test_account result");
+    let after_test = daemon
+        .state()
+        .storage
+        .get_account(&acct.id)
+        .await
+        .expect("get after test")
+        .expect("exists");
+    assert_eq!(after_test.auth_status, AuthStatus::Authenticated);
+
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn validation_required_subscription_required_and_disabled_recovery_rules() {
+    let harness = MockAgyHarness::new(json!({
+        "version": "1.6.0",
+        "default_turn": {
+            "action": "success",
+            "reply": "verified ok"
+        }
+    }));
+
+    let t3_profile_dir = harness._temp.path().join("t3-profile");
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+    let control = daemon.control_plane();
+    control
+        .update_settings(DaemonSettingsPatch {
+            agy_binary_path: Some(Some(harness.upstream_bin_path.clone())),
+            t3_profile_dir: Some(Some(t3_profile_dir.clone())),
+            ..Default::default()
+        })
+        .await
+        .expect("configure settings");
+
+    let now = Utc::now();
+
+    // 1. ValidationRequired + ValidationRequired global cooldown + unrelated UnentitledModel404 cooldown.
+    let acct_val = harness
+        .insert_account(&daemon, "acct-val-rec", "Val Seat", 0, "tok-val")
+        .await;
+    let val_url = "https://accounts.google.com/v3/signin/continue?plt=test".to_owned();
+    daemon
+        .state()
+        .storage
+        .set_account_auth_status(
+            &acct_val.id,
+            AuthStatus::ValidationRequired(val_url.clone()),
+            Some(now),
+        )
+        .await
+        .expect("set ValidationRequired");
+    daemon
+        .state()
+        .storage
+        .upsert_cooldown(CooldownRecord {
+            account_id: acct_val.id.clone(),
+            scope: CooldownScope::Global,
+            reason: CooldownReason::ValidationRequired,
+            reset_at: None,
+            created_at: now,
+        })
+        .await
+        .expect("insert global ValidationRequired cooldown");
+    daemon
+        .state()
+        .storage
+        .upsert_cooldown(CooldownRecord {
+            account_id: acct_val.id.clone(),
+            scope: CooldownScope::Model("claude-opus-4-6-thinking".to_owned()),
+            reason: CooldownReason::UnentitledModel404,
+            reset_at: None,
+            created_at: now,
+        })
+        .await
+        .expect("insert unrelated model cooldown");
+
+    // refresh_quota and refresh_models MUST reject ValidationRequired without mutating state.
+    assert!(
+        control.refresh_quota(Some(&acct_val.id)).await.is_err(),
+        "refresh_quota must reject ValidationRequired"
+    );
+    assert!(
+        control.refresh_models(&acct_val.id).await.is_err(),
+        "refresh_models must reject ValidationRequired"
+    );
+    assert_eq!(
+        daemon
+            .state()
+            .storage
+            .get_account(&acct_val.id)
+            .await
+            .expect("get val")
+            .expect("exists")
+            .auth_status,
+        AuthStatus::ValidationRequired(val_url)
+    );
+
+    // Passing test_account restores Authenticated, clears ValidationRequired global cooldown,
+    // and preserves unrelated model cooldown.
+    let val_test = control
+        .test_account(
+            &acct_val.id,
+            AccountTestRequest {
+                model_id: None,
+                prompt: "hello".to_owned(),
+            },
+        )
+        .await
+        .expect("test_account on ValidationRequired seat");
+    assert!(val_test.ok);
+    let val_after = daemon
+        .state()
+        .storage
+        .get_account(&acct_val.id)
+        .await
+        .expect("get val after")
+        .expect("exists");
+    assert_eq!(val_after.auth_status, AuthStatus::Authenticated);
+    let val_cooldowns = daemon
+        .state()
+        .storage
+        .list_active_cooldowns_for_account(&acct_val.id, Utc::now())
+        .await
+        .expect("list cooldowns");
+    assert!(
+        !val_cooldowns
+            .iter()
+            .any(|c| c.scope == CooldownScope::Global),
+        "ValidationRequired global cooldown must be cleared after passing live test"
+    );
+    assert!(
+        val_cooldowns.iter().any(|c| {
+            c.scope == CooldownScope::Model("claude-opus-4-6-thinking".to_owned())
+                && c.reason == CooldownReason::UnentitledModel404
+        }),
+        "unrelated model cooldown must be preserved"
+    );
+
+    // 2. SubscriptionRequired: refresh_quota & refresh_models reject; passing test_account recovers.
+    let acct_sub = harness
+        .insert_account(&daemon, "acct-sub-rec", "Sub Seat", 1, "tok-sub")
+        .await;
+    daemon
+        .state()
+        .storage
+        .set_account_auth_status(&acct_sub.id, AuthStatus::SubscriptionRequired, Some(now))
+        .await
+        .expect("set SubscriptionRequired");
+    assert!(control.refresh_quota(Some(&acct_sub.id)).await.is_err());
+    assert!(control.refresh_models(&acct_sub.id).await.is_err());
+    let sub_test = control
+        .test_account(
+            &acct_sub.id,
+            AccountTestRequest {
+                model_id: None,
+                prompt: "hello".to_owned(),
+            },
+        )
+        .await
+        .expect("test_account on SubscriptionRequired seat");
+    assert!(sub_test.ok);
+    assert_eq!(
+        daemon
+            .state()
+            .storage
+            .get_account(&acct_sub.id)
+            .await
+            .expect("get sub after")
+            .expect("exists")
+            .auth_status,
+        AuthStatus::Authenticated
+    );
+
+    // 3. Disabled Unauthenticated account: refresh_quota rejects; passing test_account restores
+    //    auth_status = Authenticated while keeping enabled = false and NOT activating sentinel
+    //    when no enabled authenticated accounts exist.
+    control
+        .delete_account(&acct_val.id, true)
+        .await
+        .expect("delete acct_val");
+    control
+        .delete_account(&acct_sub.id, true)
+        .await
+        .expect("delete acct_sub");
+    let acct_dis = harness
+        .insert_account(&daemon, "acct-dis-unauth", "Disabled Seat", 2, "tok-dis")
+        .await;
+    control
+        .update_account(
+            &acct_dis.id,
+            AccountPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("disable seat");
+    daemon
+        .state()
+        .storage
+        .set_account_auth_status(&acct_dis.id, AuthStatus::Unauthenticated, Some(now))
+        .await
+        .expect("set Unauthenticated");
+    assert!(
+        control.refresh_quota(Some(&acct_dis.id)).await.is_err(),
+        "refresh_quota must still reject disabled seat"
+    );
+    let dis_test = control
+        .test_account(
+            &acct_dis.id,
+            AccountTestRequest {
+                model_id: None,
+                prompt: "hello".to_owned(),
+            },
+        )
+        .await
+        .expect("test_account on disabled Unauthenticated seat");
+    assert!(dis_test.ok);
+    let dis_after = daemon
+        .state()
+        .storage
+        .get_account(&acct_dis.id)
+        .await
+        .expect("get dis after")
+        .expect("exists");
+    assert_eq!(dis_after.auth_status, AuthStatus::Authenticated);
+    assert!(!dis_after.enabled, "disabled flag must remain false");
+    let sentinel_path = t3_profile_dir
+        .join("antigravity-acp")
+        .join("antigravity-oauth-token");
+    assert!(
+        !sentinel_path.exists(),
+        "disabled-only authenticated seat must NOT write T3 drop-in sentinel"
+    );
+
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}

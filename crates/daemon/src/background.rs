@@ -17,7 +17,7 @@ use agy_proxy_acp_protocol::{
 };
 use agy_proxy_core::{
     ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_USAGE_MIN_VERSION, AccountId, AccountTestRequest,
-    AccountTestResult, AuthStatus, CachedBinaryKey, CooldownScope, IpcPushEvent,
+    AccountTestResult, AuthStatus, CachedBinaryKey, CooldownReason, CooldownScope, IpcPushEvent,
     MAX_ACCOUNT_TEST_PROMPT_BYTES, ModelEntitlement, PROXY_BINARY_VERSION, PROXY_SETTINGS_JSON,
     PoolUsageOutput, QuotaSource, SETTINGS_FILENAME, ThoughtLevelOption, TurnOutcomeClassification,
     UiEvent, normalize_path_best_effort, tmp_root, validate_google_https_url,
@@ -25,8 +25,8 @@ use agy_proxy_core::{
 use agy_proxy_quota::{
     DEFAULT_USAGE_PROBE_TIMEOUT, QuotaError, RefreshTrigger, ScheduledProbe, SchedulerPoolInput,
     TurnStepBaseline, aggregate_pool_usage, classify_rpc_auth_error, classify_step_and_stop_reason,
-    inspect_turn_outcome_detailed, is_valid_session_id, probe_account_usage, select_due_accounts,
-    snapshot_baseline,
+    has_regular_oauth_token, inspect_turn_outcome_detailed, is_valid_session_id,
+    probe_account_usage, select_due_accounts, snapshot_baseline,
 };
 use agy_proxy_runtime::{
     DEFAULT_SHUTDOWN_GRACE, DiscoveredAgyBinary, EnvMode, IsolatedTempDir, ManagedAgyProcess,
@@ -214,9 +214,13 @@ pub async fn refresh_models_for_account(
         .ok_or_else(|| DaemonError::NotFound(format!("account '{account_id}' not found")))?;
 
     if !account.auth_status.is_authenticated() {
-        return Err(DaemonError::PreconditionFailed(format!(
-            "account '{account_id}' is not authenticated"
-        )));
+        let can_recover = account.auth_status == AuthStatus::Unauthenticated
+            && has_regular_oauth_token(&account.gemini_home);
+        if !can_recover {
+            return Err(DaemonError::PreconditionFailed(format!(
+                "account '{account_id}' is not authenticated"
+            )));
+        }
     }
     if state.leases.is_draining(account_id) {
         return Err(DaemonError::Conflict(format!(
@@ -302,6 +306,18 @@ pub async fn refresh_models_for_account(
         .storage
         .replace_account_models(account_id, entitlements)
         .await?;
+    if !state.leases.is_draining(account_id)
+        && let Ok(Some(latest)) = state.storage.get_account(account_id).await
+        && latest.auth_status == AuthStatus::Unauthenticated
+    {
+        let _ = state
+            .storage
+            .set_account_auth_status(account_id, AuthStatus::Authenticated, Some(Utc::now()))
+            .await;
+        state.router.clear_failure(account_id).await;
+        let _ = sync_drop_in_sentinel(state).await;
+        state.wake_scheduler();
+    }
     let home = account.gemini_home.clone();
     let log_email = tokio::task::spawn_blocking(move || {
         agy_proxy_runtime::discover_email_from_account_logs(&home)
@@ -699,8 +715,10 @@ struct PromptExecResult {
     gen2_state_error: Option<Value>,
 }
 
-/// Runs a live disposable single-prompt diagnostic test against `account_id` without mutating
-/// stored cooldowns, auth status, or model entitlements. Works even on disabled or flagged seats.
+/// Runs a live disposable single-prompt diagnostic test against `account_id`. Works even on
+/// disabled or flagged seats. Failures never mutate stored cooldowns, auth status, or model
+/// entitlements; a passing test clears stale non-authenticated status (and any
+/// `CooldownReason::ValidationRequired` global cooldown when recovering from `ValidationRequired`).
 pub async fn test_account_prompt(
     state: &DaemonState,
     account_id: &AccountId,
@@ -817,6 +835,42 @@ pub async fn test_account_prompt(
         })
         .await;
         let _ = state.storage.delete_session(sid).await;
+    }
+
+    if result.ok
+        && !state.leases.is_draining(account_id)
+        && let Ok(Some(latest)) = state.storage.get_account(account_id).await
+        && !latest.auth_status.is_authenticated()
+    {
+        let now = Utc::now();
+        let _ = state
+            .storage
+            .set_account_auth_status(account_id, AuthStatus::Authenticated, Some(now))
+            .await;
+        if matches!(latest.auth_status, AuthStatus::ValidationRequired(_))
+            && let Ok(cooldowns) = state
+                .storage
+                .list_active_cooldowns_for_account(account_id, now)
+                .await
+            && cooldowns.iter().any(|cd| {
+                cd.scope == CooldownScope::Global && cd.reason == CooldownReason::ValidationRequired
+            })
+        {
+            let _ = state
+                .storage
+                .clear_cooldown(account_id, &CooldownScope::Global)
+                .await;
+        }
+        state.router.clear_failure(account_id).await;
+        let _ = sync_drop_in_sentinel(state).await;
+        state.emit_event(UiEvent::AccountUpdated {
+            account_id: account_id.clone(),
+        });
+        state.emit_overview_if_subscribed().await;
+        state
+            .push_to_all_clients(IpcPushEvent::CatalogOrSettingsUpdated)
+            .await;
+        state.wake_scheduler();
     }
 
     Ok(result)
@@ -1784,7 +1838,10 @@ pub async fn get_pool_usage(
                                 Err(QuotaError::UnsupportedVersion(_)) => {
                                     agy_version = Some("1.5.0".to_owned());
                                 }
-                                Err(QuotaError::AuthRequired { .. }) => {
+                                Err(QuotaError::AuthRequired {
+                                    token_missing: true,
+                                    ..
+                                }) => {
                                     let now = Utc::now();
                                     let _ = state
                                         .storage
@@ -1800,6 +1857,23 @@ pub async fn get_pool_usage(
                                     });
                                     state.emit_overview_if_subscribed().await;
                                     accounts = state.storage.list_accounts().await?;
+                                }
+                                Err(
+                                    err @ QuotaError::AuthRequired {
+                                        token_missing: false,
+                                        ..
+                                    },
+                                ) => {
+                                    let now = Utc::now();
+                                    state
+                                        .quota_scheduler
+                                        .record_probe_outcome(&primary.id, now, None, false)
+                                        .await;
+                                    tracing::warn!(
+                                        account_id = %primary.id,
+                                        error = %err,
+                                        "cold usage probe reported sign-in required while token file exists; preserving auth status"
+                                    );
                                 }
                                 Err(err) => {
                                     tracing::debug!(
@@ -1855,9 +1929,13 @@ pub async fn refresh_quota_for(
             )));
         }
         if !target.auth_status.is_authenticated() {
-            return Err(DaemonError::PreconditionFailed(format!(
-                "account '{target_id}' requires authentication"
-            )));
+            let can_recover = target.auth_status == AuthStatus::Unauthenticated
+                && has_regular_oauth_token(&target.gemini_home);
+            if !can_recover {
+                return Err(DaemonError::PreconditionFailed(format!(
+                    "account '{target_id}' requires authentication"
+                )));
+            }
         }
     }
 
@@ -2151,6 +2229,26 @@ async fn execute_probe_batch(
                     {
                         return Some((account_id, DaemonError::Storage(err)));
                     }
+                    if !probe_token.is_cancelled()
+                        && !state_clone.leases.is_draining(&account_id)
+                        && let Ok(Some(latest)) = state_clone.storage.get_account(&account_id).await
+                        && latest.auth_status == AuthStatus::Unauthenticated
+                    {
+                        let _ = state_clone
+                            .storage
+                            .set_account_auth_status(&account_id, AuthStatus::Authenticated, Some(now))
+                            .await;
+                        state_clone.router.clear_failure(&account_id).await;
+                        let _ = sync_drop_in_sentinel(&state_clone).await;
+                        state_clone.emit_event(UiEvent::AccountUpdated {
+                            account_id: account_id.clone(),
+                        });
+                        state_clone.emit_overview_if_subscribed().await;
+                        state_clone
+                            .push_to_all_clients(IpcPushEvent::CatalogOrSettingsUpdated)
+                            .await;
+                        state_clone.wake_scheduler();
+                    }
                     sync_account_metadata_after_quota_probe(
                         &state_clone,
                         &account_id,
@@ -2202,23 +2300,31 @@ async fn execute_probe_batch(
                     });
                     None
                 }
-                Err(err @ QuotaError::AuthRequired { .. }) => {
+                Err(err @ QuotaError::AuthRequired { token_missing, .. }) => {
                     state_clone
                         .quota_scheduler
                         .record_probe_outcome(&account_id, now, None, false)
                         .await;
-                    let _ = state_clone
-                        .storage
-                        .set_account_auth_status(
-                            &account_id,
-                            AuthStatus::Unauthenticated,
-                            Some(now),
-                        )
-                        .await;
-                    let _ = sync_drop_in_sentinel(&state_clone).await;
-                    state_clone.emit_event(UiEvent::AccountUpdated {
-                        account_id: account_id.clone(),
-                    });
+                    if token_missing {
+                        let _ = state_clone
+                            .storage
+                            .set_account_auth_status(
+                                &account_id,
+                                AuthStatus::Unauthenticated,
+                                Some(now),
+                            )
+                            .await;
+                        let _ = sync_drop_in_sentinel(&state_clone).await;
+                        state_clone.emit_event(UiEvent::AccountUpdated {
+                            account_id: account_id.clone(),
+                        });
+                    } else {
+                        tracing::warn!(
+                            account_id = %account_id,
+                            error = %err,
+                            "usage probe reported sign-in required while token file exists; preserving auth status"
+                        );
+                    }
                     Some((account_id, DaemonError::Quota(err)))
                 }
                 Err(err) => {

@@ -9,8 +9,8 @@ use agy_proxy_core::{
     AGY_ACP_PROXY_DATA_DIR_ENV, ANTIGRAVITY_APP_DATA_DIR, AccountRecord, DATA_DIR_SIDECAR_FILENAME,
     DaemonSettings, DoctorCheck, DoctorCheckStatus, DoctorReport, IpcClientRole, IpcRequest,
     IpcResponse, LinkHealthStatus, OAUTH_TOKEN_FILENAME, SENTINEL_TOKEN_CONTENT,
-    SHARED_ANTIGRAVITY_SUBDIRS, bin_dir, normalize_path_best_effort, read_sidecar_data_dir,
-    tmp_root,
+    SHARED_ANTIGRAVITY_SUBDIRS, USAGE_SYNC_TEMP_PREFIX, USAGE_TEMP_PREFIX, bin_dir,
+    normalize_path_best_effort, read_sidecar_data_dir, tmp_root,
 };
 use agy_proxy_ipc::{RuntimePaths, is_daemon_lock_held};
 use agy_proxy_runtime::{
@@ -29,8 +29,6 @@ use crate::common::{
     CliExitError, LONG_CLI_IPC_TIMEOUT, resolve_effective_data_dir, send_ipc,
     try_connect_running_daemon,
 };
-
-const USAGE_TEMP_PREFIX: &str = ".antigravity-oauth-token.tmp-";
 
 /// Runs `agy-acp-proxy doctor [--fix] [--json]`, querying the live daemon when running or
 /// executing strict read-only offline diagnostics (plus optional `--fix` filesystem repairs)
@@ -1177,6 +1175,15 @@ fn purge_stale_usage_home_tokens(account_home: &Path) -> io::Result<()> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             if name.to_string_lossy().starts_with(USAGE_TEMP_PREFIX) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    let acp_dir = account_home.join(ANTIGRAVITY_APP_DATA_DIR);
+    if let Ok(entries) = fs::read_dir(&acp_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(USAGE_SYNC_TEMP_PREFIX) {
                 let _ = fs::remove_file(entry.path());
             }
         }

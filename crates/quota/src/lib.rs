@@ -13,9 +13,10 @@ pub use agy_proxy_core as core;
 pub use error::QuotaError;
 pub use proactive::{
     AccountUsageProbeResult, DEFAULT_USAGE_PROBE_TIMEOUT, EPOCH_ZERO_RESET_TIME,
-    EffectiveGroupState, MAX_USAGE_STDERR_BYTES, MAX_USAGE_STDOUT_BYTES, UsageTokenGuard,
-    account_token_path, aggregate_pool_usage, effective_group_state, epoch_zero_utc,
-    parse_usage_cli_output, probe_account_usage, purge_usage_home_tokens, summarize_pool_groups,
+    EffectiveGroupState, MAX_USAGE_STDERR_BYTES, MAX_USAGE_STDOUT_BYTES, USAGE_SYNC_TEMP_PREFIX,
+    UsageTokenGuard, account_token_path, aggregate_pool_usage, effective_group_state,
+    epoch_zero_utc, has_regular_oauth_token, parse_usage_cli_output, probe_account_usage,
+    purge_usage_home_tokens, summarize_pool_groups,
 };
 pub use reactive::{
     DONE_STEP_STATUS, DetailedTurnOutcome, ERROR_STEP_TYPE, MAX_ERROR_PAYLOAD_BYTES,

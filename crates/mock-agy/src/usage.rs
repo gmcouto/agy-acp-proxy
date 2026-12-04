@@ -71,6 +71,19 @@ pub fn run_usage(scenario: &MockScenario, version: &str, trace: &TraceLogger) ->
         build_usage_cli_output(&groups)
     };
 
+    let effective_rewrite = token_override
+        .and_then(|o| o.usage_rewrite_token.as_deref())
+        .or(scenario.usage_rewrite_token.as_deref());
+    if let Some(new_token) = effective_rewrite {
+        let tmp_path = token_path.with_extension(format!("mock-refresh-{}", std::process::id()));
+        if fs::write(&tmp_path, new_token).is_err() || fs::rename(&tmp_path, &token_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            eprintln!("Error: failed to simulate OAuth token refresh in usage-home");
+            trace.log_exit("usage", 1);
+            return ExitCode::from(1);
+        }
+    }
+
     match serde_json::to_string(&payload) {
         Ok(line) => {
             let mut stdout = io::stdout().lock();

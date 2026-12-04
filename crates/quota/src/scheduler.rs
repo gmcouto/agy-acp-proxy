@@ -186,7 +186,21 @@ pub fn select_due_accounts(
     let mut eligible: Vec<&AccountRecord> = input
         .accounts
         .iter()
-        .filter(|acc| acc.enabled && acc.auth_status.is_authenticated())
+        .filter(|acc| {
+            if !acc.enabled {
+                return false;
+            }
+            if acc.auth_status.is_authenticated() {
+                return true;
+            }
+            matches!(
+                (&input.trigger, &acc.auth_status),
+                (
+                    RefreshTrigger::ManualAccount(target),
+                    agy_proxy_core::AuthStatus::Unauthenticated
+                ) if *target == acc.id
+            )
+        })
         .collect();
     eligible.sort_by(|a, b| {
         a.priority_rank
@@ -1722,5 +1736,88 @@ mod tests {
         assert_eq!(manual_hot[0].account_id, target_hot);
         assert_eq!(manual_hot[0].tier, ProbeTier::Hot);
         assert_eq!(manual_hot[0].reason, ProbeReason::ManualRefresh);
+    }
+
+    #[tokio::test]
+    async fn manual_account_trigger_allows_unauthenticated_target_only_while_scheduled_and_manual_all_skip()
+     {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap();
+        let mut unauth = test_account("acct-unauth", 0, t0);
+        unauth.auth_status = AuthStatus::Unauthenticated;
+
+        let mut val_req = test_account("acct-val", 1, t0);
+        val_req.auth_status =
+            AuthStatus::ValidationRequired("https://accounts.google.com/v3/signin".to_owned());
+
+        let mut sub_req = test_account("acct-sub", 2, t0);
+        sub_req.auth_status = AuthStatus::SubscriptionRequired;
+
+        let mut disabled_unauth = test_account("acct-disabled-unauth", 3, t0);
+        disabled_unauth.enabled = false;
+        disabled_unauth.auth_status = AuthStatus::Unauthenticated;
+
+        let accounts = vec![unauth, val_req, sub_req, disabled_unauth];
+        let leased = HashSet::new();
+        let scheduler = QuotaScheduler::new(SchedulerConfig::default());
+
+        // Scheduled and ManualAll skip all non-authenticated accounts.
+        for trigger in [RefreshTrigger::Scheduled, RefreshTrigger::ManualAll] {
+            let due = scheduler
+                .plan_due_accounts(
+                    SchedulerQuery {
+                        accounts: &accounts,
+                        buckets: &[],
+                        cooldowns: &[],
+                        leased_accounts: &leased,
+                        has_active_sessions: true,
+                        has_sse_clients: true,
+                        trigger,
+                    },
+                    t0 + Duration::minutes(15),
+                )
+                .await;
+            assert!(due.is_empty(), "non-authenticated seats must be skipped");
+        }
+
+        // ManualAccount on enabled Unauthenticated target schedules it.
+        let due_unauth = scheduler
+            .plan_due_accounts(
+                SchedulerQuery {
+                    accounts: &accounts,
+                    buckets: &[],
+                    cooldowns: &[],
+                    leased_accounts: &leased,
+                    has_active_sessions: false,
+                    has_sse_clients: false,
+                    trigger: RefreshTrigger::ManualAccount(AccountId::from("acct-unauth")),
+                },
+                t0 + Duration::minutes(1),
+            )
+            .await;
+        assert_eq!(due_unauth.len(), 1);
+        assert_eq!(due_unauth[0].account_id, AccountId::from("acct-unauth"));
+        assert_eq!(due_unauth[0].reason, ProbeReason::ManualRefresh);
+
+        // ManualAccount on ValidationRequired, SubscriptionRequired, or disabled Unauthenticated returns empty.
+        for id in ["acct-val", "acct-sub", "acct-disabled-unauth"] {
+            let due = scheduler
+                .plan_due_accounts(
+                    SchedulerQuery {
+                        accounts: &accounts,
+                        buckets: &[],
+                        cooldowns: &[],
+                        leased_accounts: &leased,
+                        has_active_sessions: false,
+                        has_sse_clients: false,
+                        trigger: RefreshTrigger::ManualAccount(AccountId::from(id)),
+                    },
+                    t0 + Duration::minutes(1),
+                )
+                .await;
+            assert!(
+                due.is_empty(),
+                "ManualAccount for {id} must not be scheduled"
+            );
+        }
     }
 }
