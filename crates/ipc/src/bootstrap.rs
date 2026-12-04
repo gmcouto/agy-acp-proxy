@@ -49,12 +49,12 @@ pub struct BootstrapOptions {
 impl Default for BootstrapOptions {
     fn default() -> Self {
         Self {
-            spawn_lock_timeout: Duration::from_secs(15),
-            startup_poll_timeout: Duration::from_secs(15),
+            spawn_lock_timeout: Duration::from_secs(30),
+            startup_poll_timeout: Duration::from_secs(30),
             poll_interval: Duration::from_millis(25),
             client_connect_timeout: Duration::from_secs(3),
-            client_handshake_timeout: Duration::from_secs(5),
-            client_request_timeout: Duration::from_secs(30),
+            client_handshake_timeout: Duration::from_secs(10),
+            client_request_timeout: Duration::from_secs(60),
         }
     }
 }

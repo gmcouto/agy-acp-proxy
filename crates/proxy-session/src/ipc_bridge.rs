@@ -91,13 +91,17 @@ impl DaemonBridge {
             runtime_paths.data_dir.as_os_str().to_os_string(),
         ];
 
+        let bootstrap_options = BootstrapOptions {
+            client_request_timeout: std::time::Duration::from_secs(90),
+            ..BootstrapOptions::default()
+        };
         let (connected, push_rx) = ensure_daemon_connected_duplex(
             &runtime_paths,
             &exe_path,
             &spawn_args,
             role,
             std::process::id(),
-            BootstrapOptions::default(),
+            bootstrap_options,
         )
         .await?;
 
