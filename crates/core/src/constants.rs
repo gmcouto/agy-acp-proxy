@@ -35,6 +35,13 @@ pub const SENTINEL_TOKEN_CONTENT: &str = "proxy-pool-managed\n";
 /// OAuth token filename managed exclusively by unmodified `agy`.
 pub const OAUTH_TOKEN_FILENAME: &str = "antigravity-oauth-token";
 
+/// Temporary file prefix used when staging opaque OAuth tokens into `usage-home`.
+pub const USAGE_TEMP_PREFIX: &str = ".antigravity-oauth-token.tmp-";
+
+/// Temporary file prefix used when atomically syncing refreshed opaque OAuth tokens back to
+/// `<account_home>/antigravity-acp/`.
+pub const USAGE_SYNC_TEMP_PREFIX: &str = ".antigravity-oauth-token.sync-";
+
 /// Secondary ACP token filename managed exclusively by unmodified `agy`.
 pub const ACP_TOKEN_FILENAME: &str = "acp_token.json";
 

@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+pub use agy_proxy_core::USAGE_SYNC_TEMP_PREFIX;
 use agy_proxy_core::{
     ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_USAGE_MIN_VERSION, AccountId, AccountRecord,
     CooldownRecord, CooldownScope, OAUTH_TOKEN_FILENAME, PoolGroupQuotaSummary, PoolUsageOutput,
-    QuotaBucketSnapshot, QuotaSource, QuotaWindowKind, UsageBucketOutput, UsageCliOutput,
-    UsageCommandOutput, UsageDataOutput, UsageGroupOutput, normalize_path_best_effort,
+    QuotaBucketSnapshot, QuotaSource, QuotaWindowKind, USAGE_TEMP_PREFIX, UsageBucketOutput,
+    UsageCliOutput, UsageCommandOutput, UsageDataOutput, UsageGroupOutput,
+    normalize_path_best_effort,
 };
 use agy_proxy_runtime::{
     EnvMode, IsolatedTempDir, ManagedAgyProcess, SpawnProcessConfig, build_spawn_env_for_platform,
@@ -38,7 +40,6 @@ pub const MAX_USAGE_STDERR_BYTES: usize = 16 * 1024;
 /// Canonical epoch-0 RFC3339 timestamp string emitted for untouched quota buckets.
 pub const EPOCH_ZERO_RESET_TIME: &str = "1970-01-01T00:00:00Z";
 
-const USAGE_TEMP_PREFIX: &str = ".antigravity-oauth-token.tmp-";
 const PROCESS_SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -71,17 +72,59 @@ pub struct EffectiveGroupState {
     pub has_buckets: bool,
 }
 
+/// Opaque filesystem metadata snapshot used to detect whether an unmodified `agy` process updated
+/// a token file without ever reading, parsing, hashing, or logging its contents.
+///
+/// Note: on coarse filesystem timestamp ticks (~15.6 ms Windows, ~1–4 ms Linux), an in-place
+/// rewrite of identical byte length within a single tick could compare equal. In production, real
+/// `agy usage --json` invocations take >100 ms; tests should use atomic rename or distinct lengths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileMetadataSnapshot {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileMetadataSnapshot {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
 /// RAII drop guard managing the ephemeral copy of an account's opaque OAuth token inside
 /// `<account_home>/usage-home/.gemini/antigravity-cli/antigravity-oauth-token`.
 ///
 /// `agy usage --json` ignores `GEMINI_HOME` and reads from `HOME` / `USERPROFILE`, so this guard
 /// atomically copies the raw file bytes via `std::fs::copy` + temp/rename (`0o700` dirs / `0o600`
-/// file on Unix) without ever reading, parsing, or logging the file contents, and removes the copy
+/// file on Unix) without ever reading, parsing, or logging the file contents, optionally syncs
+/// back a refreshed opaque file if `agy usage --json` updated it, and removes the staged copy
 /// deterministically on `cleanup()` or `Drop`.
 #[derive(Debug)]
 pub struct UsageTokenGuard {
+    src_token_path: PathBuf,
+    src_snapshot: FileMetadataSnapshot,
     usage_home: PathBuf,
     usage_token_path: PathBuf,
+    staged_snapshot: FileMetadataSnapshot,
     cleaned: bool,
 }
 
@@ -91,12 +134,16 @@ impl UsageTokenGuard {
     pub fn stage(account_home: &Path) -> Result<Self, QuotaError> {
         let src_token = account_token_path(account_home);
         let src_meta = fs::symlink_metadata(&src_token)?;
-        if is_symlink_or_reparse(&src_token, &src_meta) || !src_meta.file_type().is_file() {
+        if is_symlink_or_reparse(&src_token, &src_meta)
+            || !src_meta.file_type().is_file()
+            || src_meta.len() == 0
+        {
             return Err(QuotaError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "source OAuth token path is not a regular non-symlink file",
+                "source OAuth token path is not a non-empty regular non-symlink file",
             )));
         }
+        let src_snapshot = FileMetadataSnapshot::from_metadata(&src_meta);
 
         let usage_home = account_home.join("usage-home");
         let dot_gemini = usage_home.join(".gemini");
@@ -125,6 +172,15 @@ impl UsageTokenGuard {
             return Err(QuotaError::Io(err));
         }
 
+        let staged_meta = match fs::symlink_metadata(&usage_token_path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = fs::remove_file(&usage_token_path);
+                return Err(QuotaError::Io(err));
+            }
+        };
+        let staged_snapshot = FileMetadataSnapshot::from_metadata(&staged_meta);
+
         let clean_usage_home =
             normalize_path_best_effort(&usage_home).unwrap_or_else(|_| usage_home.clone());
         let clean_token_path = clean_usage_home
@@ -133,8 +189,11 @@ impl UsageTokenGuard {
             .join(OAUTH_TOKEN_FILENAME);
 
         Ok(Self {
+            src_token_path: src_token,
+            src_snapshot,
             usage_home: clean_usage_home,
             usage_token_path: clean_token_path,
+            staged_snapshot,
             cleaned: false,
         })
     }
@@ -147,6 +206,82 @@ impl UsageTokenGuard {
     /// Returns the staged token path inside `usage-home`.
     pub fn token_path(&self) -> &Path {
         &self.usage_token_path
+    }
+
+    /// If `agy usage --json` modified the staged opaque token file inside `usage-home`, atomically
+    /// copies it back to `<account_home>/antigravity-acp/antigravity-oauth-token` with `0o600`
+    /// permissions, provided the source token file was NOT concurrently modified or deleted.
+    ///
+    /// Returns `Ok(true)` when a refreshed token was synced back, or `Ok(false)` when no update
+    /// was needed or sync-back was skipped to avoid clobbering concurrent changes.
+    pub fn sync_back_if_refreshed(&self) -> Result<bool, QuotaError> {
+        if self.cleaned {
+            return Ok(false);
+        }
+
+        let staged_meta = match fs::symlink_metadata(&self.usage_token_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(QuotaError::Io(err)),
+        };
+        if is_symlink_or_reparse(&self.usage_token_path, &staged_meta)
+            || !staged_meta.file_type().is_file()
+            || staged_meta.len() == 0
+        {
+            return Ok(false);
+        }
+
+        let after_staged = FileMetadataSnapshot::from_metadata(&staged_meta);
+        if after_staged == self.staged_snapshot {
+            return Ok(false);
+        }
+
+        if !self.source_matches_snapshot() {
+            return Ok(false);
+        }
+
+        let Some(parent) = self.src_token_path.parent() else {
+            return Ok(false);
+        };
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(
+            "{USAGE_SYNC_TEMP_PREFIX}{}-{seq}",
+            std::process::id()
+        ));
+
+        if let Err(err) = fs::copy(&self.usage_token_path, &temp_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(QuotaError::Io(err));
+        }
+
+        if let Err(err) = enforce_file_0600(&temp_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(QuotaError::Io(err));
+        }
+
+        // Narrow TOCTOU window: re-verify source is still the exact regular non-symlink file we
+        // staged from before atomically replacing it.
+        if !self.source_matches_snapshot() {
+            let _ = fs::remove_file(&temp_path);
+            return Ok(false);
+        }
+
+        if let Err(err) = fs::rename(&temp_path, &self.src_token_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(QuotaError::Io(err));
+        }
+
+        Ok(true)
+    }
+
+    fn source_matches_snapshot(&self) -> bool {
+        let Ok(meta) = fs::symlink_metadata(&self.src_token_path) else {
+            return false;
+        };
+        if is_symlink_or_reparse(&self.src_token_path, &meta) || !meta.file_type().is_file() {
+            return false;
+        }
+        FileMetadataSnapshot::from_metadata(&meta) == self.src_snapshot
     }
 
     /// Explicitly removes the staged token file inside `usage-home`.
@@ -178,7 +313,9 @@ impl Drop for UsageTokenGuard {
 }
 
 /// Removes any staged or leftover `.antigravity-oauth-token*` artifacts from
-/// `<account_home>/usage-home/.gemini/antigravity-cli/`.
+/// `<account_home>/usage-home/.gemini/antigravity-cli/` as well as any orphaned
+/// `.antigravity-oauth-token.sync-*` temp files from `<account_home>/antigravity-acp/`
+/// (never touching `<account_home>/antigravity-acp/antigravity-oauth-token`).
 pub fn purge_usage_home_tokens(account_home: &Path) -> Result<usize, QuotaError> {
     let cli_dir = usage_cli_dir(account_home);
     let mut removed = 0usize;
@@ -188,19 +325,38 @@ pub fn purge_usage_home_tokens(account_home: &Path) -> Result<usize, QuotaError>
         removed += 1;
     }
 
-    let entries = match fs::read_dir(&cli_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(removed),
-        Err(err) => return Err(QuotaError::Io(err)),
-    };
-
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with(USAGE_TEMP_PREFIX) && remove_file_if_present(&entry.path())? {
-            removed += 1;
+    match fs::read_dir(&cli_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with(USAGE_TEMP_PREFIX) && remove_file_if_present(&entry.path())?
+                {
+                    removed += 1;
+                }
+            }
         }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(QuotaError::Io(err)),
+    }
+
+    let acp_dir = account_home.join(ANTIGRAVITY_APP_DATA_DIR);
+    match fs::read_dir(&acp_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with(USAGE_SYNC_TEMP_PREFIX)
+                    && remove_file_if_present(&entry.path())?
+                {
+                    removed += 1;
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(QuotaError::Io(err)),
     }
 
     Ok(removed)
@@ -211,6 +367,19 @@ pub fn account_token_path(account_home: &Path) -> PathBuf {
     account_home
         .join(ANTIGRAVITY_APP_DATA_DIR)
         .join(OAUTH_TOKEN_FILENAME)
+}
+
+/// Returns `true` when `<account_home>/antigravity-acp/antigravity-oauth-token` exists as a
+/// non-empty, regular, non-symlink, non-reparse file.
+pub fn has_regular_oauth_token(account_home: &Path) -> bool {
+    let token_path = account_token_path(account_home);
+    fs::symlink_metadata(&token_path)
+        .map(|meta| {
+            !is_symlink_or_reparse(&token_path, &meta)
+                && meta.file_type().is_file()
+                && meta.len() > 0
+        })
+        .unwrap_or(false)
 }
 
 fn usage_cli_dir(account_home: &Path) -> PathBuf {
@@ -243,15 +412,12 @@ pub async fn probe_account_usage(
         }
     }
 
-    let token_path = account_token_path(account_home);
-    let token_is_regular = fs::symlink_metadata(&token_path)
-        .map(|meta| !is_symlink_or_reparse(&token_path, &meta) && meta.file_type().is_file())
-        .unwrap_or(false);
-    if !token_is_regular {
+    if !has_regular_oauth_token(account_home) {
         let _ = purge_usage_home_tokens(account_home);
         return Err(QuotaError::AuthRequired {
             account_id: account_id.clone(),
             message: "Sign in with Google to see Antigravity limits.".to_owned(),
+            token_missing: true,
         });
     }
 
@@ -307,23 +473,49 @@ pub async fn probe_account_usage(
         }
     };
 
-    token_guard.cleanup()?;
-
     if status.success() {
         if stdout_cap.truncated {
+            let _ = token_guard.cleanup();
             return Err(QuotaError::ProbeFailed(format!(
                 "agy usage --json stdout exceeded {MAX_USAGE_STDOUT_BYTES} bytes"
             )));
         }
         let now = Utc::now();
-        let (buckets, cli_output) = parse_usage_cli_output(account_id, &stdout_cap.text, now)?;
-        return Ok(AccountUsageProbeResult {
-            account_id: account_id.clone(),
-            buckets,
-            cli_output,
-            observed_at: now,
-        });
+        let parsed = parse_usage_cli_output(account_id, &stdout_cap.text, now);
+        match parsed {
+            Ok((buckets, cli_output)) => {
+                match token_guard.sync_back_if_refreshed() {
+                    Ok(true) => {
+                        tracing::debug!(
+                            account_id = %account_id,
+                            "synced refreshed OAuth token from usage-home back to account home"
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            account_id = %account_id,
+                            error = %err,
+                            "best-effort OAuth token sync-back from usage-home failed"
+                        );
+                    }
+                }
+                token_guard.cleanup()?;
+                return Ok(AccountUsageProbeResult {
+                    account_id: account_id.clone(),
+                    buckets,
+                    cli_output,
+                    observed_at: now,
+                });
+            }
+            Err(err) => {
+                let _ = token_guard.cleanup();
+                return Err(err);
+            }
+        }
     }
+
+    let _ = token_guard.cleanup();
 
     let stderr_text = stderr_cap.text.trim();
     if PLEASE_SIGN_IN_RE
@@ -333,6 +525,7 @@ pub async fn probe_account_usage(
         return Err(QuotaError::AuthRequired {
             account_id: account_id.clone(),
             message: "Sign in with Google to see Antigravity limits.".to_owned(),
+            token_missing: false,
         });
     }
 
@@ -1921,5 +2114,274 @@ mod tests {
         assert_eq!(s.exhausted_accounts, 1);
         assert!((s.min_remaining_fraction - 0.4).abs() < 1e-12);
         assert_eq!(s.earliest_reset_at, Some(reset_a));
+    }
+
+    #[test]
+    fn usage_token_guard_sync_back_handles_refresh_noop_concurrent_change_and_orphan_cleanup() {
+        let tmp = TempDir::new().expect("tempdir");
+        let acct_home = tmp.path().join("acct-sync");
+        let src_token = account_token_path(&acct_home);
+        fs::create_dir_all(src_token.parent().expect("parent")).expect("mkdir acp");
+        fs::write(&src_token, "initial-opaque-token\n").expect("write initial");
+
+        // 1. Unchanged staged token -> sync_back_if_refreshed is a no-op.
+        {
+            let mut guard = UsageTokenGuard::stage(&acct_home).expect("stage 1");
+            assert!(
+                !guard.sync_back_if_refreshed().expect("sync noop"),
+                "unchanged staged token must return Ok(false)"
+            );
+            guard.cleanup().expect("cleanup 1");
+            assert_eq!(
+                fs::read_to_string(&src_token).expect("read src 1"),
+                "initial-opaque-token\n"
+            );
+        }
+
+        // 2. Modified staged token -> synced back atomically, usage-home cleaned.
+        {
+            let mut guard = UsageTokenGuard::stage(&acct_home).expect("stage 2");
+            let refreshed_payload = "refreshed-opaque-token-payload-longer\n";
+            fs::write(guard.token_path(), refreshed_payload).expect("rewrite staged");
+            assert!(
+                guard.sync_back_if_refreshed().expect("sync refreshed"),
+                "modified staged token must be synced back"
+            );
+            guard.cleanup().expect("cleanup 2");
+            assert_eq!(
+                fs::read_to_string(&src_token).expect("read src 2"),
+                refreshed_payload
+            );
+            assert!(
+                !guard.token_path().exists(),
+                "staged token must be removed after cleanup"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::symlink_metadata(&src_token)
+                    .expect("src meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "synced token must preserve 0o600 permissions");
+            }
+        }
+
+        // 3. Concurrent modification of source token -> refuse to overwrite.
+        {
+            let mut guard = UsageTokenGuard::stage(&acct_home).expect("stage 3");
+            fs::write(guard.token_path(), "usage-stale-refresh-payload-12345\n")
+                .expect("rewrite staged 3");
+            fs::write(&src_token, "concurrent-acp-fresher-token-9999999999\n")
+                .expect("concurrent src update");
+            assert!(
+                !guard
+                    .sync_back_if_refreshed()
+                    .expect("sync skipped on concurrent update"),
+                "must NOT clobber concurrently modified source token"
+            );
+            guard.cleanup().expect("cleanup 3");
+            assert_eq!(
+                fs::read_to_string(&src_token).expect("read src 3"),
+                "concurrent-acp-fresher-token-9999999999\n"
+            );
+        }
+
+        // 4. Empty (0-byte) staged token -> refuse to overwrite.
+        {
+            let mut guard = UsageTokenGuard::stage(&acct_home).expect("stage 4");
+            fs::write(guard.token_path(), "").expect("truncate staged");
+            assert!(
+                !guard
+                    .sync_back_if_refreshed()
+                    .expect("sync skipped on empty staged"),
+                "must NOT overwrite source token with 0-byte staged file"
+            );
+            guard.cleanup().expect("cleanup 4");
+            assert_eq!(
+                fs::read_to_string(&src_token).expect("read src 4"),
+                "concurrent-acp-fresher-token-9999999999\n"
+            );
+        }
+
+        // 5. Concurrent deletion of source token -> refuse to resurrect.
+        {
+            let mut guard = UsageTokenGuard::stage(&acct_home).expect("stage 5");
+            fs::write(guard.token_path(), "refreshed-after-logout-xyz\n")
+                .expect("rewrite staged 5");
+            fs::remove_file(&src_token).expect("simulate logout deleting src");
+            assert!(
+                !guard
+                    .sync_back_if_refreshed()
+                    .expect("sync skipped on deleted src"),
+                "must NOT resurrect deleted source token"
+            );
+            guard.cleanup().expect("cleanup 5");
+            assert!(!src_token.exists(), "deleted source token must stay absent");
+        }
+
+        // 6. purge_usage_home_tokens cleans orphan `.antigravity-oauth-token.sync-*` temp files
+        //    without touching the real `antigravity-oauth-token`.
+        fs::write(&src_token, "keep-real-token\n").expect("write real token");
+        let orphan_sync = src_token
+            .parent()
+            .expect("parent")
+            .join(format!("{USAGE_SYNC_TEMP_PREFIX}999-1"));
+        fs::write(&orphan_sync, "orphan-temp").expect("write orphan sync temp");
+        let removed = purge_usage_home_tokens(&acct_home).expect("purge");
+        assert!(removed >= 1, "expected orphan sync temp file to be purged");
+        assert!(!orphan_sync.exists(), "orphan sync temp must be removed");
+        assert_eq!(
+            fs::read_to_string(&src_token).expect("real token intact"),
+            "keep-real-token\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_account_usage_distinguishes_missing_token_from_sign_in_stderr_and_syncs_refreshed_token()
+     {
+        let mock_agy = resolve_mock_agy_bin().expect("resolve mock-agy");
+        let tmp = TempDir::new().expect("tempdir");
+        let tmp_root = tmp.path().join("tmp");
+        let acct_id = AccountId::from("acct-token-sync");
+
+        // 1. Missing token -> token_missing: true.
+        let acct_missing = tmp.path().join("acct-missing");
+        let err_missing = probe_account_usage(
+            &mock_agy,
+            Some("1.5.24"),
+            &acct_id,
+            &acct_missing,
+            &tmp_root,
+            &[],
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("missing token should fail");
+        assert!(
+            matches!(
+                err_missing,
+                QuotaError::AuthRequired {
+                    token_missing: true,
+                    ..
+                }
+            ),
+            "expected AuthRequired {{ token_missing: true }}, got: {err_missing:?}"
+        );
+
+        // 1b. 0-byte empty token -> has_regular_oauth_token == false, stage fails, and
+        //     probe_account_usage returns AuthRequired { token_missing: true }.
+        let acct_empty = tmp.path().join("acct-empty");
+        let empty_token = account_token_path(&acct_empty);
+        fs::create_dir_all(empty_token.parent().expect("parent")).expect("mkdir acp empty");
+        fs::write(&empty_token, "").expect("write 0-byte token");
+        assert!(
+            !has_regular_oauth_token(&acct_empty),
+            "0-byte token must not count as a regular OAuth token"
+        );
+        assert!(
+            UsageTokenGuard::stage(&acct_empty).is_err(),
+            "UsageTokenGuard::stage must reject 0-byte source token"
+        );
+        let err_empty = probe_account_usage(
+            &mock_agy,
+            Some("1.5.24"),
+            &acct_id,
+            &acct_empty,
+            &tmp_root,
+            &[],
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("0-byte token should fail");
+        assert!(
+            matches!(
+                err_empty,
+                QuotaError::AuthRequired {
+                    token_missing: true,
+                    ..
+                }
+            ),
+            "expected AuthRequired {{ token_missing: true }} for 0-byte token, got: {err_empty:?}"
+        );
+
+        // 2. Existing token + `Please sign in` stderr -> token_missing: false.
+        let acct_present = tmp.path().join("acct-present");
+        let src_token = account_token_path(&acct_present);
+        fs::create_dir_all(src_token.parent().expect("parent")).expect("mkdir acp");
+        fs::write(&src_token, "tok-original\n").expect("write token");
+
+        let sign_in_scenario = tmp.path().join("scenario-signin.json");
+        fs::write(
+            &sign_in_scenario,
+            r#"{"version":"1.5.24","usage_error":{"exit_code":1,"stderr":"Error: Please sign in to view account usage."}}"#,
+        )
+        .expect("write sign-in scenario");
+        let env_sign_in = vec![(
+            "MOCK_AGY_SCENARIO".to_owned(),
+            sign_in_scenario.to_string_lossy().into_owned(),
+        )];
+        let err_sign_in = probe_account_usage(
+            &mock_agy,
+            Some("1.5.24"),
+            &acct_id,
+            &acct_present,
+            &tmp_root,
+            &env_sign_in,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("sign-in stderr should fail");
+        assert!(
+            matches!(
+                err_sign_in,
+                QuotaError::AuthRequired {
+                    token_missing: false,
+                    ..
+                }
+            ),
+            "expected AuthRequired {{ token_missing: false }}, got: {err_sign_in:?}"
+        );
+        assert!(
+            !usage_cli_dir(&acct_present)
+                .join(OAUTH_TOKEN_FILENAME)
+                .exists(),
+            "staged usage token must be cleaned up on sign-in error"
+        );
+
+        // 3. Successful probe that refreshes token in usage-home -> synced back to src_token.
+        let refresh_scenario = tmp.path().join("scenario-refresh.json");
+        fs::write(
+            &refresh_scenario,
+            r#"{"version":"1.5.24","usage_rewrite_token":"tok-refreshed-by-usage-cli-v2\n"}"#,
+        )
+        .expect("write refresh scenario");
+        let env_refresh = vec![(
+            "MOCK_AGY_SCENARIO".to_owned(),
+            refresh_scenario.to_string_lossy().into_owned(),
+        )];
+        let probe_res = probe_account_usage(
+            &mock_agy,
+            Some("1.5.24"),
+            &acct_id,
+            &acct_present,
+            &tmp_root,
+            &env_refresh,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("refreshing usage probe should succeed");
+        assert!(!probe_res.buckets.is_empty());
+        assert_eq!(
+            fs::read_to_string(&src_token).expect("read synced token"),
+            "tok-refreshed-by-usage-cli-v2\n"
+        );
+        assert!(
+            !usage_cli_dir(&acct_present)
+                .join(OAUTH_TOKEN_FILENAME)
+                .exists(),
+            "staged usage token must be removed after sync-back"
+        );
     }
 }

@@ -172,6 +172,9 @@ pub struct UsageOverrideSpec {
     pub usage_groups: Option<Vec<UsageGroupSpec>>,
     /// Simulated failure for this token.
     pub usage_error: Option<UsageErrorSpec>,
+    /// Optional replacement token payload atomically written to `usage-home` on `usage --json`
+    /// success to simulate `agy usage` refreshing an expired OAuth access token.
+    pub usage_rewrite_token: Option<String>,
 }
 
 /// Model descriptor offered by `mock-agy` in `configOptions`.
@@ -458,6 +461,9 @@ pub struct MockScenario {
     pub usage_groups: Option<Vec<UsageGroupSpec>>,
     /// Error simulation for `usage --json`.
     pub usage_error: Option<UsageErrorSpec>,
+    /// Optional replacement token payload atomically written to `usage-home` on `usage --json`
+    /// success to simulate `agy usage` refreshing an expired OAuth access token.
+    pub usage_rewrite_token: Option<String>,
     /// Token-keyed `usage --json` overrides for multi-account pool tests.
     pub usage_by_token: HashMap<String, UsageOverrideSpec>,
     /// Custom offered models and per-model `thought_level` options.

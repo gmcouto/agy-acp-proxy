@@ -22,6 +22,10 @@ pub enum QuotaError {
         account_id: AccountId,
         /// Safe diagnostic message (never contains token contents).
         message: String,
+        /// `true` when `<account_home>/antigravity-acp/antigravity-oauth-token` is missing or not a
+        /// regular non-symlink file on disk; `false` when the token file exists and `agy usage`
+        /// exited with a sign-in prompt (which may be a transient OAuth refresh error).
+        token_missing: bool,
     },
 
     /// `agy usage --json` failed to spawn, timed out, exited non-zero, or returned invalid JSON.

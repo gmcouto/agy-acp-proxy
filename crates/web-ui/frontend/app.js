@@ -2091,6 +2091,9 @@ function openTestAccountModal(acct) {
             signal: controller.signal,
           });
           renderTestResult(res);
+          if (res && res.ok) {
+            refreshPoolData({ silent: true });
+          }
         } catch (err) {
           if (err && err.name === "AbortError") return;
           resultContainer.replaceChildren(
@@ -2115,7 +2118,7 @@ function openTestAccountModal(acct) {
     h(
       "div",
       { className: "alert alert-info" },
-      `Runs a disposable one-turn probe directly on "${rec.label}" (${effectiveAccountTier(rec).value || rec.id}) without touching pool cooldowns or account status.`,
+      `Runs a disposable one-turn probe directly on "${rec.label}" (${effectiveAccountTier(rec).value || rec.id}). Failures never add cooldowns or penalize the seat; a passing test clears stale auth or verification flags.`,
     ),
     h("label", { className: "field" }, h("span", { textContent: "Model" }), modelSelect),
     customModelRow,
