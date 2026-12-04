@@ -17,9 +17,16 @@ pub enum WebUiError {
     /// Failed to initialize HMAC context for CSRF token verification.
     #[error("failed to initialize CSRF verification key: {0}")]
     Crypto(String),
-    /// Binding `127.0.0.1` listener failed.
-    #[error("failed to bind Web UI loopback listener on port {port}: {source}")]
+    /// Requested Tailscale/Tailnet binding, but no active Tailscale interface was detected.
+    #[error(
+        "Tailscale network was not detected (ensure Tailscale is running, or pass `--host 0.0.0.0` to listen on all interfaces)"
+    )]
+    TailscaleNotDetected,
+    /// Binding the Web UI TCP listener failed.
+    #[error("failed to bind Web UI listener on {host}:{port}: {source}")]
     Bind {
+        /// Requested bind host/IP.
+        host: String,
         /// Requested port.
         port: u16,
         /// Underlying I/O error.

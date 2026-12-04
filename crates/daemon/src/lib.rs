@@ -12,6 +12,7 @@ pub mod service;
 pub mod state;
 
 pub use agy_proxy_core as core;
+pub use agy_proxy_web_ui::{TailscaleInfo, detect_tailscale};
 pub use error::{DaemonError, DaemonResult};
 pub use ipc_handler::DaemonIpcHandler;
 pub use leases::{DisconnectReleaseReport, LeaseManager, SessionLockEntry};

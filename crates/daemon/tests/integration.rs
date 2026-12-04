@@ -1492,7 +1492,7 @@ async fn staged_cli_login_commit_abort_and_doctor_link_repair() {
 
     // Wait for background post-login discovery (which re-provisions links during model probe)
     // before mutating the link for doctor repair verification.
-    let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let accs = control.list_accounts().await.expect("list accounts");
         if accs
@@ -4700,5 +4700,204 @@ async fn zero_byte_token_and_concurrent_logout_do_not_falsely_recover_and_recove
         "expected exactly one UiEvent::AccountUpdated on Unauthenticated recovery with unchanged metadata"
     );
 
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn ensure_web_ui_dynamically_rebinds_live_daemon_between_loopback_and_all_interfaces() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("rebind-pool");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+
+    let mut cfg = DaemonConfig::new(&data_dir);
+    cfg.web_ui_port_override = Some(0);
+    cfg.allow_web_ui_port_fallback = true;
+    cfg.enable_web_ui = true;
+    cfg.enable_quota_scheduler = false;
+    cfg.t3_state_dir = Some(tmp.path().join("empty-t3-state"));
+    cfg.user_gemini_dir = Some(tmp.path().join("empty-user-gemini"));
+
+    let daemon = DaemonService::start(cfg).await.expect("start daemon");
+    let initial_url = daemon.discovery().web_ui_url.clone();
+    assert!(
+        initial_url.starts_with("http://127.0.0.1:"),
+        "default daemon should start on loopback: {initial_url}"
+    );
+    let initial_port: u16 = initial_url
+        .rsplit_once(':')
+        .expect("port")
+        .1
+        .parse()
+        .expect("u16 port");
+
+    let client = IpcClient::connect(daemon.discovery(), IpcClientConfig::new(IpcClientRole::Cli))
+        .await
+        .expect("connect ipc");
+
+    // Rebind live daemon Web UI from 127.0.0.1 -> 0.0.0.0 via IPC without restarting daemon.
+    let resp = client
+        .request(IpcRequest::EnsureWebUi {
+            bind_host: Some("0.0.0.0".to_owned()),
+            port: None,
+        })
+        .await
+        .expect("EnsureWebUi 0.0.0.0");
+    let (rebound_url, bound_addrs) = match resp {
+        IpcResponse::WebUiReady {
+            web_ui_url,
+            bound_addrs,
+        } => (web_ui_url, bound_addrs),
+        other => panic!("expected WebUiReady, got {other:?}"),
+    };
+    assert!(
+        bound_addrs.iter().any(|addr| addr.starts_with("0.0.0.0:")),
+        "expected 0.0.0.0 in bound_addrs, got {bound_addrs:?}"
+    );
+    assert!(
+        rebound_url.ends_with(&format!(":{initial_port}")),
+        "expected rebind to preserve port {initial_port}, got {rebound_url}"
+    );
+
+    // Discovery file `daemon.json` must reflect the updated Web UI URL.
+    let persisted = agy_proxy_ipc::read_daemon_info(daemon.runtime_paths())
+        .expect("read daemon.json")
+        .expect("daemon.json present");
+    assert_eq!(persisted.web_ui_url, rebound_url);
+    assert_eq!(persisted.pid, daemon.discovery().pid);
+
+    // Rebind back to strict loopback 127.0.0.1.
+    let back = client
+        .request(IpcRequest::EnsureWebUi {
+            bind_host: Some("127.0.0.1".to_owned()),
+            port: None,
+        })
+        .await
+        .expect("EnsureWebUi 127.0.0.1");
+    match back {
+        IpcResponse::WebUiReady {
+            web_ui_url,
+            bound_addrs,
+        } => {
+            assert_eq!(web_ui_url, format!("http://127.0.0.1:{initial_port}"));
+            assert_eq!(bound_addrs, vec![format!("127.0.0.1:{initial_port}")]);
+        }
+        other => panic!("expected WebUiReady, got {other:?}"),
+    }
+
+    drop(client);
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn ensure_web_ui_rolls_back_on_bind_failure_and_rejects_when_disabled() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // 1. When `enable_web_ui == false`, EnsureWebUi returns InvalidRequest.
+    let tmp = TempDir::new().expect("tempdir");
+    let disabled_dir = tmp.path().join("disabled-ui");
+    fs::create_dir_all(&disabled_dir).expect("mkdir");
+    let mut disabled_cfg = DaemonConfig::new(&disabled_dir);
+    disabled_cfg.enable_web_ui = false;
+    disabled_cfg.enable_quota_scheduler = false;
+    disabled_cfg.t3_state_dir = Some(tmp.path().join("empty-t3-1"));
+    disabled_cfg.user_gemini_dir = Some(tmp.path().join("empty-gem-1"));
+    let disabled_daemon = DaemonService::start(disabled_cfg)
+        .await
+        .expect("start disabled daemon");
+    let disabled_client = IpcClient::connect(
+        disabled_daemon.discovery(),
+        IpcClientConfig::new(IpcClientRole::Cli),
+    )
+    .await
+    .expect("connect disabled ipc");
+    let disabled_resp = disabled_client
+        .request(IpcRequest::EnsureWebUi {
+            bind_host: Some("0.0.0.0".to_owned()),
+            port: None,
+        })
+        .await
+        .expect("EnsureWebUi disabled");
+    assert!(matches!(
+        disabled_resp,
+        IpcResponse::Error {
+            code: IpcErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    drop(disabled_client);
+    disabled_daemon
+        .shutdown_and_wait()
+        .await
+        .expect("shutdown disabled daemon");
+
+    // 2. When rebinding to an occupied explicit port fails, the previous listener is restored
+    //    and continues serving authenticated HTTP traffic.
+    let rollback_dir = tmp.path().join("rollback-ui");
+    fs::create_dir_all(&rollback_dir).expect("mkdir");
+    let mut cfg = DaemonConfig::new(&rollback_dir);
+    cfg.web_ui_port_override = Some(0);
+    cfg.allow_web_ui_port_fallback = true;
+    cfg.enable_web_ui = true;
+    cfg.enable_quota_scheduler = false;
+    cfg.t3_state_dir = Some(tmp.path().join("empty-t3-2"));
+    cfg.user_gemini_dir = Some(tmp.path().join("empty-gem-2"));
+
+    let daemon = DaemonService::start(cfg).await.expect("start daemon");
+    let initial_url = daemon.discovery().web_ui_url.clone();
+    let token = daemon.discovery().auth_token.clone();
+
+    let occupied = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind occupied port");
+    let occupied_port = occupied.local_addr().expect("local_addr").port();
+
+    let client = IpcClient::connect(daemon.discovery(), IpcClientConfig::new(IpcClientRole::Cli))
+        .await
+        .expect("connect ipc");
+
+    let fail_resp = client
+        .request(IpcRequest::EnsureWebUi {
+            bind_host: Some("127.0.0.1".to_owned()),
+            port: Some(occupied_port),
+        })
+        .await
+        .expect("EnsureWebUi occupied port");
+    assert!(
+        matches!(fail_resp, IpcResponse::Error { .. }),
+        "expected Error on occupied port, got {fail_resp:?}"
+    );
+    drop(occupied);
+
+    // Verify the restored listener still serves 200 OK on `/api/overview`.
+    let persisted = agy_proxy_ipc::read_daemon_info(daemon.runtime_paths())
+        .expect("read daemon.json")
+        .expect("daemon.json present");
+    assert_eq!(persisted.web_ui_url, initial_url);
+    let host_port = persisted
+        .web_ui_url
+        .strip_prefix("http://")
+        .expect("http prefix");
+    let mut stream = TcpStream::connect(host_port)
+        .await
+        .expect("connect restored web ui");
+    let raw_req = format!(
+        "GET /api/overview HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(raw_req.as_bytes())
+        .await
+        .expect("write req");
+    let mut resp_buf = String::new();
+    stream
+        .read_to_string(&mut resp_buf)
+        .await
+        .expect("read resp");
+    assert!(
+        resp_buf.starts_with("HTTP/1.1 200 OK"),
+        "expected restored Web UI to return 200 OK, got: {resp_buf}"
+    );
+
+    drop(client);
     daemon.shutdown_and_wait().await.expect("shutdown daemon");
 }

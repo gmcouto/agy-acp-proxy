@@ -76,6 +76,9 @@ pub const CSRF_HEADER_NAME: &str = "x-agy-proxy-csrf";
 /// Default loopback port for the embedded Web UI HTTP/SSE server.
 pub const DEFAULT_WEB_UI_PORT: u16 = 4242;
 
+/// Default bind host for the embedded Web UI HTTP/SSE server (loopback only).
+pub const DEFAULT_WEB_UI_HOST: &str = "127.0.0.1";
+
 /// Default idle eviction timeout (seconds) for unused upstream `agy acp` child processes.
 pub const DEFAULT_IDLE_EVICT_SECS: u64 = 600;
 

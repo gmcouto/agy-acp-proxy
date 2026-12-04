@@ -45,12 +45,12 @@ We will acknowledge receipt promptly, investigate, and coordinate disclosure onc
 
 ### 3. Embedded Web UI & HTTP/SSE Hardening (`crates/web-ui`)
 
-- **Loopback-only binding:** The embedded Axum server binds strictly to `127.0.0.1:<port>` (never `0.0.0.0` or wildcard interfaces).
-- **Dynamic `Host` allowlist (DNS rebinding protection):** Every HTTP route (`/`, `/assets/*`, `/api/*`, `/api/events`) requires a single valid `Host` header (and matching URI authority, if present) matching `127.0.0.1:<bound_port>` or `localhost:<bound_port>` against the actual bound listener port.
+- **Loopback-only binding by default (opt-in Tailscale / `0.0.0.0`):** The embedded Axum server binds strictly to `127.0.0.1:<port>` by default. Operators may explicitly opt in to remote access via `--tailscale` / `--host tailscale` (binds the detected Tailscale/Tailnet IPv4 plus `127.0.0.1`), `--host auto` (Tailscale if detected, else loopback), `--host 0.0.0.0` (all interfaces), or `--host <IP>` (or persistent `config set web-ui-host <value>`).
+- **Dynamic `Host` allowlist (DNS rebinding protection):** Every HTTP route (`/`, `/assets/*`, `/api/*`, `/api/events`) requires a single valid `Host` header (and matching URI authority, if present) on the exact bound listener port. In loopback, Tailscale, and explicit-IP modes, `Host` and `Origin` are restricted to the strict allowlist (loopback + bound IP + detected Tailscale MagicDNS names). In explicit `0.0.0.0` / `::` wildcard mode, `Host` must match `<valid-host>:<bound_port>` and mutating `Origin` headers must match `http://<Host>` exactly.
 - **Constant-time Bearer authentication on all `/api/*` routes:** Every `/api/*` endpoint (`GET`, `GET /api/events` SSE, and all mutating endpoints) requires `Authorization: Bearer <token>`, constant-time compared (`subtle::ConstantTimeEq`) against the per-boot 256-bit (32-byte) cryptographic random token from `daemon.json`. Query-string `?token=` parameters are never accepted.
 - **Unauthenticated static shell & fragment scrubbing:** Only static shell routes (`/`, `/assets/*`) load without Bearer auth so the Access Token entry gate can render. When opened via `agy-acp-proxy ui` (`http://127.0.0.1:<port>/#token=<token>`), the frontend saves the token in `sessionStorage`, strips `#token=` from browser history via `window.history.replaceState`, and consumes `/api/events` SSE via `fetch()` + `ReadableStream` with Bearer headers.
 - **CSRF & payload validation on mutating `/api/*` routes:**
-  - `Origin` (when present) must match `http://127.0.0.1:<bound_port>` or `http://localhost:<bound_port>`.
+  - `Origin` (when present) must use `http://` and match the request's validated `Host` header (and active `Host` allowlist in loopback/Tailscale/explicit-IP modes).
   - `Sec-Fetch-Site` (when present) permits only `same-origin` or `none` (blocking `cross-site` and `same-site`; absent is permitted for non-browser CLI/API clients).
   - `X-Agy-Proxy-Csrf` is required and constant-time verified against the per-boot token or `HMAC-SHA256(auth_token, "agy-acp-proxy-csrf")`.
   - `Content-Type: application/json` is required whenever a mutation carries a non-empty body (capped at `2 MiB`).
@@ -80,5 +80,5 @@ We will acknowledge receipt promptly, investigate, and coordinate disclosure onc
 
 ## Threat Model Scope & Operator Responsibilities
 
-- `agy-acp-proxy` is designed for **single-user local workstations** (and SSH-tunneled headless sessions over `ssh -L`). Do not expose the Web UI port or share `AGY_ACP_PROXY_DATA_DIR` across untrusted multi-user accounts.
+- `agy-acp-proxy` is designed for **single-user local workstations** (and SSH-tunneled or Tailscale-connected remote sessions). Do not share `AGY_ACP_PROXY_DATA_DIR` across untrusted multi-user accounts. When opting into `--host 0.0.0.0` (or a LAN IP), note that HTTP traffic and Bearer tokens travel over cleartext HTTP on that network (prefer `--tailscale` for WireGuard-encrypted remote access, or `ssh -L` port forwarding) and any valid `Host:<bound_port>` can load the unauthenticated static shell (`/`, `/assets/*`) while `/api/*` remains Bearer-authenticated.
 - Ensure your use of multiple Google accounts and Antigravity subscriptions complies with Google's Antigravity Terms of Service and applicable subscription terms.

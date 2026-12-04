@@ -34,7 +34,7 @@ pub struct DaemonDiscoveryInfo {
     pub ipc_endpoint: String,
     /// Per-boot cryptographic hex authentication token shared by local IPC and Web UI Bearer auth.
     pub auth_token: String,
-    /// Loopback Web UI URL (`http://127.0.0.1:<port>`), without `#token=`.
+    /// Active Web UI base URL (`http://<host>:<port>`), without `#token=`.
     pub web_ui_url: String,
     /// Daemon startup timestamp.
     pub started_at: DateTime<Utc>,
@@ -400,6 +400,15 @@ pub enum IpcRequest {
         /// Maximum number of events to return.
         limit: usize,
     },
+    /// Ensures the daemon's embedded Web UI is bound to the requested host/port, dynamically
+    /// rebinding the listener without restarting the daemon or dropping active ACP sessions.
+    EnsureWebUi {
+        /// Optional bind host (`127.0.0.1`, `tailscale`, `auto`, `0.0.0.0`, or an IP address).
+        /// When `None`, preserves the currently active bind mode.
+        bind_host: Option<String>,
+        /// Optional TCP port. When `None`, preserves the currently bound port.
+        port: Option<u16>,
+    },
 }
 
 impl fmt::Debug for IpcRequest {
@@ -536,6 +545,13 @@ pub enum IpcResponse {
     Sessions(Vec<ActiveSessionSummary>),
     /// Failover events list.
     FailoverEvents(Vec<FailoverEventRecord>),
+    /// Confirmed live Web UI endpoint after [`IpcRequest::EnsureWebUi`].
+    WebUiReady {
+        /// Advertised base Web UI URL (without `#token=`).
+        web_ui_url: String,
+        /// All socket addresses currently bound by the Web UI server.
+        bound_addrs: Vec<String>,
+    },
     /// Structured error payload.
     Error {
         /// Machine-readable error code.

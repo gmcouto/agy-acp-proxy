@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read as _;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,10 +12,12 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use agy_proxy_core::{
-    AccountId, DaemonSettings, IpcClientRole, IpcPushEvent, LoginFlowState, UiEvent,
-    normalize_path_best_effort, tmp_root,
+    AccountId, ControlPlane, DaemonDiscoveryInfo, DaemonSettings, IpcClientRole, IpcPushEvent,
+    LoginFlowState, UiEvent, WebUiBindMode, normalize_path_best_effort, tmp_root,
 };
-use agy_proxy_ipc::{ConnectionId, IpcClientInfo, IpcConnectionSender, RuntimePaths};
+use agy_proxy_ipc::{
+    ConnectionId, IpcClientInfo, IpcConnectionSender, RuntimePaths, write_daemon_info_atomic,
+};
 use agy_proxy_quota::{QuotaScheduler, SchedulerConfig};
 use agy_proxy_router::DefaultAccountRouter;
 use agy_proxy_runtime::{
@@ -22,8 +25,10 @@ use agy_proxy_runtime::{
     build_spawn_env_for_platform, resolve_agy_binary_with_prober,
 };
 use agy_proxy_storage::StorageHandle;
+use agy_proxy_web_ui::{WebUiConfig, WebUiError, WebUiServer, detect_tailscale};
 use chrono::{DateTime, Utc};
 use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DaemonError, DaemonResult};
@@ -224,6 +229,48 @@ impl BackgroundAgySemaphore {
     }
 }
 
+/// Live embedded Web UI listener task managed by [`WebUiManager`] for dynamic rebinding.
+#[derive(Debug)]
+pub(crate) struct ActiveWebUi {
+    pub bind_mode: WebUiBindMode,
+    pub bound_port: u16,
+    pub bound_addrs: Vec<SocketAddr>,
+    pub web_ui_url: String,
+    pub stop_token: CancellationToken,
+    pub task: JoinHandle<Result<(), WebUiError>>,
+}
+
+/// Manages the live embedded Web UI listener lifecycle and supports dynamic host/port rebinding
+/// via `IpcRequest::EnsureWebUi` without restarting the daemon or dropping active ACP sessions.
+#[derive(Debug)]
+pub(crate) struct WebUiManager {
+    pub enabled: bool,
+    pub allow_port_fallback: bool,
+    pub shutting_down: bool,
+    pub discovery: Option<DaemonDiscoveryInfo>,
+    pub active: Option<ActiveWebUi>,
+}
+
+/// Spawns a [`WebUiServer`] task that logs unexpected runtime errors if the server exits
+/// before its cancellation token is triggered.
+pub(crate) fn spawn_web_ui_task(
+    server: WebUiServer,
+    stop_token: CancellationToken,
+) -> JoinHandle<Result<(), WebUiError>> {
+    let stop_for_task = stop_token.clone();
+    tokio::spawn(async move {
+        let res = server
+            .serve_with_shutdown(async move { stop_for_task.cancelled().await })
+            .await;
+        if let Err(ref err) = res
+            && !stop_token.is_cancelled()
+        {
+            tracing::error!(error = %err, "embedded Web UI server exited unexpectedly");
+        }
+        res
+    })
+}
+
 /// Core shared daemon state powering [`ControlPlane`], the duplex IPC server, and background loops.
 #[derive(Debug)]
 pub struct DaemonState {
@@ -257,8 +304,10 @@ pub struct DaemonState {
     pub(crate) init_probe_mutex: tokio::sync::Mutex<()>,
     /// Metadata-validated cache of the last resolved upstream `agy` binary.
     pub(crate) cached_binary: tokio::sync::Mutex<Option<CachedDiscovery>>,
-    /// Active loopback Web UI base URL (`http://127.0.0.1:<port>`).
+    /// Active Web UI base URL (`http://<host>:<port>`, without `#token=`).
     pub web_ui_url: RwLock<Option<String>>,
+    /// Managed Web UI listener state supporting dynamic host/port rebinding via IPC.
+    pub(crate) web_ui: tokio::sync::Mutex<WebUiManager>,
     /// Root daemon shutdown cancellation token.
     pub shutdown_token: CancellationToken,
     /// Notifier waking the background quota scheduler immediately on pool activity changes.
@@ -290,6 +339,8 @@ pub(crate) struct DaemonStateInit {
     pub base_env: Vec<(String, String)>,
     pub lease_drain_timeout: Duration,
     pub scheduler_tick_interval: Duration,
+    pub enable_web_ui: bool,
+    pub allow_web_ui_port_fallback: bool,
 }
 
 impl DaemonState {
@@ -340,6 +391,13 @@ impl DaemonState {
             init_probe_mutex: tokio::sync::Mutex::new(()),
             cached_binary: tokio::sync::Mutex::new(None),
             web_ui_url: RwLock::new(None),
+            web_ui: tokio::sync::Mutex::new(WebUiManager {
+                enabled: init.enable_web_ui,
+                allow_port_fallback: init.allow_web_ui_port_fallback,
+                shutting_down: false,
+                discovery: None,
+                active: None,
+            }),
             shutdown_token: init.shutdown_token,
             scheduler_wake: Notify::new(),
             t3_state_dir: init.t3_state_dir,
@@ -653,6 +711,241 @@ impl DaemonState {
         }
         if let Ok(overview) = crate::control::build_overview(self).await {
             self.emit_event(UiEvent::OverviewUpdated(overview));
+        }
+    }
+
+    /// Ensures the embedded Web UI is listening with the requested bind host and/or port,
+    /// dynamically rebinding the listener without restarting the daemon or dropping active ACP
+    /// sessions.
+    pub async fn ensure_web_ui(
+        &self,
+        bind_host: Option<&str>,
+        port: Option<u16>,
+    ) -> DaemonResult<(String, Vec<String>)> {
+        let mut mgr = self.web_ui.lock().await;
+        if mgr.shutting_down || self.shutdown_token.is_cancelled() {
+            return Err(DaemonError::InvalidInput(
+                "daemon is shutting down; cannot rebind Web UI".to_owned(),
+            ));
+        }
+        if !mgr.enabled {
+            return Err(DaemonError::InvalidInput(
+                "embedded Web UI server is disabled on this daemon".to_owned(),
+            ));
+        }
+
+        let target_mode = match bind_host {
+            Some(raw) => WebUiBindMode::parse(raw).map_err(DaemonError::InvalidInput)?,
+            None => match mgr.active.as_ref() {
+                Some(active) => active.bind_mode.clone(),
+                None => {
+                    let settings = self.storage.get_settings(&self.data_dir).await?;
+                    WebUiBindMode::parse(&settings.web_ui_host)
+                        .map_err(DaemonError::InvalidInput)?
+                }
+            },
+        };
+
+        let (target_port, target_fallback) = match port {
+            Some(explicit_port) => (explicit_port, false),
+            None => match mgr.active.as_ref() {
+                Some(active) => (active.bound_port, mgr.allow_port_fallback),
+                None => {
+                    let settings = self.storage.get_settings(&self.data_dir).await?;
+                    (settings.web_ui_port, mgr.allow_port_fallback)
+                }
+            },
+        };
+
+        // Pre-probe Tailscale before tearing down a healthy existing listener so an absent
+        // Tailscale interface fails fast without disrupting active Web UI/SSE clients, and so
+        // explicit `--host auto` / `--host tailscale` detects newly-started Tailscale interfaces.
+        let probed_tailscale = if matches!(target_mode, WebUiBindMode::Tailscale)
+            || (bind_host.is_some() && matches!(target_mode, WebUiBindMode::Auto))
+        {
+            detect_tailscale().await
+        } else {
+            None
+        };
+        if matches!(target_mode, WebUiBindMode::Tailscale) && probed_tailscale.is_none() {
+            return Err(DaemonError::WebUi(WebUiError::TailscaleNotDetected));
+        }
+
+        let tailscale_ip_matches_active = |active: &ActiveWebUi| -> bool {
+            match (&target_mode, &probed_tailscale) {
+                (WebUiBindMode::Tailscale, Some(ts)) => active
+                    .bound_addrs
+                    .iter()
+                    .any(|addr| addr.ip() == std::net::IpAddr::V4(ts.ipv4)),
+                (WebUiBindMode::Auto, Some(ts)) if bind_host.is_some() => active
+                    .bound_addrs
+                    .iter()
+                    .any(|addr| addr.ip() == std::net::IpAddr::V4(ts.ipv4)),
+                (WebUiBindMode::Auto, None) if bind_host.is_some() => active
+                    .bound_addrs
+                    .iter()
+                    .all(|addr| addr.ip().is_loopback()),
+                _ => true,
+            }
+        };
+
+        if let Some(active) = mgr.active.as_ref()
+            && !active.task.is_finished()
+            && active.bind_mode == target_mode
+            && (port.is_none() || port == Some(0) || port == Some(active.bound_port))
+            && tailscale_ip_matches_active(active)
+        {
+            return Ok((
+                active.web_ui_url.clone(),
+                active.bound_addrs.iter().map(ToString::to_string).collect(),
+            ));
+        }
+
+        let self_arc = self.upgrade_arc()?;
+        let auth_token = mgr
+            .discovery
+            .as_ref()
+            .map(|d| d.auth_token.clone())
+            .ok_or_else(|| {
+                DaemonError::Internal("daemon discovery metadata not initialized".to_owned())
+            })?;
+
+        let previous = mgr.active.take();
+        let rollback_cfg = previous
+            .as_ref()
+            .map(|prev| (prev.bind_mode.clone(), prev.bound_port));
+
+        if let Some(mut old) = previous {
+            old.stop_token.cancel();
+            if tokio::time::timeout(Duration::from_secs(5), &mut old.task)
+                .await
+                .is_err()
+            {
+                old.task.abort();
+                let _ = old.task.await;
+            }
+        }
+
+        if mgr.shutting_down || self.shutdown_token.is_cancelled() {
+            return Err(DaemonError::InvalidInput(
+                "daemon is shutting down; aborted Web UI rebind".to_owned(),
+            ));
+        }
+
+        let control_plane: Arc<dyn ControlPlane> = Arc::clone(&self_arc) as Arc<dyn ControlPlane>;
+        let web_config = WebUiConfig::new(target_port, target_fallback, auth_token.clone())
+            .with_bind_mode(target_mode.clone());
+
+        let server = match WebUiServer::bind(Arc::clone(&control_plane), web_config).await {
+            Ok(server) => server,
+            Err(err) => {
+                let mut restored_ok = false;
+                if !mgr.shutting_down
+                    && !self.shutdown_token.is_cancelled()
+                    && let Some((prev_mode, prev_port)) = rollback_cfg
+                {
+                    let restore_cfg = WebUiConfig::new(prev_port, true, auth_token)
+                        .with_bind_mode(prev_mode.clone());
+                    if let Ok(restored) = WebUiServer::bind(control_plane, restore_cfg).await {
+                        let restored_url = restored.base_url();
+                        let restored_port = restored.bound_port();
+                        let restored_addrs = restored.bound_addrs().to_vec();
+                        let stop_token = self.shutdown_token.child_token();
+                        let task = spawn_web_ui_task(restored, stop_token.clone());
+                        mgr.active = Some(ActiveWebUi {
+                            bind_mode: prev_mode,
+                            bound_port: restored_port,
+                            bound_addrs: restored_addrs,
+                            web_ui_url: restored_url.clone(),
+                            stop_token,
+                            task,
+                        });
+                        *self.web_ui_url.write().await = Some(restored_url.clone());
+                        if let Some(discovery) = mgr.discovery.as_mut() {
+                            discovery.web_ui_url = restored_url;
+                            let _ = write_daemon_info_atomic(&self.runtime_paths, discovery);
+                        }
+                        restored_ok = true;
+                    }
+                }
+                if !restored_ok {
+                    *self.web_ui_url.write().await = None;
+                    let shutting_down = mgr.shutting_down;
+                    if let Some(discovery) = mgr.discovery.as_mut() {
+                        discovery.web_ui_url.clear();
+                        if !shutting_down
+                            && !self.shutdown_token.is_cancelled()
+                            && let Err(write_err) =
+                                write_daemon_info_atomic(&self.runtime_paths, discovery)
+                        {
+                            tracing::warn!(
+                                error = %write_err,
+                                "failed to clear stale web_ui_url in daemon.json after bind failure"
+                            );
+                        }
+                    }
+                }
+                return Err(DaemonError::WebUi(err));
+            }
+        };
+
+        if mgr.shutting_down || self.shutdown_token.is_cancelled() {
+            return Err(DaemonError::InvalidInput(
+                "daemon is shutting down; aborted Web UI rebind".to_owned(),
+            ));
+        }
+
+        let new_url = server.base_url();
+        let new_port = server.bound_port();
+        let new_addrs = server.bound_addrs().to_vec();
+        let stop_token = self.shutdown_token.child_token();
+        let task = spawn_web_ui_task(server, stop_token.clone());
+
+        let bound_addr_strings: Vec<String> = new_addrs.iter().map(ToString::to_string).collect();
+        // Register the live task in `mgr.active` BEFORE updating `daemon.json` so a discovery
+        // write failure can never leak the bound listener or leave `mgr.active` empty.
+        mgr.active = Some(ActiveWebUi {
+            bind_mode: target_mode,
+            bound_port: new_port,
+            bound_addrs: new_addrs,
+            web_ui_url: new_url.clone(),
+            stop_token,
+            task,
+        });
+        *self.web_ui_url.write().await = Some(new_url.clone());
+
+        if let Some(discovery) = mgr.discovery.as_mut() {
+            discovery.web_ui_url = new_url.clone();
+            write_daemon_info_atomic(&self.runtime_paths, discovery)?;
+        }
+
+        tracing::info!(
+            web_ui_url = %new_url,
+            bound_addrs = ?bound_addr_strings,
+            "dynamically rebound embedded Web UI listener"
+        );
+
+        Ok((new_url, bound_addr_strings))
+    }
+
+    /// Gracefully stops the active Web UI listener task during daemon teardown and blocks any
+    /// subsequent dynamic rebinds.
+    pub(crate) async fn shutdown_web_ui(&self, timeout: Duration) {
+        let active = {
+            let mut mgr = self.web_ui.lock().await;
+            mgr.shutting_down = true;
+            mgr.active.take()
+        };
+        if let Some(mut running) = active {
+            running.stop_token.cancel();
+            if tokio::time::timeout(timeout, &mut running.task)
+                .await
+                .is_err()
+            {
+                tracing::warn!("timed out waiting for Web UI server shutdown; aborting");
+                running.task.abort();
+                let _ = running.task.await;
+            }
         }
     }
 }

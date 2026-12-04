@@ -685,6 +685,74 @@ mod tests {
         assert_eq!(map.get(&AccountId::from("acct-1")), Some(&1));
     }
 
+    #[test]
+    fn web_ui_bind_mode_parsing_and_canonicalization() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        assert_eq!(
+            WebUiBindMode::parse("127.0.0.1"),
+            Ok(WebUiBindMode::Loopback)
+        );
+        assert_eq!(
+            WebUiBindMode::parse("localhost"),
+            Ok(WebUiBindMode::Loopback)
+        );
+        assert_eq!(
+            WebUiBindMode::parse("LOOPBACK"),
+            Ok(WebUiBindMode::Loopback)
+        );
+        assert_eq!(WebUiBindMode::Loopback.as_canonical_str(), "127.0.0.1");
+
+        assert_eq!(
+            WebUiBindMode::parse("tailscale"),
+            Ok(WebUiBindMode::Tailscale)
+        );
+        assert_eq!(
+            WebUiBindMode::parse("TailNet"),
+            Ok(WebUiBindMode::Tailscale)
+        );
+        assert_eq!(WebUiBindMode::Tailscale.as_canonical_str(), "tailscale");
+
+        assert_eq!(WebUiBindMode::parse("auto"), Ok(WebUiBindMode::Auto));
+        assert_eq!(WebUiBindMode::Auto.as_canonical_str(), "auto");
+
+        assert_eq!(
+            WebUiBindMode::parse("0.0.0.0"),
+            Ok(WebUiBindMode::AllInterfaces)
+        );
+        assert_eq!(
+            WebUiBindMode::parse("all"),
+            Ok(WebUiBindMode::AllInterfaces)
+        );
+        assert_eq!(
+            WebUiBindMode::parse("any"),
+            Ok(WebUiBindMode::AllInterfaces)
+        );
+        assert_eq!(WebUiBindMode::AllInterfaces.as_canonical_str(), "0.0.0.0");
+
+        assert_eq!(
+            WebUiBindMode::parse("100.99.24.73"),
+            Ok(WebUiBindMode::Explicit(IpAddr::V4(Ipv4Addr::new(
+                100, 99, 24, 73
+            ))))
+        );
+        assert_eq!(
+            WebUiBindMode::parse("[::1]"),
+            Ok(WebUiBindMode::Explicit(IpAddr::V6(Ipv6Addr::LOCALHOST)))
+        );
+        assert_eq!(
+            WebUiBindMode::parse("::"),
+            Ok(WebUiBindMode::Explicit(IpAddr::V6(Ipv6Addr::UNSPECIFIED)))
+        );
+
+        for invalid in ["", "   ", "example.com", "127.0.0.1:4242", "http://0.0.0.0"] {
+            assert!(
+                WebUiBindMode::parse(invalid).is_err(),
+                "expected invalid bind host for {invalid:?}"
+            );
+        }
+    }
+
     #[cfg(feature = "test-support")]
     #[test]
     fn test_support_resolves_mock_agy_binary() {
