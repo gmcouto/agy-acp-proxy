@@ -1,7 +1,7 @@
 # Architecture — `agy-acp-proxy`
 
 > High-level architectural overview of `agy-acp-proxy` (`T3 Code → agy-acp-proxy → AGY`).
-> For detailed engineering invariants and `t3code/` protocol references, see [AGENTS.md](../AGENTS.md). For contributor rules and workspace verification gates, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+> For detailed engineering invariants and upstream `pingdotgg/t3code` protocol references (tracked in [t3code-reference.md](t3code-reference.md)), see [AGENTS.md](../AGENTS.md). For contributor rules and workspace verification gates, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ---
 

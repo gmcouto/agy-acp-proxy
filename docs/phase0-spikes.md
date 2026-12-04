@@ -1,6 +1,6 @@
 # Phase 0 Empirical Spikes (0.1–0.3)
 
-Verified against local `agy.exe` (`1.5.16`) on Windows (`x86_64`) and the read-only `t3code/` submodule. All live probes ran inside isolated temporary directories (`%TEMP%\agy-spike-*`) without accessing user `~/.gemini` or `~/.t3/userdata/providers/antigravity/*` credentials; all temporary directories were deleted after verification.
+Verified against local `agy.exe` (`1.5.16`) on Windows (`x86_64`) and upstream `pingdotgg/t3code` (formerly checked out as the read-only `t3code/` submodule; now tracked in [t3code-reference.md](t3code-reference.md)). All live probes ran inside isolated temporary directories (`%TEMP%\agy-spike-*`) without accessing user `~/.gemini` or `~/.t3/userdata/providers/antigravity/*` credentials; all temporary directories were deleted after verification.
 
 ---
 

@@ -253,8 +253,6 @@ cd agy-acp-proxy
 cargo build --release
 ```
 
-*(The `t3code/` submodule is strictly an optional development/protocol reference and is not required to build, test, or run `agy-acp-proxy`.)*
-
 ---
 
 ## Repository Structure
@@ -264,9 +262,8 @@ agy-acp-proxy/
 ├── .github/            # CI and 8-target GitHub Actions release workflows
 ├── assets/             # Project icon and visual assets
 ├── crates/             # Rust Cargo workspace crates (see CONTRIBUTING.md)
-├── docs/               # Architecture overview, T3 setup screenshot, and smoke checklist
+├── docs/               # Architecture overview, upstream t3code ref, T3 setup screenshot, and smoke checklist
 ├── scripts/            # Cross-platform installers (install.sh, install.ps1) and release helpers
-├── t3code/             # Read-only reference git submodule (pingdotgg/t3code)
 ├── AGENTS.md           # Engineering rules, protocol reference map, and agent guide
 ├── CHANGELOG.md        # Release changelog
 ├── Cargo.toml          # Workspace manifest and shared dependency/lint configuration

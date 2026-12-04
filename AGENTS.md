@@ -44,9 +44,9 @@ The client sees **one provider**, **one unified model catalog**, and **one conti
    - `daemon` is the sole writer for `agy-acp-proxy`'s own SQLite DB and maintains connection-scoped in-memory `session_locks` and `account_leases` (released automatically if a client disconnects or crashes).
    - Before switching an active session from Account A to Account B, terminate Account A's `agy` process tree, await full exit (so SQLite WAL checkpoints/unlocks), and only then issue `session/resume` on Account B.
    - **`virtual_session_id` MUST equal the native upstream `agy` UUID v4 `sessionId` (1:1 pass-through)** so T3's `AntigravityTextGeneration`, `AntigravityTurnOutcome`, `AntigravityChildWork`, and `AntigravitySessionFiles` (`Schema.isUUID(4)` + `<sessionId>.db`) work seamlessly.
-7. **`t3code/` submodule is strictly read-only:**
-   - Never edit, format, lint, or patch files inside `t3code/`.
-   - Keep `t3code/` excluded from Cargo workspaces, `rustfmt`, `clippy`, `cargo-deny`, and GitHub CI checkouts (`submodules: false`).
+7. **Upstream `pingdotgg/t3code` compatibility reference:**
+   - Do not re-add `t3code` as a git submodule or vendor its source tree into this repository.
+   - Track the last-verified upstream `pingdotgg/t3code` commit in [docs/t3code-reference.md](docs/t3code-reference.md) and update it periodically as upstream Antigravity/ACP behavior evolves.
 8. **Cross-platform Windows + Unix parity:**
    - Use **NTFS directory junctions** (via `junction` crate) on Windows and POSIX symlinks on Unix for shared directories so standard non-elevated Windows users need neither Administrator nor Developer Mode.
    - Use `dunce::canonicalize` whenever canonicalizing paths passed to external processes or stored in SQLite (avoids Windows `\\?\` verbatim prefixes that break Python/PyInstaller).
@@ -65,11 +65,11 @@ The client sees **one provider**, **one unified model catalog**, and **one conti
 
 ---
 
-## 3. Ground-Truth Reference Map (`t3code/` Submodule)
+## 3. Ground-Truth Reference Map (Upstream `pingdotgg/t3code`)
 
-The `t3code/` git submodule (`pingdotgg/t3code`) is our authoritative specification for how T3 Code interacts with `agy` and generic ACP agents. Read these files before designing or modifying protocol, runtime, or quota code:
+Upstream [`pingdotgg/t3code`](https://github.com/pingdotgg/t3code) (pinned reference commit tracked in [docs/t3code-reference.md](docs/t3code-reference.md)) is our authoritative specification for how T3 Code interacts with `agy` and generic ACP agents. Consult these upstream files when designing or modifying protocol, runtime, or quota code, and bump the commit reference in [docs/t3code-reference.md](docs/t3code-reference.md) periodically after auditing upstream changes:
 
-| Area | `t3code/` File(s) | Key Facts Encoded |
+| Area | `pingdotgg/t3code` File(s) | Key Facts Encoded |
 | ---- | ----------------- | ----------------- |
 | **Per-account `agy` isolation & env** | `apps/server/src/provider/antigravityAuthSupport.ts` | `--gemini-dir <dir> --app-data-dir antigravity-acp`; `GEMINI_HOME`; `SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0` to bypass OS keyring; `AGY_ACP_FORCE_FILE_STORAGE=1`; `AGY_CLI_DISABLE_AUTO_UPDATE=true`; `PYTHONUNBUFFERED=1`; `ELECTRON_RUN_AS_NODE=1`; case-insensitive removal of ambient `GEMINI_API_KEY`, `GOOGLE_*`, `GCLOUD_PROJECT`, `AGY_*`, `BROWSER`, `CHROME_CRASHPAD_PIPE_NAME`; Linux CA bundle (`NIX_SSL_CERT_FILE` first, when both `SSL_CERT_FILE` and `SSL_CERT_DIR` are unset); `settings.json` (`{"auth":{"type":"oauth-personal"}}`); placeholder/0-byte file cleanup; `--login` URL (`https://accounts.google.com/o/oauth2/auth`, `https://antigravity.google/oauth-callback`) & strict code/callback validation. |
 | **Installation, version & shim gate** | `apps/server/src/provider/AntigravityInstallation.ts`<br>`apps/server/src/provider/antigravityCliRelease.ts`<br>`apps/server/src/provider/ModelManifest.ts` | `isAntigravityCli` requires executable/realpath basename matching `/^(?:agy|antigravity)(?:\.(?:exe|cmd|bat))?$/iu`; T3 managed binary lives at `<t3_state>/tools/antigravity-acp/<platform>-<arch>/active.json` (`agy.exe` on Windows, `antigravity` on Unix); Windows handle-release retry backoff (10s @ 250ms); Linux ARM64 4 KiB page check; `versionPattern` & `< 1.5.0` `broken` refusal. |
@@ -257,11 +257,9 @@ cargo test --workspace
 
 ## 9. Git, GitHub Workflows & Subagent Workflow
 
-- **Commit Hygiene:** Use Conventional Commits (`feat:`, `fix:`, `docs:`, `ci:`, `refactor:`, `test:`). Never commit user credentials, `.db` test artifacts, or edits inside `t3code/`.
+- **Commit Hygiene:** Use Conventional Commits (`feat:`, `fix:`, `docs:`, `ci:`, `refactor:`, `test:`). Never commit user credentials or `.db` test artifacts.
 - **CI (`.github/workflows/ci.yml`):**
-  - MUST check out with **`submodules: false`** (`t3code` uses an SSH URL in `.gitmodules` and is excluded from builds/CI).
   - Run `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` on `ubuntu-latest`, `macos-latest`, and `windows-latest`, plus `cargo-deny` / `cargo-audit`.
 - **Release (`.github/workflows/release.yml`):**
-  - Pin `submodules: false`.
   - Tag-triggered (`v*`) cross-platform builds for all 8 targets (`x86_64`/`aarch64` Linux `gnu.2.28` + `musl` via pinned `zig` + `cargo-zigbuild`, macOS `aarch64` + `x86_64` via `macos-14`/`macos-15` with `MACOSX_DEPLOYMENT_TARGET=11.0`, Windows `x86_64` + `aarch64` via `windows-11-arm` or `ilammy/msvc-dev-cmd` `amd64_arm64`), producing `.tar.gz`/`.zip` archives, `SHA256SUMS`, and GitHub Release notes.
 - **Subagent Execution:** Respect the crate boundaries and non-overlapping ownership rules in §4, and run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` to verify changes.
