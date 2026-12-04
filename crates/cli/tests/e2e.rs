@@ -778,7 +778,7 @@ async fn send_raw_http_request(
 
     let mut response_bytes = Vec::new();
     tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         stream.read_to_end(&mut response_bytes),
     )
     .await

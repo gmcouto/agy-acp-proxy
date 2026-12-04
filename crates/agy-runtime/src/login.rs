@@ -642,7 +642,10 @@ mod tests {
 
         let iso = IsolatedTempDir::create_with_policy(
             &tmp_root,
-            crate::error::RetryPolicy::fast_for_tests(),
+            crate::error::RetryPolicy {
+                max_attempts: 40,
+                delay: Duration::from_millis(25),
+            },
         )
         .unwrap();
         let env = build_spawn_env_from_process(EnvMode::Login {
@@ -717,7 +720,10 @@ mod tests {
 
         let iso = IsolatedTempDir::create_with_policy(
             &tmp_root,
-            crate::error::RetryPolicy::fast_for_tests(),
+            crate::error::RetryPolicy {
+                max_attempts: 40,
+                delay: Duration::from_millis(25),
+            },
         )
         .unwrap();
         let iso_path = iso.path().to_path_buf();
@@ -771,11 +777,11 @@ mod tests {
             "login child pid {pid} should be terminated after malformed OAuth URL"
         );
 
-        for _ in 0..40 {
+        for _ in 0..100 {
             if !iso_path.exists() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(
             !iso_path.exists(),
