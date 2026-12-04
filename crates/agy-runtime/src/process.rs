@@ -305,7 +305,8 @@ impl ManagedAgyProcess {
                 Ok(Ok(status)) => {
                     self.exit_status = Some(status);
                     #[cfg(unix)]
-                    self.wait_for_unix_pgid_esrch().await?;
+                    self.drain_or_kill_unix_pgid(Duration::from_millis(250))
+                        .await?;
                     if retire_in_background {
                         self.retire_temp_dir_background();
                     }
@@ -357,7 +358,10 @@ impl ManagedAgyProcess {
         }
 
         #[cfg(unix)]
-        self.wait_for_unix_pgid_esrch().await?;
+        {
+            self.send_sigkill_to_process_group();
+            self.wait_for_unix_pgid_esrch().await?;
+        }
 
         if retire_in_background {
             self.retire_temp_dir_background();
@@ -389,6 +393,40 @@ impl ManagedAgyProcess {
                 tracing::debug!(pid = self.pid, error = %err, "SIGTERM to process group returned error");
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn send_sigkill_to_process_group(&self) {
+        let Some(pgid) = self.unix_pid() else {
+            return;
+        };
+        match rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            Err(err) => {
+                tracing::debug!(pid = self.pid, error = %err, "SIGKILL to process group returned error");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn drain_or_kill_unix_pgid(&self, soft_wait: Duration) -> Result<(), RuntimeError> {
+        let Some(pgid) = self.unix_pid() else {
+            return Ok(());
+        };
+        let soft_deadline = Instant::now() + soft_wait;
+        loop {
+            match rustix::process::test_kill_process_group(pgid) {
+                Err(rustix::io::Errno::SRCH) => return Ok(()),
+                Ok(()) | Err(_) => {
+                    if Instant::now() >= soft_deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+        self.send_sigkill_to_process_group();
+        self.wait_for_unix_pgid_esrch().await
     }
 
     #[cfg(unix)]
