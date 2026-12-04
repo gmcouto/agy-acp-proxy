@@ -309,6 +309,7 @@ pub async fn refresh_models_for_account(
     if !state.leases.is_draining(account_id)
         && let Ok(Some(latest)) = state.storage.get_account(account_id).await
         && latest.auth_status == AuthStatus::Unauthenticated
+        && has_regular_oauth_token(&latest.gemini_home)
     {
         let _ = state
             .storage
@@ -841,6 +842,7 @@ pub async fn test_account_prompt(
         && !state.leases.is_draining(account_id)
         && let Ok(Some(latest)) = state.storage.get_account(account_id).await
         && !latest.auth_status.is_authenticated()
+        && has_regular_oauth_token(&latest.gemini_home)
     {
         let now = Utc::now();
         let _ = state
@@ -1804,7 +1806,7 @@ pub async fn get_pool_usage(
                                         .await?;
                                     let acp_budget =
                                         deadline.saturating_duration_since(Instant::now());
-                                    sync_account_metadata_after_quota_probe(
+                                    let _ = sync_account_metadata_after_quota_probe(
                                         state,
                                         &primary.id,
                                         bin,
@@ -2229,10 +2231,12 @@ async fn execute_probe_batch(
                     {
                         return Some((account_id, DaemonError::Storage(err)));
                     }
+                    let mut recovered_auth = false;
                     if !probe_token.is_cancelled()
                         && !state_clone.leases.is_draining(&account_id)
                         && let Ok(Some(latest)) = state_clone.storage.get_account(&account_id).await
                         && latest.auth_status == AuthStatus::Unauthenticated
+                        && has_regular_oauth_token(&latest.gemini_home)
                     {
                         let _ = state_clone
                             .storage
@@ -2248,8 +2252,9 @@ async fn execute_probe_batch(
                             .push_to_all_clients(IpcPushEvent::CatalogOrSettingsUpdated)
                             .await;
                         state_clone.wake_scheduler();
+                        recovered_auth = true;
                     }
-                    sync_account_metadata_after_quota_probe(
+                    let metadata_changed = sync_account_metadata_after_quota_probe(
                         &state_clone,
                         &account_id,
                         &discovered_clone,
@@ -2295,9 +2300,11 @@ async fn execute_probe_batch(
                             true,
                         )
                         .await;
-                    state_clone.emit_event(UiEvent::AccountUpdated {
-                        account_id: account_id.clone(),
-                    });
+                    if !recovered_auth || metadata_changed {
+                        state_clone.emit_event(UiEvent::AccountUpdated {
+                            account_id: account_id.clone(),
+                        });
+                    }
                     None
                 }
                 Err(err @ QuotaError::AuthRequired { token_missing, .. }) => {
@@ -2734,9 +2741,9 @@ async fn sync_account_metadata_after_quota_probe(
     cli_output: Option<&agy_proxy_core::UsageCliOutput>,
     cancel_token: &CancellationToken,
     acp_tier_timeout: Duration,
-) {
+) -> bool {
     let Ok(Some(account)) = state.storage.get_account(account_id).await else {
-        return;
+        return false;
     };
 
     let cli_tier = cli_output.and_then(agy_proxy_quota::extract_tier_from_usage_cli_output);
@@ -2807,7 +2814,9 @@ async fn sync_account_metadata_after_quota_probe(
                 detected_tier_update,
             )
             .await;
+        return true;
     }
+    false
 }
 
 /// Best-effort zero-spawn backfill of `discovered_email` (from existing `agy` logs) and

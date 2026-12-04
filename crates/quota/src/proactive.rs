@@ -134,10 +134,13 @@ impl UsageTokenGuard {
     pub fn stage(account_home: &Path) -> Result<Self, QuotaError> {
         let src_token = account_token_path(account_home);
         let src_meta = fs::symlink_metadata(&src_token)?;
-        if is_symlink_or_reparse(&src_token, &src_meta) || !src_meta.file_type().is_file() {
+        if is_symlink_or_reparse(&src_token, &src_meta)
+            || !src_meta.file_type().is_file()
+            || src_meta.len() == 0
+        {
             return Err(QuotaError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "source OAuth token path is not a regular non-symlink file",
+                "source OAuth token path is not a non-empty regular non-symlink file",
             )));
         }
         let src_snapshot = FileMetadataSnapshot::from_metadata(&src_meta);
@@ -367,11 +370,15 @@ pub fn account_token_path(account_home: &Path) -> PathBuf {
 }
 
 /// Returns `true` when `<account_home>/antigravity-acp/antigravity-oauth-token` exists as a
-/// regular, non-symlink, non-reparse file.
+/// non-empty, regular, non-symlink, non-reparse file.
 pub fn has_regular_oauth_token(account_home: &Path) -> bool {
     let token_path = account_token_path(account_home);
     fs::symlink_metadata(&token_path)
-        .map(|meta| !is_symlink_or_reparse(&token_path, &meta) && meta.file_type().is_file())
+        .map(|meta| {
+            !is_symlink_or_reparse(&token_path, &meta)
+                && meta.file_type().is_file()
+                && meta.len() > 0
+        })
         .unwrap_or(false)
 }
 
@@ -2261,6 +2268,42 @@ mod tests {
                 }
             ),
             "expected AuthRequired {{ token_missing: true }}, got: {err_missing:?}"
+        );
+
+        // 1b. 0-byte empty token -> has_regular_oauth_token == false, stage fails, and
+        //     probe_account_usage returns AuthRequired { token_missing: true }.
+        let acct_empty = tmp.path().join("acct-empty");
+        let empty_token = account_token_path(&acct_empty);
+        fs::create_dir_all(empty_token.parent().expect("parent")).expect("mkdir acp empty");
+        fs::write(&empty_token, "").expect("write 0-byte token");
+        assert!(
+            !has_regular_oauth_token(&acct_empty),
+            "0-byte token must not count as a regular OAuth token"
+        );
+        assert!(
+            UsageTokenGuard::stage(&acct_empty).is_err(),
+            "UsageTokenGuard::stage must reject 0-byte source token"
+        );
+        let err_empty = probe_account_usage(
+            &mock_agy,
+            Some("1.5.24"),
+            &acct_id,
+            &acct_empty,
+            &tmp_root,
+            &[],
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("0-byte token should fail");
+        assert!(
+            matches!(
+                err_empty,
+                QuotaError::AuthRequired {
+                    token_missing: true,
+                    ..
+                }
+            ),
+            "expected AuthRequired {{ token_missing: true }} for 0-byte token, got: {err_empty:?}"
         );
 
         // 2. Existing token + `Please sign in` stderr -> token_missing: false.

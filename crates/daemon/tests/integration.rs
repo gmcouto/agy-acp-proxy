@@ -4554,3 +4554,151 @@ async fn validation_required_subscription_required_and_disabled_recovery_rules()
 
     daemon.shutdown_and_wait().await.expect("shutdown daemon");
 }
+
+#[tokio::test]
+async fn zero_byte_token_and_concurrent_logout_do_not_falsely_recover_and_recovery_dedupes_account_updated()
+ {
+    let harness = MockAgyHarness::new(json!({
+        "version": "1.6.0",
+        "require_auth_token": false,
+        "default_turn": {
+            "action": "success",
+            "reply": "ok"
+        }
+    }));
+
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+    let control = daemon.control_plane();
+    control
+        .update_settings(DaemonSettingsPatch {
+            agy_binary_path: Some(Some(harness.upstream_bin_path.clone())),
+            ..Default::default()
+        })
+        .await
+        .expect("configure agy binary");
+
+    // 1. 0-byte token file flips to Unauthenticated on refresh_quota and cannot recover via
+    //    manual refresh_quota, refresh_models, or test_account (even if mock-agy succeeded).
+    let acct_empty = harness
+        .insert_account(&daemon, "acct-zero-byte", "Zero Byte", 0, "tok-init")
+        .await;
+    let empty_tok_path = acct_empty
+        .gemini_home
+        .join("antigravity-acp")
+        .join("antigravity-oauth-token");
+    fs::write(&empty_tok_path, "").expect("truncate token to 0 bytes");
+
+    assert!(
+        control.refresh_quota(Some(&acct_empty.id)).await.is_err(),
+        "0-byte token must fail refresh_quota"
+    );
+    assert_eq!(
+        daemon
+            .state()
+            .storage
+            .get_account(&acct_empty.id)
+            .await
+            .expect("get empty")
+            .expect("exists")
+            .auth_status,
+        AuthStatus::Unauthenticated,
+        "0-byte token must be treated as token_missing: true and mark Unauthenticated"
+    );
+    assert!(control.refresh_quota(Some(&acct_empty.id)).await.is_err());
+    assert!(control.refresh_models(&acct_empty.id).await.is_err());
+
+    let empty_test = control
+        .test_account(
+            &acct_empty.id,
+            AccountTestRequest {
+                model_id: None,
+                prompt: "ping".to_owned(),
+            },
+        )
+        .await
+        .expect("test_account runs even with require_auth_token: false");
+    assert!(empty_test.ok);
+    assert_eq!(
+        daemon
+            .state()
+            .storage
+            .get_account(&acct_empty.id)
+            .await
+            .expect("get empty after test")
+            .expect("exists")
+            .auth_status,
+        AuthStatus::Unauthenticated,
+        "test_account must NOT flip Unauthenticated -> Authenticated when token file is 0-byte"
+    );
+
+    // 2. Deleted token file (simulating concurrent logout) must also prevent test_account from
+    //    restoring Authenticated.
+    fs::remove_file(&empty_tok_path).expect("remove token file");
+    let deleted_test = control
+        .test_account(
+            &acct_empty.id,
+            AccountTestRequest {
+                model_id: None,
+                prompt: "ping".to_owned(),
+            },
+        )
+        .await
+        .expect("test_account with missing token");
+    assert!(deleted_test.ok);
+    assert_eq!(
+        daemon
+            .state()
+            .storage
+            .get_account(&acct_empty.id)
+            .await
+            .expect("get deleted after test")
+            .expect("exists")
+            .auth_status,
+        AuthStatus::Unauthenticated,
+        "test_account must NOT flip Unauthenticated -> Authenticated when token file is missing"
+    );
+
+    // 3. Recovering an Unauthenticated account via refresh_quota with unchanged metadata emits
+    //    exactly ONE UiEvent::AccountUpdated for that account.
+    let acct_dedupe = harness
+        .insert_account(&daemon, "acct-dedupe", "Dedupe Seat", 1, "tok-dedupe")
+        .await;
+    // Prime discovered metadata once so the recovery refresh has metadata_changed == false.
+    control
+        .refresh_quota(Some(&acct_dedupe.id))
+        .await
+        .expect("prime metadata");
+    daemon
+        .state()
+        .storage
+        .set_account_auth_status(
+            &acct_dedupe.id,
+            AuthStatus::Unauthenticated,
+            Some(Utc::now()),
+        )
+        .await
+        .expect("mark unauth for dedupe test");
+
+    let mut events_rx = control.subscribe_events();
+    control
+        .refresh_quota(Some(&acct_dedupe.id))
+        .await
+        .expect("recover via refresh_quota");
+
+    let mut account_updated_count = 0usize;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let agy_proxy_core::UiEvent::AccountUpdated { account_id } = ev
+            && account_id == acct_dedupe.id
+        {
+            account_updated_count += 1;
+        }
+    }
+    assert_eq!(
+        account_updated_count, 1,
+        "expected exactly one UiEvent::AccountUpdated on Unauthenticated recovery with unchanged metadata"
+    );
+
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}

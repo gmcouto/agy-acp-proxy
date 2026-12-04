@@ -273,7 +273,12 @@ pub fn inspect_account_home(
 ) -> Result<AccountHomeInspection, RuntimeError> {
     let acp_dir = account_home.join(ANTIGRAVITY_APP_DATA_DIR);
     let settings_present = acp_dir.join(SETTINGS_FILENAME).is_file();
-    let token_present = fs::symlink_metadata(acp_dir.join(OAUTH_TOKEN_FILENAME)).is_ok();
+    let token_path = acp_dir.join(OAUTH_TOKEN_FILENAME);
+    let token_present = fs::symlink_metadata(&token_path)
+        .map(|meta| {
+            !is_reparse_or_symlink(&token_path) && meta.file_type().is_file() && meta.len() > 0
+        })
+        .unwrap_or(false);
     let acp_token_present = fs::symlink_metadata(acp_dir.join("acp_token.json")).is_ok();
     let usage_cli_dir = account_home
         .join("usage-home")
@@ -1356,5 +1361,44 @@ mod tests {
         let err_sub = ensure_canonical_shared_root(&real_shared)
             .expect_err("symlinked shared subdirectory must be rejected");
         assert!(matches!(err_sub, RuntimeError::HomeProvision { .. }));
+    }
+
+    #[test]
+    fn inspect_account_home_rejects_empty_zero_byte_oauth_token() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let shared = root.path().join("shared");
+        ensure_canonical_shared_root(&shared).expect("shared root");
+        let acct_home = root.path().join("acct-empty-tok");
+        provision_account_home(&acct_home, &shared, None).expect("provision");
+
+        let token_path = acct_home
+            .join(ANTIGRAVITY_APP_DATA_DIR)
+            .join(OAUTH_TOKEN_FILENAME);
+        fs::write(&token_path, "").expect("write 0-byte token");
+
+        let insp_empty = inspect_account_home(
+            &AccountId::from("acct-empty-tok"),
+            &acct_home,
+            &shared,
+            None,
+        )
+        .expect("inspect empty");
+        assert!(
+            !insp_empty.token_present,
+            "0-byte OAuth token must report token_present == false"
+        );
+
+        fs::write(&token_path, "opaque-token-bytes\n").expect("write non-empty token");
+        let insp_non_empty = inspect_account_home(
+            &AccountId::from("acct-empty-tok"),
+            &acct_home,
+            &shared,
+            None,
+        )
+        .expect("inspect non-empty");
+        assert!(
+            insp_non_empty.token_present,
+            "non-empty regular OAuth token must report token_present == true"
+        );
     }
 }
