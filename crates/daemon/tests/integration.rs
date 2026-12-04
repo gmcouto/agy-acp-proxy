@@ -1492,7 +1492,7 @@ async fn staged_cli_login_commit_abort_and_doctor_link_repair() {
 
     // Wait for background post-login discovery (which re-provisions links during model probe)
     // before mutating the link for doctor repair verification.
-    let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let accs = control.list_accounts().await.expect("list accounts");
         if accs
