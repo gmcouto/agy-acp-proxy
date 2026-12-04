@@ -1,0 +1,139 @@
+name: Cut Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump type ("current" tags the version already in Cargo.toml)'
+        required: true
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - current
+          - custom
+      custom_version:
+        description: 'Explicit semver when bump is "custom" (e.g. 0.2.0-rc.1)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Preview the version bump and diff without committing, pushing, or publishing'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cut-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Bump Version & Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Compute and apply version bump
+        id: bump
+        shell: bash
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_CUSTOM_VERSION: ${{ inputs.custom_version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/bump-version.py \
+            --bump "${INPUT_BUMP}" \
+            --custom-version "${INPUT_CUSTOM_VERSION}" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Check that tag does not already exist
+        shell: bash
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "ERROR: Tag ${TAG} already exists." >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "ERROR: Tag ${TAG} already exists on origin." >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.bump.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+
+      - name: Rust cache
+        if: steps.bump.outputs.changed == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Sync Cargo.lock and verify locked check
+        if: steps.bump.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo update --workspace
+          cargo check --workspace --locked
+
+      - name: Verify Cargo.toml matches target tag
+        shell: bash
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: python3 scripts/bump-version.py --check-tag "${TAG}"
+
+      - name: Preview diff (dry run)
+        if: inputs.dry_run
+        shell: bash
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+          CHANGED: ${{ steps.bump.outputs.changed }}
+        run: |
+          set -euo pipefail
+          echo "Dry run complete for ${TAG} (changed=${CHANGED})."
+          git status --short
+          git diff -- Cargo.toml CHANGELOG.md
+
+      - name: Commit version bump and push tag
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+          CHANGED: ${{ steps.bump.outputs.changed }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "${CHANGED}" = "true" ]; then
+            git add Cargo.toml Cargo.lock CHANGELOG.md
+            git commit -m "chore: release ${TAG}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "refs/tags/${TAG}"
+
+  publish:
+    name: Build & Publish Release
+    needs: prepare
+    if: ${{ !inputs.dry_run && needs.prepare.outputs.tag != '' }}
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+    secrets: inherit

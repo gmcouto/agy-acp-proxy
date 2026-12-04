@@ -5,6 +5,12 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.2.0)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -14,8 +20,66 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  verify:
+    name: Verify Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      release_name: ${{ steps.meta.outputs.release_name }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG}" ]; then
+            tag="${INPUT_TAG}"
+            checkout_ref="refs/tags/${tag}"
+            release_name="${tag}"
+            publish="true"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            checkout_ref="${GITHUB_REF}"
+            release_name="${tag}"
+            publish="true"
+          else
+            tag=""
+            checkout_ref="${GITHUB_REF}"
+            release_name="${GITHUB_REF_NAME}"
+            publish="false"
+          fi
+
+          is_prerelease="false"
+          if [[ "${tag}" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          echo "checkout_ref=${checkout_ref}" >> "${GITHUB_OUTPUT}"
+          echo "release_name=${release_name}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "publish=${publish}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${is_prerelease}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout release ref
+        if: steps.meta.outputs.publish == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.checkout_ref }}
+          submodules: false
+
+      - name: Verify tag matches Cargo.toml
+        if: steps.meta.outputs.publish == 'true'
+        shell: bash
+        run: python3 scripts/bump-version.py --check-tag "${{ steps.meta.outputs.tag }}"
+
   build:
     name: Build (${{ matrix.target }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -67,6 +131,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          ref: ${{ needs.verify.outputs.checkout_ref }}
           submodules: false
 
       - name: Install Rust toolchain
@@ -155,9 +220,11 @@ jobs:
       - name: Package archive (Unix)
         if: matrix.archive_ext == 'tar.gz'
         shell: bash
+        env:
+          RELEASE_NAME: ${{ needs.verify.outputs.release_name }}
         run: |
           set -euo pipefail
-          pkg_dir="agy-acp-proxy-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          pkg_dir="agy-acp-proxy-${RELEASE_NAME}-${{ matrix.target }}"
           archive_name="${pkg_dir}.tar.gz"
           mkdir -p "dist/${pkg_dir}"
           cp "target/${{ matrix.target }}/release/agy-acp-proxy" "dist/${pkg_dir}/agy-acp-proxy"
@@ -170,9 +237,11 @@ jobs:
       - name: Package archive (Windows)
         if: matrix.archive_ext == 'zip'
         shell: pwsh
+        env:
+          RELEASE_NAME: ${{ needs.verify.outputs.release_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $pkgDir = "agy-acp-proxy-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          $pkgDir = "agy-acp-proxy-$env:RELEASE_NAME-${{ matrix.target }}"
           $archiveName = "$pkgDir.zip"
           $stagePath = Join-Path "dist" $pkgDir
           New-Item -ItemType Directory -Force -Path $stagePath | Out-Null
@@ -191,7 +260,7 @@ jobs:
 
   release:
     name: Publish Release
-    needs: build
+    needs: [verify, build]
     runs-on: ubuntu-latest
     steps:
       - name: Download release archives
@@ -216,9 +285,11 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: needs.verify.outputs.publish == 'true'
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           files: |
             artifacts/*.tar.gz
