@@ -1,0 +1,39 @@
+[package]
+name = "agy-proxy-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agy-proxy-core = { workspace = true }
+chrono = { workspace = true }
+dunce = { workspace = true }
+etcetera = { workspace = true }
+hex = { workspace = true }
+process-wrap = { workspace = true, features = ["kill-on-drop"] }
+regex = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sysinfo = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+process-wrap = { workspace = true, features = ["process-group", "process-session"] }
+rustix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+junction = { workspace = true }
+process-wrap = { workspace = true, features = ["creation-flags", "job-object"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

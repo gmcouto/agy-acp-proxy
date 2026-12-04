@@ -1,0 +1,86 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gmcouto/agy-acp-proxy"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+
+[workspace.dependencies]
+# Internal workspace crates
+agy-proxy-core = { path = "crates/core" }
+agy-proxy-acp-protocol = { path = "crates/acp-protocol" }
+agy-proxy-storage = { path = "crates/storage" }
+agy-proxy-runtime = { path = "crates/agy-runtime" }
+agy-proxy-ipc = { path = "crates/ipc" }
+agy-proxy-quota = { path = "crates/quota" }
+agy-proxy-router = { path = "crates/router" }
+agy-proxy-web-ui = { path = "crates/web-ui" }
+agy-proxy-session = { path = "crates/proxy-session" }
+agy-proxy-daemon = { path = "crates/daemon" }
+
+# Async & IPC
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+tokio-stream = "0.1"
+futures-util = "0.3"
+async-trait = "0.1"
+
+# Serialization & CLI
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive", "env"] }
+
+# Storage
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+# HTTP / Web UI
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "set-header"] }
+rust-embed = "8"
+mime_guess = "2"
+http = "1"
+http-body-util = "0.1"
+hyper = "1"
+bytes = "1"
+tower-service = "0.3"
+
+# Process, OS & Filesystem
+process-wrap = { version = "8", default-features = false, features = ["tokio1"] }
+rustix = { version = "1", features = ["process", "param"] }
+junction = "1"
+etcetera = "0.11"
+sysinfo = "0.38"
+dunce = "1"
+open = "5"
+
+# Observability & Errors
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+anyhow = "1"
+
+# Time, Crypto, URLs & Matching
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+getrandom = "0.3"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+subtle = "2"
+url = "2"
+regex = "1"
+semver = "1"
+tempfile = "3"

@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            build_target: x86_64-unknown-linux-gnu.2.28
+            os: ubuntu-latest
+            use_zigbuild: true
+            archive_ext: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            build_target: aarch64-unknown-linux-gnu.2.28
+            os: ubuntu-latest
+            use_zigbuild: true
+            archive_ext: tar.gz
+          - target: x86_64-unknown-linux-musl
+            build_target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            use_zigbuild: true
+            archive_ext: tar.gz
+          - target: aarch64-unknown-linux-musl
+            build_target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            use_zigbuild: true
+            archive_ext: tar.gz
+          - target: aarch64-apple-darwin
+            build_target: aarch64-apple-darwin
+            os: macos-15
+            use_zigbuild: false
+            archive_ext: tar.gz
+          - target: x86_64-apple-darwin
+            build_target: x86_64-apple-darwin
+            os: macos-15
+            use_zigbuild: false
+            archive_ext: tar.gz
+          - target: x86_64-pc-windows-msvc
+            build_target: x86_64-pc-windows-msvc
+            os: windows-latest
+            use_zigbuild: false
+            archive_ext: zip
+          - target: aarch64-pc-windows-msvc
+            build_target: aarch64-pc-windows-msvc
+            os: windows-latest
+            use_zigbuild: false
+            msvc_arch: amd64_arm64
+            archive_ext: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Zig
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.14.1"
+
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Configure MSVC cross-compilation environment
+        if: matrix.msvc_arch != ''
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Build release binary (Linux cargo-zigbuild)
+        if: matrix.use_zigbuild
+        run: cargo zigbuild --release --locked -p agy-acp-proxy --bin agy-acp-proxy --target ${{ matrix.build_target }}
+
+      - name: Build release binary (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --release --locked -p agy-acp-proxy --bin agy-acp-proxy --target ${{ matrix.build_target }}
+
+      - name: Build release binary (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release --locked -p agy-acp-proxy --bin agy-acp-proxy --target ${{ matrix.build_target }}
+
+      - name: Package archive (Unix)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_dir="agy-acp-proxy-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          archive_name="${pkg_dir}.tar.gz"
+          mkdir -p "dist/${pkg_dir}"
+          cp "target/${{ matrix.target }}/release/agy-acp-proxy" "dist/${pkg_dir}/agy-acp-proxy"
+          chmod +x "dist/${pkg_dir}/agy-acp-proxy"
+          cp LICENSE-MIT LICENSE-APACHE README.md "dist/${pkg_dir}/"
+          tar -C dist -czf "dist/${archive_name}" "${pkg_dir}"
+          rm -rf "dist/${pkg_dir}"
+          echo "ARCHIVE_PATH=dist/${archive_name}" >> "${GITHUB_ENV}"
+
+      - name: Package archive (Windows)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgDir = "agy-acp-proxy-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          $archiveName = "$pkgDir.zip"
+          $stagePath = Join-Path "dist" $pkgDir
+          New-Item -ItemType Directory -Force -Path $stagePath | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\agy-acp-proxy.exe" (Join-Path $stagePath "agy-acp-proxy.exe")
+          Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "README.md" $stagePath
+          Compress-Archive -Path $stagePath -DestinationPath (Join-Path "dist" $archiveName) -Force
+          Remove-Item -Recurse -Force $stagePath
+          "ARCHIVE_PATH=dist/$archiveName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ env.ARCHIVE_PATH }}
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: artifacts
+        run: |
+          set -euo pipefail
+          LC_ALL=C sha256sum *.tar.gz *.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: artifacts/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/SHA256SUMS

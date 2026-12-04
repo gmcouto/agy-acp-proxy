@@ -1,0 +1,49 @@
+[package]
+name = "agy-acp-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "agy-acp-proxy"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+agy-proxy-core = { workspace = true }
+agy-proxy-daemon = { workspace = true }
+agy-proxy-ipc = { workspace = true }
+agy-proxy-runtime = { workspace = true }
+agy-proxy-session = { workspace = true }
+agy-proxy-storage = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+dunce = { workspace = true }
+hex = { workspace = true }
+open = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+junction = { workspace = true }
+
+[dev-dependencies]
+agy-proxy-acp-protocol = { workspace = true }
+agy-proxy-core = { workspace = true, features = ["test-support"] }
+rusqlite = { workspace = true }
+uuid = { workspace = true }

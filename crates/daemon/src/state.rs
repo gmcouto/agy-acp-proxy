@@ -1,0 +1,767 @@
+//! Shared daemon state, dynamic `BackgroundAgySemaphore`, binary resolution cache,
+//! IPC connection registry, and event/push fanout helpers.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use agy_proxy_core::{
+    AccountId, DaemonSettings, IpcClientRole, IpcPushEvent, LoginFlowState, UiEvent,
+    normalize_path_best_effort, tmp_root,
+};
+use agy_proxy_ipc::{ConnectionId, IpcClientInfo, IpcConnectionSender, RuntimePaths};
+use agy_proxy_quota::{QuotaScheduler, SchedulerConfig};
+use agy_proxy_router::DefaultAccountRouter;
+use agy_proxy_runtime::{
+    DiscoveredAgyBinary, EnvMode, IsolatedTempDir, RuntimeError, VersionProbeOutput,
+    build_spawn_env_for_platform, resolve_agy_binary_with_prober,
+};
+use agy_proxy_storage::StorageHandle;
+use chrono::{DateTime, Utc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, broadcast, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{DaemonError, DaemonResult};
+use crate::leases::LeaseManager;
+
+const EVENT_CHANNEL_CAPACITY: usize = 512;
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_VERSION_OUTPUT_BYTES: usize = 64 * 1024;
+const QUOTA_CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Live IPC client entry tracked by the daemon for push dispatch and active demand sensing.
+#[derive(Debug, Clone)]
+pub struct ConnectedClient {
+    /// Authenticated peer identity (`conn_id`, `client_pid`, `client_role`).
+    pub info: IpcClientInfo,
+    /// Duplex push sender for sending unsolicited [`IpcPushEvent`] frames.
+    pub sender: IpcConnectionSender,
+}
+
+/// Command dispatched to an active interactive `--login` background task.
+#[derive(Debug)]
+pub(crate) enum LoginFlowCommand {
+    Submit {
+        code_or_url: String,
+        reply: oneshot::Sender<DaemonResult<LoginFlowState>>,
+    },
+    Cancel {
+        reply: oneshot::Sender<DaemonResult<LoginFlowState>>,
+    },
+}
+
+/// In-memory active interactive `--login` or `refresh_auth` entry (holding `authorization_url`
+/// strictly in memory, never broadcast over SSE).
+#[derive(Debug)]
+pub(crate) struct ActiveLoginFlow {
+    pub state: LoginFlowState,
+    pub cmd_tx: Option<mpsc::Sender<LoginFlowCommand>>,
+    pub cancel_token: CancellationToken,
+    pub done: Arc<Notify>,
+    pub active: Arc<AtomicBool>,
+}
+
+/// Staged directory allocation for CLI `agy-acp-proxy acp --login`.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedLoginRecord {
+    pub label: String,
+    pub email_hint: Option<String>,
+    pub notes: Option<String>,
+    pub tier: Option<String>,
+    pub gemini_home: PathBuf,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedDiscovery {
+    pub configured_binary: Option<PathBuf>,
+    pub path_env: Option<String>,
+    pub binary: DiscoveredAgyBinary,
+}
+
+#[derive(Debug)]
+pub(crate) struct InFlightProbeEntry {
+    token: CancellationToken,
+    done: Arc<Notify>,
+    active: Arc<AtomicBool>,
+}
+
+/// Cancellation-safe RAII guard removing an account's in-flight quota probe registration on drop.
+#[derive(Debug)]
+pub(crate) struct ProbeRunGuard {
+    account_id: AccountId,
+    token: CancellationToken,
+    done: Arc<Notify>,
+    active: Arc<AtomicBool>,
+    registry: Arc<Mutex<HashMap<AccountId, InFlightProbeEntry>>>,
+}
+
+impl Drop for ProbeRunGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        {
+            let mut guard = lock_mutex(&self.registry);
+            if let Some(entry) = guard.get(&self.account_id)
+                && Arc::ptr_eq(&entry.done, &self.done)
+            {
+                guard.remove(&self.account_id);
+            }
+        }
+        let _ = &self.token;
+        self.done.notify_waiters();
+    }
+}
+
+#[derive(Debug)]
+struct SemaphoreLimitState {
+    desired_limit: usize,
+    current_permits: usize,
+    reducer_active: bool,
+}
+
+/// Shared bounded concurrency controller governing all background `agy` invocations (`usage --json`,
+/// `refresh_models`, and `InitializeResponse` probing) while respecting live settings updates.
+#[derive(Debug, Clone)]
+pub struct BackgroundAgySemaphore {
+    sem: Arc<Semaphore>,
+    state: Arc<Mutex<SemaphoreLimitState>>,
+}
+
+impl BackgroundAgySemaphore {
+    /// Creates a new [`BackgroundAgySemaphore`] with `initial_limit.max(1)` permits.
+    pub fn new(initial_limit: usize) -> Self {
+        let cap = initial_limit.max(1);
+        Self {
+            sem: Arc::new(Semaphore::new(cap)),
+            state: Arc::new(Mutex::new(SemaphoreLimitState {
+                desired_limit: cap,
+                current_permits: cap,
+                reducer_active: false,
+            })),
+        }
+    }
+
+    /// Exposes the underlying `Arc<Semaphore>` for sharing with [`QuotaScheduler`].
+    pub fn semaphore(&self) -> &Arc<Semaphore> {
+        &self.sem
+    }
+
+    /// Returns the currently configured concurrency limit.
+    pub fn current_limit(&self) -> usize {
+        lock_mutex(&self.state).desired_limit
+    }
+
+    /// Dynamically updates the semaphore permit count to match `new_limit.max(1)`.
+    pub fn resize(&self, new_limit: usize) {
+        let target = new_limit.max(1);
+        let mut guard = lock_mutex(&self.state);
+        guard.desired_limit = target;
+
+        if target > guard.current_permits {
+            let delta = target - guard.current_permits;
+            self.sem.add_permits(delta);
+            guard.current_permits = target;
+            return;
+        }
+
+        while guard.current_permits > target {
+            if let Ok(permit) = self.sem.try_acquire() {
+                permit.forget();
+                guard.current_permits -= 1;
+            } else {
+                break;
+            }
+        }
+
+        if guard.current_permits > target
+            && !guard.reducer_active
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            guard.reducer_active = true;
+            let sem = Arc::clone(&self.sem);
+            let state = Arc::clone(&self.state);
+            handle.spawn(async move {
+                loop {
+                    let need_more = {
+                        let st = lock_mutex(&state);
+                        st.current_permits > st.desired_limit
+                    };
+                    if !need_more {
+                        let mut st = lock_mutex(&state);
+                        st.reducer_active = false;
+                        break;
+                    }
+                    match sem.acquire().await {
+                        Ok(permit) => {
+                            let mut st = lock_mutex(&state);
+                            if st.current_permits > st.desired_limit {
+                                permit.forget();
+                                st.current_permits -= 1;
+                            } else {
+                                drop(permit);
+                                st.reducer_active = false;
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+    }
+
+    /// Acquires an owned concurrency permit for executing a background `agy` process.
+    pub async fn acquire_owned(&self) -> DaemonResult<OwnedSemaphorePermit> {
+        Arc::clone(&self.sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| DaemonError::Internal("background agy semaphore closed".to_owned()))
+    }
+}
+
+/// Core shared daemon state powering [`ControlPlane`], the duplex IPC server, and background loops.
+#[derive(Debug)]
+pub struct DaemonState {
+    /// Canonical normalized `<data_dir>`.
+    pub data_dir: PathBuf,
+    /// `$HOME`-independent runtime paths (`daemon.lock`, `daemon.json`, socket/pipe).
+    pub runtime_paths: RuntimePaths,
+    /// Sole SQLite writer handle (`<data_dir>/proxy.db`).
+    pub storage: StorageHandle,
+    /// Account selector and union model catalog builder.
+    pub router: DefaultAccountRouter,
+    /// Connection-scoped session locks, account leases, and failover serialization.
+    pub leases: LeaseManager,
+    /// Bounded semaphore governing all background `agy` invocations.
+    pub background_semaphore: BackgroundAgySemaphore,
+    /// Tiered proactive quota probe tracker & planner.
+    pub quota_scheduler: QuotaScheduler,
+    /// Base scheduler cadence parameters (overlayed dynamically with `DaemonSettings`).
+    pub base_scheduler_config: SchedulerConfig,
+    /// Broadcast channel streaming non-secret [`UiEvent`] updates to Web UI SSE clients.
+    pub event_tx: broadcast::Sender<UiEvent>,
+    /// Live authenticated IPC connections keyed by [`ConnectionId`].
+    pub ipc_connections: RwLock<HashMap<ConnectionId, ConnectedClient>>,
+    /// Active interactive Web UI / CLI `--login` flows (holds `authorization_url` in memory only).
+    pub(crate) login_flows: tokio::sync::Mutex<HashMap<String, ActiveLoginFlow>>,
+    /// Staged `--login` allocations created by `agy-acp-proxy acp --login`.
+    pub(crate) staged_logins: tokio::sync::Mutex<HashMap<String, StagedLoginRecord>>,
+    /// Currently executing per-account quota probe tokens for targeted cancellation during `refresh_auth`.
+    pub(crate) in_flight_quota_probes: Arc<Mutex<HashMap<AccountId, InFlightProbeEntry>>>,
+    /// Serializes cold `InitializeResponse` capability probes.
+    pub(crate) init_probe_mutex: tokio::sync::Mutex<()>,
+    /// Metadata-validated cache of the last resolved upstream `agy` binary.
+    pub(crate) cached_binary: tokio::sync::Mutex<Option<CachedDiscovery>>,
+    /// Active loopback Web UI base URL (`http://127.0.0.1:<port>`).
+    pub web_ui_url: RwLock<Option<String>>,
+    /// Root daemon shutdown cancellation token.
+    pub shutdown_token: CancellationToken,
+    /// Notifier waking the background quota scheduler immediately on pool activity changes.
+    pub scheduler_wake: Notify,
+    /// Optional T3 Code state directory override (`default_t3_state_dir()` when `None`).
+    pub t3_state_dir: Option<PathBuf>,
+    /// Optional user `~/.gemini` directory override (`default_user_gemini_dir()` when `None`).
+    pub user_gemini_dir: Option<PathBuf>,
+    /// Inherited environment snapshot used when discovering or spawning upstream `agy`.
+    pub base_env: Vec<(String, String)>,
+    /// Bounded timeout waiting for `EvictAccountLease` drain during `delete_account` / `refresh_auth`.
+    pub lease_drain_timeout: Duration,
+    /// Interval between background quota scheduler ticks.
+    pub scheduler_tick_interval: Duration,
+    /// Weak self-reference populated when wrapped in `Arc` via [`DaemonState::new_arc`].
+    pub(crate) weak_self: Weak<DaemonState>,
+}
+
+/// Parameters for constructing [`DaemonState`].
+#[derive(Debug, Clone)]
+pub(crate) struct DaemonStateInit {
+    pub runtime_paths: RuntimePaths,
+    pub storage: StorageHandle,
+    pub settings: DaemonSettings,
+    pub scheduler_config: SchedulerConfig,
+    pub shutdown_token: CancellationToken,
+    pub t3_state_dir: Option<PathBuf>,
+    pub user_gemini_dir: Option<PathBuf>,
+    pub base_env: Vec<(String, String)>,
+    pub lease_drain_timeout: Duration,
+    pub scheduler_tick_interval: Duration,
+}
+
+impl DaemonState {
+    pub(crate) fn new_arc(init: DaemonStateInit) -> Arc<Self> {
+        Arc::new_cyclic(|weak| {
+            let mut st = Self::new(init);
+            st.weak_self = weak.clone();
+            st
+        })
+    }
+
+    pub(crate) fn upgrade_arc(&self) -> DaemonResult<Arc<Self>> {
+        self.weak_self.upgrade().ok_or_else(|| {
+            DaemonError::Internal(
+                "DaemonState was not initialized via DaemonState::new_arc".to_owned(),
+            )
+        })
+    }
+
+    pub(crate) fn new(init: DaemonStateInit) -> Self {
+        let data_dir = init.runtime_paths.data_dir.clone();
+        let router = DefaultAccountRouter::new(init.storage.clone(), data_dir.clone());
+        let background_semaphore = BackgroundAgySemaphore::new(init.settings.max_concurrent_probes);
+        let mut scheduler_cfg = init.scheduler_config.clone();
+        scheduler_cfg.max_concurrent_probes = init.settings.max_concurrent_probes.max(1);
+        scheduler_cfg.hot_tier_size = init.settings.hot_tier_size.max(1);
+        scheduler_cfg.proactive_switch_threshold = init.settings.proactive_switch_threshold;
+        let quota_scheduler = QuotaScheduler::with_semaphore(
+            Arc::clone(background_semaphore.semaphore()),
+            scheduler_cfg.clone(),
+        );
+        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+
+        Self {
+            data_dir,
+            runtime_paths: init.runtime_paths,
+            storage: init.storage,
+            router,
+            leases: LeaseManager::new(),
+            background_semaphore,
+            quota_scheduler,
+            base_scheduler_config: scheduler_cfg,
+            event_tx,
+            ipc_connections: RwLock::new(HashMap::new()),
+            login_flows: tokio::sync::Mutex::new(HashMap::new()),
+            staged_logins: tokio::sync::Mutex::new(HashMap::new()),
+            in_flight_quota_probes: Arc::new(Mutex::new(HashMap::new())),
+            init_probe_mutex: tokio::sync::Mutex::new(()),
+            cached_binary: tokio::sync::Mutex::new(None),
+            web_ui_url: RwLock::new(None),
+            shutdown_token: init.shutdown_token,
+            scheduler_wake: Notify::new(),
+            t3_state_dir: init.t3_state_dir,
+            user_gemini_dir: init.user_gemini_dir,
+            base_env: init.base_env,
+            lease_drain_timeout: init.lease_drain_timeout,
+            scheduler_tick_interval: init.scheduler_tick_interval,
+            weak_self: Weak::new(),
+        }
+    }
+
+    /// Emits a non-secret [`UiEvent`] to any subscribed SSE listeners.
+    pub fn emit_event(&self, event: UiEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
+    /// Wakes the background quota scheduler loop early (e.g., on onboarding or client connect).
+    pub fn wake_scheduler(&self) {
+        self.scheduler_wake.notify_one();
+    }
+
+    /// Registers an authenticated IPC connection.
+    pub async fn register_ipc_connection(
+        &self,
+        client: IpcClientInfo,
+        sender: IpcConnectionSender,
+    ) {
+        let is_proxy = client.client_role == IpcClientRole::AcpProxy;
+        let conn_id = client.conn_id;
+        {
+            let mut guard = self.ipc_connections.write().await;
+            guard.insert(
+                conn_id,
+                ConnectedClient {
+                    info: client,
+                    sender,
+                },
+            );
+        }
+        if is_proxy {
+            self.wake_scheduler();
+        }
+    }
+
+    /// Unregisters an IPC connection and releases all its connection-scoped locks and leases.
+    pub async fn unregister_ipc_connection(&self, conn_id: ConnectionId) {
+        {
+            let mut guard = self.ipc_connections.write().await;
+            guard.remove(&conn_id);
+        }
+        let report = self.leases.on_disconnect(conn_id);
+        if report.released_session_locks > 0 || !report.released_accounts.is_empty() {
+            tracing::debug!(
+                conn_id = %conn_id,
+                released_sessions = report.released_session_locks,
+                released_accounts = report.released_accounts.len(),
+                "cleaned up connection-scoped locks and leases on IPC disconnect"
+            );
+            for account_id in report.released_accounts {
+                self.emit_event(UiEvent::AccountUpdated { account_id });
+            }
+            self.emit_overview_if_subscribed().await;
+        }
+    }
+
+    /// Pushes an unsolicited [`IpcPushEvent`] to all currently connected IPC clients.
+    pub async fn push_to_all_clients(&self, event: IpcPushEvent) {
+        let senders: Vec<IpcConnectionSender> = {
+            let guard = self.ipc_connections.read().await;
+            guard.values().map(|c| c.sender.clone()).collect()
+        };
+        for sender in senders {
+            if let Err(err) = sender.send_push(event.clone()).await {
+                tracing::debug!(conn_id = %sender.conn_id(), error = %err, "skipping closed IPC push target");
+            }
+        }
+    }
+
+    /// Pushes `EvictAccountLease` to ALL IPC connections currently holding leases on `account_id`.
+    pub async fn push_evict_account_lease(&self, account_id: &AccountId, reason: &str) {
+        let conn_ids = self.leases.connections_holding_account(account_id);
+        if conn_ids.is_empty() {
+            return;
+        }
+        let senders: Vec<IpcConnectionSender> = {
+            let guard = self.ipc_connections.read().await;
+            conn_ids
+                .into_iter()
+                .filter_map(|id| guard.get(&id).map(|c| c.sender.clone()))
+                .collect()
+        };
+        let event = IpcPushEvent::EvictAccountLease {
+            account_id: account_id.clone(),
+            reason: reason.to_owned(),
+        };
+        for sender in senders {
+            if let Err(err) = sender.send_push(event.clone()).await {
+                tracing::debug!(
+                    conn_id = %sender.conn_id(),
+                    account_id = %account_id,
+                    error = %err,
+                    "failed to push EvictAccountLease to IPC connection"
+                );
+            }
+        }
+    }
+
+    /// Returns `true` when at least one `agy-acp-proxy acp` IPC client is connected or any lease is active.
+    pub async fn has_active_sessions_demand(&self) -> bool {
+        if self.leases.has_any_activity() {
+            return true;
+        }
+        let guard = self.ipc_connections.read().await;
+        guard
+            .values()
+            .any(|c| c.info.client_role == IpcClientRole::AcpProxy)
+    }
+
+    /// Returns `true` when at least one Web UI SSE subscriber is attached.
+    pub fn has_sse_clients(&self) -> bool {
+        self.event_tx.receiver_count() > 0
+    }
+
+    /// Builds effective [`SchedulerConfig`] reflecting live [`DaemonSettings`].
+    pub fn effective_scheduler_config(&self, settings: &DaemonSettings) -> SchedulerConfig {
+        let mut cfg = self.base_scheduler_config.clone();
+        cfg.max_concurrent_probes = settings.max_concurrent_probes.max(1);
+        cfg.hot_tier_size = settings.hot_tier_size.max(1);
+        cfg.proactive_switch_threshold = settings.proactive_switch_threshold;
+        cfg
+    }
+
+    /// Returns the clean `PATH` entry from `base_env` (case-insensitive for Windows).
+    pub fn path_env(&self) -> Option<String> {
+        self.base_env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Resolves the upstream unmodified `agy` binary fresh on disk using `base_env`.
+    pub async fn resolve_agy_binary_fresh(
+        &self,
+        explicit_override: Option<&Path>,
+    ) -> DaemonResult<DiscoveredAgyBinary> {
+        let settings = self.storage.get_settings(&self.data_dir).await?;
+        let configured = explicit_override
+            .map(Path::to_path_buf)
+            .or_else(|| settings.agy_binary_path.clone());
+        let path_env = self.path_env();
+        let t3_state = self.t3_state_dir.clone();
+        let data_dir = self.data_dir.clone();
+        let base_env = self.base_env.clone();
+        let current_exe = std::env::current_exe().ok();
+
+        let discovered = tokio::task::spawn_blocking(move || {
+            resolve_agy_binary_with_prober(
+                configured.as_deref(),
+                t3_state.as_deref(),
+                &data_dir,
+                path_env.as_deref(),
+                current_exe.as_deref(),
+                |candidate| probe_candidate_version_with_env(candidate, &data_dir, &base_env),
+            )
+        })
+        .await
+        .map_err(|err| DaemonError::Internal(format!("binary discovery task panicked: {err}")))??;
+
+        if explicit_override.is_none() {
+            let mut cache = self.cached_binary.lock().await;
+            *cache = Some(CachedDiscovery {
+                configured_binary: settings.agy_binary_path,
+                path_env: self.path_env(),
+                binary: discovered.clone(),
+            });
+        }
+
+        Ok(discovered)
+    }
+
+    /// Resolves the upstream `agy` binary using metadata-validated in-memory cache when unchanged
+    /// (preventing repeated `agy --version` spawns during Web UI overview polling).
+    pub async fn resolve_agy_binary_cached(
+        &self,
+        settings: &DaemonSettings,
+    ) -> DaemonResult<DiscoveredAgyBinary> {
+        let path_env = self.path_env();
+        {
+            let cache = self.cached_binary.lock().await;
+            if let Some(entry) = cache.as_ref()
+                && entry.configured_binary == settings.agy_binary_path
+                && entry.path_env == path_env
+                && binary_metadata_matches(&entry.binary)
+            {
+                return Ok(entry.binary.clone());
+            }
+        }
+
+        self.resolve_agy_binary_fresh(None).await
+    }
+
+    /// Registers an active quota probe for `account_id` unless one is already running.
+    pub(crate) fn try_begin_quota_probe(
+        &self,
+        account_id: &AccountId,
+    ) -> Option<(CancellationToken, ProbeRunGuard)> {
+        let mut guard = lock_mutex(&self.in_flight_quota_probes);
+        if guard.contains_key(account_id) {
+            return None;
+        }
+        let token = self.shutdown_token.child_token();
+        let done = Arc::new(Notify::new());
+        let active = Arc::new(AtomicBool::new(true));
+        guard.insert(
+            account_id.clone(),
+            InFlightProbeEntry {
+                token: token.clone(),
+                done: Arc::clone(&done),
+                active: Arc::clone(&active),
+            },
+        );
+        let run_guard = ProbeRunGuard {
+            account_id: account_id.clone(),
+            token: token.clone(),
+            done,
+            active,
+            registry: Arc::clone(&self.in_flight_quota_probes),
+        };
+        Some((token, run_guard))
+    }
+
+    /// Waits up to `deadline` for an active quota probe on `account_id` to complete without
+    /// cancelling it. Returns `true` if no probe remains active before `deadline`.
+    pub(crate) async fn wait_for_in_flight_quota_probe(
+        &self,
+        account_id: &AccountId,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let waiter = {
+            let guard = lock_mutex(&self.in_flight_quota_probes);
+            guard
+                .get(account_id)
+                .map(|entry| (Arc::clone(&entry.done), Arc::clone(&entry.active)))
+        };
+
+        let Some((done, active)) = waiter else {
+            return true;
+        };
+
+        while active.load(Ordering::Acquire) {
+            let notified = done.notified();
+            if !active.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::pin!(notified);
+            tokio::select! {
+                biased;
+                _ = self.shutdown_token.cancelled() => return false,
+                res = tokio::time::timeout_at(deadline, notified) => {
+                    if res.is_err() {
+                        return !active.load(Ordering::Acquire);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Cancels any active quota probe on `account_id` and waits for its RAII cleanup (`UsageTokenGuard`
+    /// and `ManagedAgyProcess`) to finish before returning.
+    pub async fn cancel_in_flight_quota_probe(&self, account_id: &AccountId) {
+        let waiter = {
+            let guard = lock_mutex(&self.in_flight_quota_probes);
+            guard.get(account_id).map(|entry| {
+                entry.token.cancel();
+                (Arc::clone(&entry.done), Arc::clone(&entry.active))
+            })
+        };
+
+        let Some((done, active)) = waiter else {
+            return;
+        };
+
+        let deadline = tokio::time::Instant::now() + QUOTA_CANCEL_WAIT_TIMEOUT;
+        while active.load(Ordering::Acquire) {
+            let notified = done.notified();
+            if !active.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::pin!(notified);
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                tracing::warn!(
+                    account_id = %account_id,
+                    "timed out waiting for cancelled quota probe cleanup"
+                );
+                break;
+            }
+        }
+    }
+
+    /// Computes normalized account home directory `<data_dir>/accounts/<short_id>`.
+    pub fn account_home_for(&self, account_id: &AccountId) -> PathBuf {
+        let raw = agy_proxy_core::account_home_dir(&self.data_dir, account_id);
+        normalize_path_best_effort(&raw).unwrap_or(raw)
+    }
+
+    /// Broadcasts `UiEvent::OverviewUpdated` only when SSE listeners are active.
+    pub(crate) async fn emit_overview_if_subscribed(&self) {
+        if self.event_tx.receiver_count() == 0 {
+            return;
+        }
+        if let Ok(overview) = crate::control::build_overview(self).await {
+            self.emit_event(UiEvent::OverviewUpdated(overview));
+        }
+    }
+}
+
+fn binary_metadata_matches(bin: &DiscoveredAgyBinary) -> bool {
+    let Ok(meta) = fs::metadata(&bin.canonical_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != bin.size_bytes {
+        return false;
+    }
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    modified_ms == bin.modified_unix_ms
+}
+
+fn probe_candidate_version_with_env(
+    candidate: &Path,
+    data_dir: &Path,
+    base_env: &[(String, String)],
+) -> Result<VersionProbeOutput, RuntimeError> {
+    let tmp_base = tmp_root(data_dir);
+    let temp = IsolatedTempDir::create(&tmp_base)?;
+    let env = build_spawn_env_for_platform(
+        base_env.iter().cloned(),
+        EnvMode::VersionProbe {
+            temp_dir: temp.path(),
+        },
+        cfg!(target_os = "linux"),
+        cfg!(windows),
+        |p| p.exists(),
+    );
+
+    let mut cmd = Command::new(candidate);
+    cmd.arg("--version")
+        .env_clear()
+        .envs(&env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().map_err(|source| RuntimeError::SpawnFailed {
+        program: candidate.to_path_buf(),
+        source,
+    })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || read_bounded_pipe(stdout_pipe));
+    let stderr_thread = std::thread::spawn(move || read_bounded_pipe(stderr_pipe));
+
+    let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(RuntimeError::InvalidExecutable {
+                        path: candidate.to_path_buf(),
+                        reason: "`--version` probe timed out".to_owned(),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RuntimeError::ProcessControl {
+                    operation: "try_wait version probe",
+                    source: err,
+                });
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(VersionProbeOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+fn read_bounded_pipe<R: std::io::Read>(pipe: Option<R>) -> String {
+    let Some(pipe) = pipe else {
+        return String::new();
+    };
+    let mut limited = pipe.take(MAX_VERSION_OUTPUT_BYTES as u64);
+    let mut buf = Vec::new();
+    let _ = limited.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+pub(crate) fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

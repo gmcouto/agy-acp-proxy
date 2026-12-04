@@ -1,0 +1,488 @@
+//! `clap` command-line interface definitions for `agy-acp-proxy`.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+/// Top-level CLI parser for `agy-acp-proxy`.
+#[derive(Debug, Parser)]
+#[command(
+    name = "agy-acp-proxy",
+    version,
+    about = "ACP multiplexing proxy and Google Antigravity account pool manager"
+)]
+pub struct Cli {
+    /// Override proxy data directory (defaults to AGY_ACP_PROXY_DATA_DIR, sidecar, or platform data dir).
+    #[arg(long = "data-dir", global = true, value_name = "PATH")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+/// Supported top-level subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Run the stdio ACP proxy server (or `agy acp --login`), auto-starting the daemon if needed.
+    Acp(AcpArgs),
+    /// Run or manage the background daemon (SQLite writer, quota scheduler, IPC, Web UI).
+    Daemon(DaemonArgs),
+    /// Ensure the daemon is running and open (or print) the authenticated Web UI URL.
+    Ui(UiArgs),
+    /// Emit pool-aggregated usage limits in `agy usage --json` format or a summary table.
+    Usage(UsageArgs),
+    /// Manage backend Google Antigravity accounts in the pool.
+    Accounts(AccountsArgs),
+    /// Inspect or update persistent daemon configuration settings.
+    Config(ConfigArgs),
+    /// Install the `<data_dir>/bin/agy[.exe]` shim for T3 Code and optionally align a T3 profile.
+    #[command(name = "install-shim")]
+    InstallShim(InstallShimArgs),
+    /// Run diagnostic health checks across binary discovery, permissions, links, shim, and temp dirs.
+    Doctor(DoctorArgs),
+}
+
+/// Arguments accepted by `agy-acp-proxy acp [flags...]`.
+#[derive(Debug, Args)]
+pub struct AcpArgs {
+    /// Permissive drop-in `agy acp` flags (`--gemini-dir`, `--app-data-dir`, `--login`, etc.).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub raw_args: Vec<OsString>,
+}
+
+/// Arguments accepted by `agy-acp-proxy daemon [start|status|stop]`.
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    /// Preferred loopback TCP port for the embedded Web UI (`--port <port>`).
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+
+    /// Run the daemon in the foreground (default behavior).
+    #[arg(long)]
+    pub foreground: bool,
+
+    /// Optional daemon management action (defaults to `start`).
+    #[command(subcommand)]
+    pub action: Option<DaemonCommand>,
+}
+
+/// Actions under `agy-acp-proxy daemon`.
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Start the daemon in the foreground until Ctrl-C, SIGTERM, or IPC Shutdown.
+    Start {
+        /// Preferred loopback TCP port for the embedded Web UI.
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+
+        /// Run the daemon in the foreground (default behavior).
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Inspect running daemon status, pool overview, and active sessions.
+    Status {
+        /// Emit machine-readable JSON output (never includes auth tokens).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Gracefully stop the running daemon via IPC Shutdown.
+    Stop,
+}
+
+/// Arguments accepted by `agy-acp-proxy ui`.
+#[derive(Debug, Args)]
+pub struct UiArgs {
+    /// Preferred loopback Web UI port when starting the daemon.
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+
+    /// Print the authenticated Web UI URL (`http://127.0.0.1:<port>/#token=<token>`) to stdout.
+    #[arg(long = "print-url")]
+    pub print_url: bool,
+
+    /// Do not launch a browser window (prints the authenticated URL to stdout).
+    #[arg(long = "no-open")]
+    pub no_open: bool,
+}
+
+/// Arguments accepted by `agy-acp-proxy usage`.
+#[derive(Debug, Args)]
+pub struct UsageArgs {
+    /// Emit `agy usage --json` compatible JSON output to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments accepted by `agy-acp-proxy accounts`.
+#[derive(Debug, Args)]
+pub struct AccountsArgs {
+    /// Account management subcommand.
+    #[command(subcommand)]
+    pub command: AccountsCommand,
+}
+
+/// Actions under `agy-acp-proxy accounts`.
+#[derive(Debug, Subcommand)]
+pub enum AccountsCommand {
+    /// List registered accounts ordered by priority rank.
+    List {
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Onboard a new Google Antigravity account interactively via `agy acp --login`.
+    Add {
+        /// Display label for the new account (prompted interactively if omitted).
+        #[arg(long)]
+        label: Option<String>,
+
+        /// Optional user-entered email hint.
+        #[arg(long = "email-hint", visible_alias = "email")]
+        email_hint: Option<String>,
+
+        /// Optional operator notes.
+        #[arg(long)]
+        notes: Option<String>,
+
+        /// Optional subscription tier label (e.g. pro, ultra).
+        #[arg(long)]
+        tier: Option<String>,
+    },
+    /// Drain active leases and re-authenticate an existing account in place.
+    #[command(name = "refresh-auth")]
+    RefreshAuth {
+        /// Account identifier to re-authenticate.
+        account_id: String,
+    },
+    /// Trigger proactive quota probing (`agy usage --json`) for one account or the entire pool.
+    #[command(name = "refresh-quota")]
+    RefreshQuota {
+        /// Optional account identifier; omits to refresh all eligible accounts.
+        account_id: Option<String>,
+    },
+    /// Discover and refresh cached model entitlements and per-model thought levels for an account.
+    #[command(name = "refresh-models")]
+    RefreshModels {
+        /// Account identifier to refresh models for.
+        account_id: String,
+    },
+    /// Clear active reactive cooldowns for an account.
+    #[command(name = "clear-cooldown")]
+    ClearCooldown {
+        /// Account identifier whose cooldowns should be cleared.
+        account_id: String,
+    },
+    /// Atomically reorder account priority ranks (supply all account IDs in priority order).
+    Reorder {
+        /// Full ordered list of account IDs (highest priority first).
+        #[arg(required = true, num_args = 1..)]
+        ordered_ids: Vec<String>,
+    },
+    /// Enable an account in routing rotation.
+    Enable {
+        /// Account identifier to enable.
+        account_id: String,
+    },
+    /// Disable an account from routing rotation.
+    Disable {
+        /// Account identifier to disable.
+        account_id: String,
+    },
+    /// Remove an account and safely unlink shared junctions/symlinks without deleting history.
+    Remove {
+        /// Account identifier to remove.
+        account_id: String,
+
+        /// Force-drain live session leases before removing the account.
+        #[arg(long = "force-drain", visible_alias = "force")]
+        force_drain: bool,
+    },
+    /// Show detailed pool and account status (quotas, cooldowns, models, active sessions).
+    Status {
+        /// Optional account identifier to inspect in detail.
+        account_id: Option<String>,
+
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Arguments accepted by `agy-acp-proxy config`.
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    /// Configuration action.
+    #[command(subcommand)]
+    pub command: ConfigCommand,
+}
+
+/// Actions under `agy-acp-proxy config`.
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Print current daemon configuration settings.
+    Get {
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update a persistent daemon configuration setting.
+    Set {
+        /// Setting key (`shared-dir`, `t3-profile`, `agy-bin`, `probe-concurrency`,
+        /// `max-concurrent-sessions`, `proactive-switch-threshold`, `idle-evict-secs`,
+        /// `max-failovers`, `hot-tier-size`, `web-ui-port`, `custom-models`).
+        key: String,
+
+        /// Setting value.
+        value: String,
+
+        /// Emit updated settings as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Arguments accepted by `agy-acp-proxy install-shim`.
+#[derive(Debug, Args)]
+pub struct InstallShimArgs {
+    /// Align with a T3 Code Antigravity profile (`auto` or an explicit profile directory).
+    #[arg(long = "t3-profile", value_name = "DIR|auto")]
+    pub t3_profile: Option<String>,
+
+    /// Emit JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments accepted by `agy-acp-proxy doctor`.
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Repair broken shared/account links, stale shims, stale usage-home tokens, and orphan temp dirs.
+    #[arg(long)]
+    pub fix: bool,
+
+    /// Emit JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agy_proxy_session::AcpProxyLaunchArgs;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn clap_command_tree_validates_cleanly() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_permissive_acp_drop_in_flags_and_global_data_dir() {
+        let cli = Cli::try_parse_from([
+            "agy-acp-proxy",
+            "--data-dir",
+            "/tmp/my-pool",
+            "acp",
+            "--gemini-dir",
+            "/tmp/t3-prof",
+            "--app-data-dir",
+            "antigravity-acp",
+            "--add-dir",
+            "/ws/a",
+            "--agent",
+            "coder",
+            "--sandbox",
+            "--dangerously-skip-permissions",
+            "--cli_log_file",
+            "/tmp/cli.log",
+            "--log-file",
+            "/tmp/acp.log",
+            "--ide-mcp-port",
+            "9988",
+            "--model",
+            "gemini-3-pro",
+            "--unknown-dropin",
+            "val",
+            "--login",
+            "--",
+            "--extra-after-dash",
+        ])
+        .expect("parse acp drop-in flags");
+
+        assert_eq!(cli.data_dir, Some(PathBuf::from("/tmp/my-pool")));
+        let Commands::Acp(acp) = cli.command else {
+            panic!("expected Acp command");
+        };
+        let parsed = AcpProxyLaunchArgs::parse(acp.raw_args).expect("parse AcpProxyLaunchArgs");
+        assert!(parsed.login);
+        assert_eq!(parsed.gemini_dir, Some(PathBuf::from("/tmp/t3-prof")));
+        assert_eq!(parsed.app_data_dir.as_deref(), Some("antigravity-acp"));
+        assert_eq!(parsed.add_dirs, vec![PathBuf::from("/ws/a")]);
+        assert_eq!(parsed.agent.as_deref(), Some("coder"));
+        assert!(parsed.sandbox);
+        assert!(parsed.dangerously_skip_permissions);
+        assert_eq!(parsed.cli_log_file, Some(PathBuf::from("/tmp/cli.log")));
+        assert_eq!(parsed.log_file, Some(PathBuf::from("/tmp/acp.log")));
+        assert_eq!(parsed.ide_mcp_port, Some(9988));
+        assert_eq!(parsed.model.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(
+            parsed.extra_args,
+            vec![
+                OsString::from("--unknown-dropin"),
+                OsString::from("val"),
+                OsString::from("--"),
+                OsString::from("--extra-after-dash"),
+            ]
+        );
+
+        let cli_after = Cli::try_parse_from([
+            "agy-acp-proxy",
+            "acp",
+            "--data-dir",
+            "/tmp/after-pool",
+            "--gemini-dir",
+            "/tmp/t3-prof",
+        ])
+        .expect("parse data-dir right after acp");
+        assert_eq!(cli_after.data_dir, Some(PathBuf::from("/tmp/after-pool")));
+        let Commands::Acp(acp_after) = cli_after.command else {
+            panic!("expected Acp command");
+        };
+        let parsed_after = AcpProxyLaunchArgs::parse(acp_after.raw_args).expect("parse");
+        assert_eq!(parsed_after.gemini_dir, Some(PathBuf::from("/tmp/t3-prof")));
+    }
+
+    #[test]
+    fn parses_daemon_start_with_trailing_data_dir_and_subcommands() {
+        let cli_bare = Cli::try_parse_from(["agy-acp-proxy", "daemon", "--port", "4545"])
+            .expect("parse bare daemon");
+        match cli_bare.command {
+            Commands::Daemon(d) => {
+                assert_eq!(d.port, Some(4545));
+                assert!(d.action.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Exact command line spawned by `DaemonBridge::connect_duplex` in `proxy-session`
+        let cli_start = Cli::try_parse_from([
+            "agy-acp-proxy",
+            "daemon",
+            "start",
+            "--data-dir",
+            "/var/lib/agy-pool",
+            "--port",
+            "5050",
+            "--foreground",
+        ])
+        .expect("parse daemon start");
+        assert_eq!(cli_start.data_dir, Some(PathBuf::from("/var/lib/agy-pool")));
+        match cli_start.command {
+            Commands::Daemon(DaemonArgs {
+                action:
+                    Some(DaemonCommand::Start {
+                        port,
+                        foreground: true,
+                    }),
+                ..
+            }) => {
+                assert_eq!(port, Some(5050));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(matches!(
+            Cli::try_parse_from(["agy-acp-proxy", "daemon", "status", "--json"])
+                .expect("daemon status")
+                .command,
+            Commands::Daemon(DaemonArgs {
+                action: Some(DaemonCommand::Status { json: true }),
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            Cli::try_parse_from(["agy-acp-proxy", "daemon", "stop"])
+                .expect("daemon stop")
+                .command,
+            Commands::Daemon(DaemonArgs {
+                action: Some(DaemonCommand::Stop),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_ui_usage_accounts_config_install_shim_and_doctor() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "agy-acp-proxy",
+                "ui",
+                "--port",
+                "4321",
+                "--print-url",
+                "--no-open"
+            ])
+            .expect("ui")
+            .command,
+            Commands::Ui(UiArgs {
+                port: Some(4321),
+                print_url: true,
+                no_open: true,
+            })
+        ));
+
+        assert!(matches!(
+            Cli::try_parse_from(["agy-acp-proxy", "usage", "--json"])
+                .expect("usage")
+                .command,
+            Commands::Usage(UsageArgs { json: true })
+        ));
+
+        for args in [
+            vec!["agy-acp-proxy", "accounts", "list", "--json"],
+            vec![
+                "agy-acp-proxy",
+                "accounts",
+                "add",
+                "--label",
+                "work",
+                "--tier",
+                "ultra",
+            ],
+            vec!["agy-acp-proxy", "accounts", "refresh-auth", "acct-1"],
+            vec!["agy-acp-proxy", "accounts", "refresh-quota"],
+            vec!["agy-acp-proxy", "accounts", "refresh-quota", "acct-1"],
+            vec!["agy-acp-proxy", "accounts", "refresh-models", "acct-1"],
+            vec!["agy-acp-proxy", "accounts", "clear-cooldown", "acct-1"],
+            vec!["agy-acp-proxy", "accounts", "reorder", "acct-2", "acct-1"],
+            vec!["agy-acp-proxy", "accounts", "enable", "acct-1"],
+            vec!["agy-acp-proxy", "accounts", "disable", "acct-1"],
+            vec![
+                "agy-acp-proxy",
+                "accounts",
+                "remove",
+                "acct-1",
+                "--force-drain",
+            ],
+            vec!["agy-acp-proxy", "accounts", "status", "acct-1", "--json"],
+            vec!["agy-acp-proxy", "config", "get", "--json"],
+            vec!["agy-acp-proxy", "config", "set", "probe-concurrency", "2"],
+            vec![
+                "agy-acp-proxy",
+                "install-shim",
+                "--t3-profile",
+                "auto",
+                "--json",
+            ],
+            vec!["agy-acp-proxy", "doctor", "--fix", "--json"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_ok(),
+                "expected CLI parse success for {args:?}"
+            );
+        }
+    }
+}

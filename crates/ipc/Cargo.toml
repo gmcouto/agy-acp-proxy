@@ -1,0 +1,37 @@
+[package]
+name = "agy-proxy-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agy-proxy-core = { workspace = true }
+chrono = { workspace = true }
+dunce = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+process-wrap = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+sysinfo = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+process-wrap = { workspace = true, features = ["process-group", "process-session"] }
+rustix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { workspace = true, features = ["creation-flags", "job-object"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

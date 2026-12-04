@@ -1,0 +1,115 @@
+//! Single-binary entrypoint for `agy-acp-proxy`.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+mod cli;
+mod commands;
+mod common;
+
+use std::io::Write as _;
+use std::process::ExitCode;
+
+use agy_proxy_runtime::check_current_env_not_recursive;
+use clap::Parser as _;
+use tracing_subscriber::EnvFilter;
+
+use crate::cli::{Cli, Commands};
+use crate::common::CliExitError;
+
+fn main() -> ExitCode {
+    // 1. Fail-fast self-recursion guard BEFORE initializing Tokio, tracing, or parsing args.
+    if let Err(err) = check_current_env_not_recursive() {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "Error: {err}");
+        let _ = stderr.flush();
+        return ExitCode::from(1);
+    }
+
+    let cli = match Cli::try_parse() {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let code = u8::try_from(err.exit_code()).unwrap_or(2);
+            let _ = err.print();
+            return ExitCode::from(code);
+        }
+    };
+
+    // 2. Enforce strict `stdout` purity (`acp` JSON-RPC / `usage --json`) via stderr-only panic
+    //    hook and stderr-only tracing filtered to `warn` by default.
+    let default_log_level = match &cli.command {
+        Commands::Acp(_) | Commands::Usage(_) => {
+            install_stderr_panic_hook();
+            "warn"
+        }
+        Commands::Daemon(_) => "info",
+        _ => "warn",
+    };
+    init_stderr_tracing(default_log_level);
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "Error: failed to initialize async runtime: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match rt.block_on(dispatch(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if let Some(exit_err) = err.downcast_ref::<CliExitError>() {
+                if !exit_err.message.is_empty() {
+                    let mut stderr = std::io::stderr().lock();
+                    if exit_err.prefix_error {
+                        let _ = writeln!(stderr, "Error: {}", exit_err.message);
+                    } else {
+                        let _ = writeln!(stderr, "{}", exit_err.message);
+                    }
+                    let _ = stderr.flush();
+                }
+                return ExitCode::from(exit_err.code);
+            }
+
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "Error: {err:#}");
+            let _ = stderr.flush();
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn dispatch(cli: Cli) -> anyhow::Result<()> {
+    let data_dir = cli.data_dir.as_deref();
+    match cli.command {
+        Commands::Acp(args) => commands::acp::run(args, data_dir).await,
+        Commands::Daemon(args) => commands::daemon::run(args, data_dir).await,
+        Commands::Ui(args) => commands::ui::run(args, data_dir).await,
+        Commands::Usage(args) => commands::usage::run(args, data_dir).await,
+        Commands::Accounts(args) => commands::accounts::run(args, data_dir).await,
+        Commands::Config(args) => commands::config::run(args, data_dir).await,
+        Commands::InstallShim(args) => commands::install_shim::run(args, data_dir).await,
+        Commands::Doctor(args) => commands::doctor::run(args, data_dir).await,
+    }
+}
+
+fn install_stderr_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "agy-acp-proxy panic: {info}");
+        let _ = stderr.flush();
+    }));
+}
+
+fn init_stderr_tracing(default_level: &str) {
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .try_init();
+}

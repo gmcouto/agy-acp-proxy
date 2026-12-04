@@ -1,0 +1,3403 @@
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
+
+use agy_proxy_acp_protocol::{
+    AUTH_REQUIRED, JsonRpcId, JsonRpcMessage, JsonRpcResponse, REQUEST_CANCELLED, methods,
+};
+use agy_proxy_core::{
+    AccountId, AuthStatus, CooldownReason, CooldownScope, DaemonSettingsPatch,
+    SENTINEL_TOKEN_CONTENT, SwitchReason, test_support::resolve_mock_agy_bin,
+};
+use agy_proxy_runtime::{DiscoveredAgyBinary, resolve_agy_binary, shim_filename};
+use agy_proxy_session::{AcpProxyLaunchArgs, run_acp_login_with_streams};
+use chrono::Utc;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use common::{TestDaemon, count_trace_events, make_entitlement};
+
+const WRAPPER_SOURCE: &str = r#"
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+struct HookState {
+    prompt_before_resp: Vec<(String, String)>,
+    replace_dir_on_list: Option<PathBuf>,
+    crash_on_perm: bool,
+    pending_injects: Vec<(String, String, String)>,
+    list_req_id: Option<String>,
+}
+
+fn extract_json_str(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let pos = line.find(&needle)?;
+    let rest = &line[pos + needle.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn extract_json_id(line: &str) -> Option<String> {
+    let needle = "\"id\":";
+    let pos = line.find(needle)?;
+    let rest = line[pos + needle.len()..].trim_start();
+    if let Some(after_q) = rest.strip_prefix('"') {
+        let end = after_q.find('"')?;
+        return Some(format!("\"{}\"", &after_q[..end]));
+    }
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    if digits.is_empty() { None } else { Some(digits) }
+}
+
+fn find_gemini_dir(args: &[String]) -> Option<PathBuf> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--gemini-dir" && i + 1 < args.len() {
+            return Some(PathBuf::from(&args[i + 1]));
+        }
+        if let Some(rest) = args[i].strip_prefix("--gemini-dir=") {
+            return Some(PathBuf::from(rest));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn main() {
+    let exe = env::current_exe().expect("current_exe");
+    let real_bin_txt = exe.parent().expect("parent").join("real_mock_agy_path.txt");
+    let real_bin = PathBuf::from(fs::read_to_string(real_bin_txt).expect("read real path").trim());
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    let is_acp = args.iter().any(|a| a == "acp") && !args.iter().any(|a| a == "--login");
+    let directives_path = find_gemini_dir(&args).map(|d| d.join("wrapper-directives.txt"));
+    let directives: Vec<String> = directives_path
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !is_acp || directives.is_empty() {
+        let status = Command::new(&real_bin)
+            .args(&args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .expect("spawn real mock-agy");
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    let mut state = HookState {
+        prompt_before_resp: Vec::new(),
+        replace_dir_on_list: None,
+        crash_on_perm: false,
+        pending_injects: Vec::new(),
+        list_req_id: None,
+    };
+
+    for line in directives {
+        if let Some(rest) = line.strip_prefix("ON_PROMPT_BEFORE_RESPONSE|") {
+            if let Some((needle, json_line)) = rest.split_once('|') {
+                state.prompt_before_resp.push((needle.to_owned(), json_line.to_owned()));
+            }
+        } else if let Some(rest) = line.strip_prefix("ON_RPC_REPLACE_DIR_WITH_FILE|session/list|") {
+            state.replace_dir_on_list = Some(PathBuf::from(rest.trim()));
+        } else if line == "ON_PERMISSION_CRASH" {
+            state.crash_on_perm = true;
+        }
+    }
+
+    let mut child = Command::new(&real_bin)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn piped mock-agy");
+
+    let mut child_stdin = child.stdin.take().expect("child stdin");
+    let child_stdout = child.stdout.take().expect("child stdout");
+    let shared = Arc::new(Mutex::new(state));
+    let shared_in = Arc::clone(&shared);
+
+    let in_thread = thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if let Some(method) = extract_json_str(trimmed, "method") {
+                        let req_id = extract_json_id(trimmed);
+                        let sid = extract_json_str(trimmed, "sessionId").unwrap_or_default();
+                        let mut guard = shared_in.lock().expect("lock state");
+                        if method == "session/prompt" {
+                            if let Some(id) = req_id {
+                                let matches: Vec<String> = guard
+                                    .prompt_before_resp
+                                    .iter()
+                                    .filter(|(needle, _)| trimmed.contains(needle.as_str()))
+                                    .map(|(_, payload)| payload.clone())
+                                    .collect();
+                                for payload in matches {
+                                    guard.pending_injects.push((id.clone(), sid.clone(), payload));
+                                }
+                            }
+                        } else if method == "session/list" && guard.replace_dir_on_list.is_some() {
+                            guard.list_req_id = req_id;
+                        }
+                    }
+                    if child_stdin.write_all(line.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = child_stdin.flush();
+                }
+            }
+        }
+    });
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut reader = BufReader::new(child_stdout);
+    let mut line = String::new();
+    let mut crashed = false;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                let is_request_or_notif = trimmed.contains("\"method\":");
+                let mut should_crash_perm = false;
+                let mut injects_to_write: Vec<String> = Vec::new();
+                let mut dir_to_replace: Option<PathBuf> = None;
+
+                {
+                    let mut guard = shared.lock().expect("lock state");
+                    if !is_request_or_notif {
+                        if let Some(resp_id) = extract_json_id(trimmed) {
+                            if guard.list_req_id.as_deref() == Some(resp_id.as_str()) {
+                                guard.list_req_id = None;
+                                dir_to_replace = guard.replace_dir_on_list.take();
+                            }
+                            let mut idx = 0;
+                            while idx < guard.pending_injects.len() {
+                                if guard.pending_injects[idx].0 == resp_id {
+                                    let (_, sid, payload) = guard.pending_injects.remove(idx);
+                                    injects_to_write.push(payload.replace("$SID", &sid));
+                                } else {
+                                    idx += 1;
+                                }
+                            }
+                        }
+                    } else if guard.crash_on_perm
+                        && trimmed.contains("\"method\":\"session/request_permission\"")
+                    {
+                        should_crash_perm = true;
+                    }
+                }
+
+                if let Some(dir) = dir_to_replace {
+                    let _ = fs::remove_dir_all(&dir);
+                    let _ = fs::write(&dir, b"not-a-dir");
+                }
+
+                for inj in injects_to_write {
+                    let _ = writeln!(out, "{inj}");
+                    let _ = out.flush();
+                }
+
+                let _ = out.write_all(line.as_bytes());
+                let _ = out.flush();
+
+                if should_crash_perm {
+                    thread::sleep(Duration::from_millis(80));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    crashed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if crashed {
+        std::process::exit(1);
+    }
+    let status = child.wait().expect("wait child");
+    drop(in_thread);
+    std::process::exit(status.code().unwrap_or(0));
+}
+"#;
+
+fn scripted_wrapper_binary() -> &'static Path {
+    static WRAPPER: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+    let (_, bin_path) = WRAPPER.get_or_init(|| {
+        let dir = tempfile::tempdir().expect("wrapper tempdir");
+        let real_mock = resolve_mock_agy_bin().expect("resolve real mock-agy");
+        fs::write(
+            dir.path().join("real_mock_agy_path.txt"),
+            real_mock.to_string_lossy().as_bytes(),
+        )
+        .expect("write real_mock_agy_path.txt");
+
+        let src_path = dir.path().join("wrapper.rs");
+        fs::write(&src_path, WRAPPER_SOURCE).expect("write wrapper.rs");
+
+        let out_bin = dir.path().join(shim_filename());
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let status = Command::new(rustc)
+            .args(["--edition", "2021", "-o"])
+            .arg(&out_bin)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc for wrapper");
+        assert!(status.success(), "compiling scripted wrapper failed");
+        (
+            dir,
+            agy_proxy_core::normalize_path_best_effort(&out_bin).expect("norm wrapper"),
+        )
+    });
+    bin_path.as_path()
+}
+
+fn write_wrapper_directives(gemini_home: &Path, lines: &[String]) {
+    fs::write(
+        gemini_home.join("wrapper-directives.txt"),
+        format!("{}\n", lines.join("\n")),
+    )
+    .expect("write wrapper-directives.txt");
+}
+
+fn workspace_dir(daemon: &TestDaemon) -> PathBuf {
+    let ws = daemon.data_dir.parent().unwrap().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    agy_proxy_core::normalize_path_best_effort(&ws).unwrap()
+}
+
+fn discover_mock_bin(daemon: &TestDaemon) -> DiscoveredAgyBinary {
+    resolve_agy_binary(Some(&daemon.mock_agy_bin), None, &daemon.data_dir, None).unwrap()
+}
+
+fn collect_streamed_text(messages: &[JsonRpcMessage]) -> String {
+    let mut out = String::new();
+    for msg in messages {
+        if let JsonRpcMessage::Notification(notif) = msg
+            && notif.method == methods::SESSION_UPDATE
+            && let Some(params) = notif.params.as_ref()
+            && let Some(update) = params.get("update")
+        {
+            match update.get("sessionUpdate").and_then(Value::as_str) {
+                Some("agent_message_chunk") => {
+                    if let Some(txt) = update.pointer("/content/text").and_then(Value::as_str) {
+                        out.push_str(txt);
+                    }
+                }
+                Some("agent_message") => {
+                    if let Some(arr) = update.get("content").and_then(Value::as_array) {
+                        for block in arr {
+                            if let Some(txt) = block.get("text").and_then(Value::as_str) {
+                                out.push_str(txt);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn zero_account_fast_fail_and_instant_cached_initialize() {
+    let daemon = TestDaemon::start(false).await;
+    daemon
+        .set_cached_initialize(
+            json!({
+                "protocolVersion": 2,
+                "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.22" },
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "auth": { "logout": {} }
+                },
+                "authMethods": [{ "id": "oauth-personal", "name": "Google", "type": "agent" }],
+                "_meta": { "antigravity": { "systemPrompt": { "append": true } } }
+            }),
+            Some("1.5.22"),
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+
+    // 1. Instant cached `initialize` without terminal auth capability.
+    let (init_res, _) = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {}
+            })),
+        )
+        .await;
+    let init_val = init_res.expect("initialize ok");
+    assert!(init_val.pointer("/agentCapabilities/auth/logout").is_none());
+    assert_eq!(
+        init_val.pointer("/agentCapabilities/mcpCapabilities/http"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        init_val.pointer("/agentCapabilities/sessionCapabilities/delete"),
+        Some(&json!({}))
+    );
+    assert_eq!(
+        init_val.pointer("/authMethods/0/id"),
+        Some(&Value::String("oauth-personal".to_owned()))
+    );
+    assert_eq!(
+        init_val.pointer("/_meta/antigravity/systemPrompt/append"),
+        Some(&Value::Bool(true))
+    );
+
+    // 2. Conditional `oauth-personal-terminal` ONLY when `supports_terminal_auth` is true.
+    let (init_term_res, _) = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({
+                "protocolVersion": 1,
+                "clientCapabilities": { "auth": { "terminal": true } }
+            })),
+        )
+        .await;
+    let init_term = init_term_res.expect("terminal initialize ok");
+    assert_eq!(
+        init_term.pointer("/authMethods/0/id"),
+        Some(&Value::String("oauth-personal-terminal".to_owned()))
+    );
+    assert_eq!(
+        init_term.pointer("/authMethods/0/args"),
+        Some(&json!(["--login"]))
+    );
+
+    // 3. Zero-account fast-fail `-32000` on `authenticate`, `auth/login`, `session/new`, `session/load`, `session/resume`.
+    let ws = workspace_dir(&daemon);
+    let random_sid = uuid::Uuid::new_v4().to_string();
+    for (method, params) in [
+        (
+            methods::AUTHENTICATE,
+            Some(json!({ "methodId": "oauth-personal" })),
+        ),
+        (
+            methods::AUTH_LOGIN,
+            Some(json!({ "methodId": "oauth-personal" })),
+        ),
+        (
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        ),
+        (
+            methods::SESSION_LOAD,
+            Some(json!({ "sessionId": random_sid, "cwd": ws, "mcpServers": [] })),
+        ),
+        (
+            methods::SESSION_RESUME,
+            Some(json!({ "sessionId": random_sid, "cwd": ws, "mcpServers": [] })),
+        ),
+    ] {
+        let (res, _) = client.call(method, params).await;
+        let err = res.expect_err("zero accounts must fast-fail");
+        assert_eq!(err.code, AUTH_REQUIRED, "method {method} expected -32000");
+        assert!(
+            err.message.contains("http://127.0.0.1:4242"),
+            "error should mention web_ui_url: {}",
+            err.message
+        );
+        assert!(!err.message.contains("#token="));
+    }
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn gen1_and_gen2_initialize_session_new_and_prompt_roundtrips() {
+    // Gen 1 test
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "generation": "gen1",
+                    "turns": [{ "action": "success", "reply": "Hello from Gen1!" }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini 3 Pro",
+                    true,
+                    &["low", "high"],
+                )],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let (init_res, _) = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        assert!(init_res.is_ok());
+
+        let (auth_res, _) = client
+            .call(
+                methods::AUTHENTICATE,
+                Some(json!({ "methodId": "oauth-personal" })),
+            )
+            .await;
+        assert_eq!(auth_res.unwrap(), json!({}));
+
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let new_val = new_res.unwrap();
+        let sid = new_val["sessionId"].as_str().unwrap().to_owned();
+        assert!(agy_proxy_acp_protocol::is_valid_uuid_v4(&sid));
+
+        let (prompt_res, side) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({
+                    "sessionId": sid,
+                    "prompt": [{ "type": "text", "text": "ping" }]
+                })),
+            )
+            .await;
+        assert_eq!(prompt_res.unwrap()["stopReason"], json!("end_turn"));
+        assert!(collect_streamed_text(&side).contains("Hello from Gen1!"));
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+
+    // Gen 2 test
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+        daemon
+            .set_cached_initialize(
+                json!({
+                    "protocolVersion": 2,
+                    "info": { "name": "Antigravity ACP Server", "version": "1.5.22" },
+                    "capabilities": { "session": {}, "auth": { "logout": {} } },
+                    "authMethods": [{ "methodId": "oauth-personal", "name": "Google", "type": "agent" }]
+                }),
+                Some("1.5.22"),
+            )
+            .await;
+        daemon
+            .add_account(
+                "acc-g2",
+                1,
+                json!({
+                    "generation": "gen2",
+                    "turns": [{ "action": "success", "reply": "Hello from Gen2!" }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-g2",
+                    "gemini-3-pro",
+                    "Gemini 3 Pro",
+                    true,
+                    &["medium"],
+                )],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let (init_res, _) = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({
+                    "protocolVersion": 2,
+                    "info": { "name": "T3Code", "version": "1.0.0" },
+                    "capabilities": {}
+                })),
+            )
+            .await;
+        let init_val = init_res.unwrap();
+        assert!(init_val.get("info").is_some());
+        assert!(init_val.pointer("/capabilities/auth/logout").is_none());
+
+        let (auth_res, _) = client
+            .call(
+                methods::AUTH_LOGIN,
+                Some(json!({ "methodId": "oauth-personal" })),
+            )
+            .await;
+        assert_eq!(auth_res.unwrap(), json!({}));
+
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let (prompt_ack, mut side) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({
+                    "sessionId": sid,
+                    "prompt": [{ "type": "text", "text": "hello gen2" }]
+                })),
+            )
+            .await;
+        assert_eq!(prompt_ack.unwrap(), json!({}));
+
+        // Wait for Gen 2 async `state_update` (`state: "idle"`).
+        let mut saw_idle = false;
+        while !saw_idle {
+            for msg in &side {
+                if let JsonRpcMessage::Notification(n) = msg
+                    && let Some(p) = &n.params
+                    && p.pointer("/update/sessionUpdate").and_then(Value::as_str)
+                        == Some("state_update")
+                    && p.pointer("/update/state").and_then(Value::as_str) == Some("idle")
+                {
+                    assert_eq!(p.pointer("/update/stopReason"), Some(&json!("end_turn")));
+                    saw_idle = true;
+                }
+            }
+            if !saw_idle {
+                side.push(client.read_next_message().await);
+            }
+        }
+        assert!(collect_streamed_text(&side).contains("Hello from Gen2!"));
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn failover_on_refusal_and_end_turn_429_suppresses_leaked_errors_and_replay() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+    let trace_b = daemon.data_dir.join("trace-b.ndjson");
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "exclusive_db_lock": true,
+                "models": [
+                    { "id": "gemini-3-flash", "name": "Gemini 3 Flash", "thought_levels": ["medium", "high"] }
+                ],
+                "turns": [
+                    {
+                        "action": "quota_exhausted_refusal",
+                        "stream_chunk": "LEAKED_QUOTA_ERROR_TEXT",
+                        "reset_delay": "300s"
+                    }
+                ]
+            }),
+            true,
+            vec![make_entitlement("acc-1", "gemini-3-flash", "Gemini 3 Flash", true, &["medium", "high"])],
+        )
+        .await;
+
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({
+                "exclusive_db_lock": false,
+                "trace_file": trace_b,
+                "emit_replay_on_resume": true,
+                "emit_config_option_update_on_resume": true,
+                "models": [
+                    { "id": "gemini-3-flash", "name": "Gemini 3 Flash", "thought_levels": ["medium", "high"] }
+                ],
+                "turns": [
+                    {
+                        "action": "rate_limited_429_end_turn",
+                        "stream_chunk": "LEAKED_429_TEXT"
+                    }
+                ]
+            }),
+            true,
+            vec![make_entitlement("acc-2", "gemini-3-flash", "Gemini 3 Flash", true, &["medium", "high"])],
+        )
+        .await;
+
+    daemon
+        .add_account(
+            "acc-3",
+            3,
+            json!({
+                "exclusive_db_lock": true,
+                "emit_replay_on_resume": true,
+                "emit_config_option_update_on_resume": true,
+                "models": [
+                    { "id": "gemini-3-flash", "name": "Gemini 3 Flash", "thought_levels": ["medium", "high"] }
+                ],
+                "turns": [
+                    { "action": "success", "reply": "Final reply from acc-3!" }
+                ]
+            }),
+            true,
+            vec![make_entitlement("acc-3", "gemini-3-flash", "Gemini 3 Flash", true, &["medium", "high"])],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({
+                "cwd": ws,
+                "mcpServers": [
+                    { "type": "http", "name": "docs-mcp", "url": "http://127.0.0.1:9999/mcp" }
+                ],
+                "_meta": { "antigravity": { "systemPrompt": { "append": "Keep tests exact." } } },
+                "extraRoots": ["/tmp/extra-root"]
+            })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    // Prompt triggers failover cascade:
+    // acc-1 (QUOTA_EXHAUSTED refusal) -> acc-2 (end_turn + 429 step_type=17) -> acc-3 (success).
+    let (prompt_res, side) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "run cascade" }]
+            })),
+        )
+        .await;
+    assert_eq!(prompt_res.unwrap()["stopReason"], json!("end_turn"));
+
+    let text = collect_streamed_text(&side);
+    assert!(text.contains("Final reply from acc-3!"));
+    assert!(!text.contains("LEAKED_QUOTA_ERROR_TEXT"));
+    assert!(!text.contains("LEAKED_429_TEXT"));
+
+    // Internal failover `session/resume` MUST suppress `_meta.isReplay` and `config_option_update`!
+    for msg in &side {
+        if let JsonRpcMessage::Notification(notif) = msg
+            && let Some(p) = &notif.params
+        {
+            assert_ne!(
+                p.pointer("/_meta/isReplay").and_then(Value::as_bool),
+                Some(true),
+                "internal failover resume leaked replay frame: {p}"
+            );
+            assert_ne!(
+                p.pointer("/update/sessionUpdate").and_then(Value::as_str),
+                Some("config_option_update"),
+                "internal failover resume leaked upstream config_option_update"
+            );
+        }
+    }
+
+    // Verify acc-2 received in-memory `mcpServers`, `_meta`, and `extraRoots` during resume!
+    let trace_entries = count_trace_events(&trace_b);
+    assert!(
+        trace_entries
+            .iter()
+            .any(|ev| ev.get("method").and_then(Value::as_str) == Some("session/resume")),
+        "expected session/resume on acc-2"
+    );
+
+    // Verify both acc-1 and acc-2 have active cooldowns persisted and session reassigned to acc-3.
+    let cooldowns = daemon
+        .storage
+        .list_active_cooldowns(Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        cooldowns
+            .iter()
+            .any(|c| c.account_id == AccountId::from("acc-1"))
+    );
+    assert!(
+        cooldowns
+            .iter()
+            .any(|c| c.account_id == AccountId::from("acc-2"))
+    );
+    let persisted = daemon.storage.get_session(&sid).await.unwrap().unwrap();
+    assert_eq!(persisted.active_account_id, AccountId::from("acc-3"));
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn unentitled_404_before_vs_transient_404_after_and_invalid_thinking_signature() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "models": [{ "id": "claude-opus-4-6", "name": "Claude Opus" }],
+                "turns": [
+                    { "action": "unentitled_404_before_model", "stream_chunk": "LEAKED_404" }
+                ]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "claude-opus-4-6",
+                "Claude Opus",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({
+                "models": [{ "id": "claude-opus-4-6", "name": "Claude Opus" }],
+                "turns": [
+                    { "action": "success", "reply": "Served after unentitled 404!" },
+                    { "action": "transient_404_after_model", "stream_chunk": "Transient edge 404 passed through" },
+                    { "action": "invalid_thinking_signature", "stream_chunk": "Signature broken passed through" }
+                ]
+            }),
+            true,
+            vec![make_entitlement("acc-2", "claude-opus-4-6", "Claude Opus", true, &[])],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    // 1. 404 before step_type=15 -> marks (acc-1, model) unentitled and fails over to acc-2!
+    let (p1, s1) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "t1" }] })),
+        )
+        .await;
+    assert_eq!(p1.unwrap()["stopReason"], json!("end_turn"));
+    let t1 = collect_streamed_text(&s1);
+    assert!(t1.contains("Served after unentitled 404!"));
+    assert!(!t1.contains("LEAKED_404"));
+
+    let acc1_cds = daemon
+        .storage
+        .list_active_cooldowns_for_account(&AccountId::from("acc-1"), Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        acc1_cds
+            .iter()
+            .any(|c| c.reason == CooldownReason::UnentitledModel404
+                && matches!(c.scope, CooldownScope::Model(_)))
+    );
+
+    // 2. 404 AFTER step_type=15 -> transient only, NO cooldown, NO failover!
+    let (p2, s2) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "t2" }] })),
+        )
+        .await;
+    assert_eq!(p2.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&s2).contains("Transient edge 404 passed through"));
+
+    // 3. INVALID_THINKING_SIGNATURE -> passed straight through, ZERO cooldown on acc-2!
+    let (p3, s3) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "t3" }] })),
+        )
+        .await;
+    assert_eq!(p3.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&s3).contains("Signature broken passed through"));
+
+    let acc2_cds = daemon
+        .storage
+        .list_active_cooldowns_for_account(&AccountId::from("acc-2"), Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        acc2_cds.is_empty(),
+        "acc-2 must have zero cooldowns: {acc2_cds:?}"
+    );
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_errors_32000_no_browser_32603_and_subscription_required_retire_only_offending_account()
+ {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({ "turns": [{ "action": "no_browser_32603" }] }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({ "turns": [{ "action": "subscription_required" }] }),
+            true,
+            vec![make_entitlement(
+                "acc-2",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    daemon
+        .add_account(
+            "acc-3",
+            3,
+            json!({ "turns": [{ "action": "success", "reply": "Authenticated survivor acc-3!" }] }),
+            true,
+            vec![make_entitlement(
+                "acc-3",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    let (prompt_res, side) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "go" }] })),
+        )
+        .await;
+    assert_eq!(prompt_res.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&side).contains("Authenticated survivor acc-3!"));
+
+    let a1 = daemon
+        .storage
+        .get_account(&AccountId::from("acc-1"))
+        .await
+        .unwrap()
+        .unwrap();
+    let a2 = daemon
+        .storage
+        .get_account(&AccountId::from("acc-2"))
+        .await
+        .unwrap()
+        .unwrap();
+    let a3 = daemon
+        .storage
+        .get_account(&AccountId::from("acc-3"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a1.auth_status, AuthStatus::Unauthenticated);
+    assert_eq!(a2.auth_status, AuthStatus::SubscriptionRequired);
+    assert_eq!(a3.auth_status, AuthStatus::Authenticated);
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn deferred_set_config_option_legacy_slugs_custom_models_and_pre_turn_exclusive_switch() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+    let trace_acc1 = daemon.data_dir.join("trace-acc1.ndjson");
+
+    daemon
+        .update_settings_patch(DaemonSettingsPatch {
+            custom_models: Some(vec!["custom-preview-v1".to_owned()]),
+            ..DaemonSettingsPatch::default()
+        })
+        .await;
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "trace_file": trace_acc1,
+                "models": [
+                    { "id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "thought_levels": ["low", "medium", "high"], "default_thought_level": "medium" }
+                ],
+                "turns": [
+                    { "action": "success", "reply": "Acc1 legacy reply" }
+                ]
+            }),
+            true,
+            vec![make_entitlement("acc-1", "gemini-3.8-flash", "Gemini 3.8 Flash", true, &["low", "medium", "high"])],
+        )
+        .await;
+
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({
+                "models": [
+                    { "id": "claude-opus-4-6", "name": "Claude Opus 4.6", "thought_levels": ["low", "high"], "default_thought_level": "high" }
+                ],
+                "turns": [
+                    { "action": "success", "reply": "Acc2 exclusive reply" }
+                ]
+            }),
+            true,
+            vec![make_entitlement("acc-2", "claude-opus-4-6", "Claude Opus 4.6", false, &["low", "high"])],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let new_val = new_res.unwrap();
+    let sid = new_val["sessionId"].as_str().unwrap().to_owned();
+
+    // Union picker in `session/new` includes acc-2 exclusive model + custom model.
+    let new_models = new_val["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "model")
+        .unwrap()["options"]
+        .as_array()
+        .unwrap();
+    assert!(new_models.iter().any(|o| o["value"] == "claude-opus-4-6"));
+    assert!(new_models.iter().any(|o| o["value"] == "custom-preview-v1"));
+
+    // Deferred legacy slug (`gemini-3.8-flash-high`) updates immediately without touching acc-1 upstream.
+    let (set1_res, side1) = client
+        .call(
+            methods::SESSION_SET_CONFIG_OPTION,
+            Some(
+                json!({ "sessionId": sid, "configId": "model", "value": "gemini-3.8-flash-high" }),
+            ),
+        )
+        .await;
+    let set1_val = set1_res.unwrap();
+    let set1_model = set1_val["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "model")
+        .unwrap();
+    assert_eq!(set1_model["currentValue"], json!("gemini-3.8-flash-high"));
+    assert!(side1.iter().any(|m| matches!(m, JsonRpcMessage::Notification(n) if n.params.as_ref().and_then(|p| p.pointer("/update/sessionUpdate")).and_then(Value::as_str) == Some("config_option_update"))));
+
+    // Confirm 0 `session/set_config_option` calls reached acc-1 yet!
+    let before_prompt_traces = count_trace_events(&trace_acc1);
+    assert!(
+        !before_prompt_traces
+            .iter()
+            .any(|ev| ev.get("method").and_then(Value::as_str) == Some("session/set_config_option"))
+    );
+
+    // Switch to custom model cleanly from cache.
+    let (set_custom, _) = client
+        .call(
+            methods::SESSION_SET_CONFIG_OPTION,
+            Some(json!({ "sessionId": sid, "configId": "model", "value": "custom-preview-v1" })),
+        )
+        .await;
+    assert!(set_custom.is_ok());
+
+    // Switch to acc-2's exclusive `claude-opus-4-6` cleanly from cache, THEN prompt!
+    let (set_excl, _) = client
+        .call(
+            methods::SESSION_SET_CONFIG_OPTION,
+            Some(json!({ "sessionId": sid, "configId": "model", "value": "claude-opus-4-6" })),
+        )
+        .await;
+    assert!(set_excl.is_ok());
+
+    let (p_res, p_side) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "use opus" }] })),
+        )
+        .await;
+    assert_eq!(p_res.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&p_side).contains("Acc2 exclusive reply"));
+
+    let persisted = daemon.storage.get_session(&sid).await.unwrap().unwrap();
+    assert_eq!(persisted.active_account_id, AccountId::from("acc-2"));
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn drop_in_mcp_mirror_syncs_after_upstream_and_on_failover() {
+    let daemon = TestDaemon::start(true).await;
+    let ws = workspace_dir(&daemon);
+    let t3_profile = daemon.t3_profile_dir.clone().unwrap();
+
+    let acc1 = daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "mcp_servers_to_touch": ["local-tools"],
+                "turns": [{ "action": "quota_exhausted_refusal" }]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+    fs::create_dir_all(acc1.gemini_home.join("config")).unwrap();
+    fs::write(
+        acc1.gemini_home.join("config").join("mcp_config.json"),
+        json!({ "mcpServers": { "local-tools": { "command": "echo" } } }).to_string(),
+    )
+    .unwrap();
+
+    let acc2 = daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({
+                "mcp_servers_to_touch": ["local-tools"],
+                "turns": [{ "action": "success", "reply": "MCP mirrored onto acc-2!" }]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-2",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+    fs::create_dir_all(acc2.gemini_home.join("config")).unwrap();
+    fs::write(
+        acc2.gemini_home.join("config").join("mcp_config.json"),
+        json!({ "mcpServers": { "local-tools": { "command": "echo" } } }).to_string(),
+    )
+    .unwrap();
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    let mirrored_dir = t3_profile
+        .join("antigravity-acp")
+        .join("mcp")
+        .join("local-tools");
+    assert!(
+        mirrored_dir.exists(),
+        "Drop-In MCP dir should mirror after session/new"
+    );
+    let acc1_mtime = fs::metadata(&mirrored_dir).unwrap().modified().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let before_failover = SystemTime::now();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let (p_res, side) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "failover with mcp" }] })),
+        )
+        .await;
+    assert_eq!(p_res.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&side).contains("MCP mirrored onto acc-2!"));
+
+    let acc2_mtime = fs::metadata(&mirrored_dir).unwrap().modified().unwrap();
+    assert!(acc2_mtime >= acc1_mtime && acc2_mtime >= before_failover);
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_login_streams_google_url_commits_and_aborts_on_invalid_submission() {
+    let daemon = TestDaemon::start(true).await;
+    let (bridge, _push_rx) = daemon.connect_bridge().await;
+    let agy_bin = discover_mock_bin(&daemon);
+    let settings = bridge.get_settings().await.unwrap();
+
+    // 1. Valid `--login` with Drop-In mismatch flag writes alignment warning strictly to stderr.
+    let launch = AcpProxyLaunchArgs {
+        login: true,
+        gemini_dir: Some(daemon.data_dir.join("wrong-drop-in-dir")),
+        ..AcpProxyLaunchArgs::default()
+    };
+
+    let (mut stdin_tx, stdin_rx) = tokio::io::duplex(4096);
+    use tokio::io::AsyncWriteExt as _;
+    stdin_tx.write_all(b"4/0mock-auth-code\n").await.unwrap();
+    drop(stdin_tx);
+
+    let mut stdout_buf = Vec::<u8>::new();
+    let mut stderr_buf = Vec::<u8>::new();
+    run_acp_login_with_streams(
+        &launch,
+        &bridge,
+        &agy_bin,
+        &settings,
+        stdin_rx,
+        &mut stdout_buf,
+        &mut stderr_buf,
+    )
+    .await
+    .expect("--login succeeds");
+
+    let stdout_str = String::from_utf8_lossy(&stdout_buf);
+    let stderr_str = String::from_utf8_lossy(&stderr_buf);
+    assert!(stdout_str.contains("https://accounts.google.com/o/oauth2/auth"));
+    assert!(!stdout_str.contains("WARNING"));
+    assert!(stderr_str.contains("Drop-In"));
+
+    let accounts = daemon.storage.list_accounts().await.unwrap();
+    assert_eq!(accounts.len(), 1);
+    let sentinel_path = daemon
+        .t3_profile_dir
+        .as_ref()
+        .unwrap()
+        .join("antigravity-acp")
+        .join("antigravity-oauth-token");
+    assert_eq!(
+        fs::read_to_string(sentinel_path).unwrap(),
+        SENTINEL_TOKEN_CONTENT
+    );
+
+    // 2. Invalid/EOF submission aborts staged directory cleanly.
+    let (stdin_tx2, stdin_rx2) = tokio::io::duplex(4096);
+    drop(stdin_tx2);
+    let mut stdout2 = Vec::new();
+    let mut stderr2 = Vec::new();
+    let err = run_acp_login_with_streams(
+        &AcpProxyLaunchArgs {
+            login: true,
+            ..AcpProxyLaunchArgs::default()
+        },
+        &bridge,
+        &agy_bin,
+        &settings,
+        stdin_rx2,
+        &mut stdout2,
+        &mut stderr2,
+    )
+    .await
+    .expect_err("EOF stdin must abort staged login");
+    assert!(err.to_string().contains("stdin closed"));
+    assert_eq!(daemon.state.aborted_staged.lock().await.len(), 1);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplex_eviction_idle_eviction_fork_list_prune_delete_and_callbacks() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "exclusive_db_lock": false,
+                "match_turns": [
+                    {
+                        "prompt_contains": "ask me",
+                        "action": "success",
+                        "permission": {
+                            "title": "Run tool?",
+                            "options": [{ "option_id": "allow-1", "name": "Allow", "kind": "allow_once" }]
+                        },
+                        "elicitation": {
+                            "method": "session/elicitation",
+                            "message": "Pick env",
+                            "question_id": "env",
+                            "question_title": "Env",
+                            "options": [{ "value": "prod", "title": "Prod" }]
+                        },
+                        "reply": "Turn1 approved!"
+                    }
+                ]
+            }),
+            true,
+            vec![make_entitlement("acc-1", "gemini-3-pro", "Gemini", true, &[])],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    // 1. Prompt with permission + legacy nested `session/elicitation` callbacks in flight.
+    let prompt_req = agy_proxy_acp_protocol::JsonRpcRequest::new(
+        JsonRpcId::from(99_i64),
+        methods::SESSION_PROMPT,
+        Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "ask me" }] })),
+    );
+    client.writer.write_request(&prompt_req).await.unwrap();
+
+    let mut prompt_reply = None;
+    let mut collected_msgs = Vec::new();
+    while prompt_reply.is_none() {
+        match client.read_next_message().await {
+            JsonRpcMessage::Request(cb) if cb.method == methods::SESSION_REQUEST_PERMISSION => {
+                let opt_id = cb
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.pointer("/options/0/optionId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("allow-1");
+                let resp = JsonRpcResponse::result(
+                    cb.id,
+                    json!({ "outcome": { "outcome": "selected", "optionId": opt_id } }),
+                );
+                client.writer.write_response(&resp).await.unwrap();
+            }
+            JsonRpcMessage::Request(cb) if cb.method == methods::SESSION_ELICITATION => {
+                let resp = JsonRpcResponse::result(
+                    cb.id,
+                    json!({ "action": "accept", "content": { "env": "prod" } }),
+                );
+                client.writer.write_response(&resp).await.unwrap();
+            }
+            JsonRpcMessage::Response(resp) if resp.id == JsonRpcId::from(99_i64) => {
+                prompt_reply = Some(resp.into_result().unwrap());
+            }
+            other => collected_msgs.push(other),
+        }
+    }
+    assert_eq!(prompt_reply.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&collected_msgs).contains("Turn1 approved!"));
+
+    // 2. `session/fork` preserves independent 1:1 session isolation.
+    let (fork_res, _) = client
+        .call(
+            methods::SESSION_FORK,
+            Some(json!({ "sessionId": sid, "cwd": ws })),
+        )
+        .await;
+    let forked_sid = fork_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    assert_ne!(forked_sid, sid);
+    assert!(agy_proxy_acp_protocol::is_valid_uuid_v4(&forked_sid));
+
+    let (fork_prompt, fork_side) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": forked_sid, "prompt": [{ "type": "text", "text": "hello fork" }] })),
+        )
+        .await;
+    assert_eq!(fork_prompt.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&fork_side).contains("Mock reply"));
+
+    // 3. `session/list` + external DB deletion pruning via `PruneMissingSessions`.
+    let orphan_id = uuid::Uuid::new_v4().to_string();
+    let orphan_state = agy_proxy_core::PersistedSessionState {
+        session_id: orphan_id.clone(),
+        active_account_id: AccountId::from("acc-1"),
+        cwd: ws.clone(),
+        selected_model: None,
+        selected_mode: None,
+        selected_options: serde_json::Map::new(),
+        additional_directories: Vec::new(),
+        session_meta: None,
+        last_turn_at: None,
+        updated_at: Utc::now(),
+    };
+    daemon.storage.upsert_session(orphan_state).await.unwrap();
+    let (list_res, _) = client.call(methods::SESSION_LIST, Some(json!({}))).await;
+    assert!(list_res.is_ok());
+    assert!(
+        daemon
+            .storage
+            .get_session(&orphan_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "externally deleted session DB should be pruned by session/list"
+    );
+
+    // 4. `session/delete` cleans session artifacts & stops upstream cleanly.
+    let (del_res, _) = client
+        .call(
+            methods::SESSION_DELETE,
+            Some(json!({ "sessionId": forked_sid })),
+        )
+        .await;
+    assert_eq!(del_res.unwrap(), json!({}));
+    assert!(
+        !daemon
+            .shared_root
+            .join("conversations")
+            .join(format!("{forked_sid}.db"))
+            .exists()
+    );
+
+    // 5. Duplex push `EvictAccountLease` drains remaining live child cleanly & reports `NotifyAccountLeaseDrained`.
+    daemon.push_evict_account("acc-1", "test refresh").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !daemon.state.drained_notifications.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("EvictAccountLease drain ACK");
+    assert_eq!(
+        daemon
+            .state
+            .upstream_pids
+            .read()
+            .await
+            .get(&sid)
+            .copied()
+            .flatten(),
+        None
+    );
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_eviction_releases_lease_and_clears_pid() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+    daemon
+        .update_settings_patch(DaemonSettingsPatch {
+            idle_evict_secs: Some(1),
+            ..DaemonSettingsPatch::default()
+        })
+        .await;
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({ "turns": [{ "action": "success", "reply": "hi" }] }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    assert!(
+        daemon
+            .state
+            .upstream_pids
+            .read()
+            .await
+            .get(&sid)
+            .copied()
+            .flatten()
+            .is_some()
+    );
+
+    // Wait for `idle_tick` (5s interval) + 1s idle threshold -> evicts upstream & clears PID.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let pid = daemon
+                .state
+                .upstream_pids
+                .read()
+                .await
+                .get(&sid)
+                .copied()
+                .flatten();
+            let leases_empty = daemon.state.active_leases.read().await.is_empty();
+            if pid.is_none() && leases_empty {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("idle eviction did not release lease and clear PID");
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_session_load_preserves_replay_while_rewriting_config_options() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+    let seeded_sid = uuid::Uuid::new_v4().to_string();
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "initial_sessions": [{
+                    "session_id": seeded_sid,
+                    "cwd": ws,
+                    "history": [{ "user": "past question", "assistant": "past answer" }]
+                }],
+                "models": [
+                    { "id": "gemini-3-flash", "name": "Gemini 3 Flash", "thought_levels": ["medium"] }
+                ]
+            }),
+            true,
+            vec![make_entitlement("acc-1", "gemini-3-flash", "Gemini 3 Flash", true, &["medium"])],
+        )
+        .await;
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({}),
+            true,
+            vec![make_entitlement(
+                "acc-2",
+                "claude-opus-4-6",
+                "Claude Opus 4.6",
+                false,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+
+    let (load_res, side) = client
+        .call(
+            methods::SESSION_LOAD,
+            Some(json!({
+                "sessionId": seeded_sid,
+                "cwd": ws,
+                "mcpServers": []
+            })),
+        )
+        .await;
+    let load_val = load_res.unwrap();
+
+    // Rewritten `configOptions` includes union model `claude-opus-4-6` even though acc-1 only lists Gemini.
+    let models = load_val["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "model")
+        .unwrap()["options"]
+        .as_array()
+        .unwrap();
+    assert!(models.iter().any(|o| o["value"] == "claude-opus-4-6"));
+
+    // Client-initiated `session/load` preserves `_meta.isReplay: true` updates!
+    assert!(
+        side.iter().any(|m| {
+            matches!(m, JsonRpcMessage::Notification(n)
+                if n.params.as_ref().and_then(|p| p.pointer("/_meta/isReplay")).and_then(Value::as_bool) == Some(true))
+        }),
+        "client-initiated session/load must pass replay history through"
+    );
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn guarded_mid_turn_blocks_failover_when_permission_or_in_progress_tool_pending() {
+    // Verify `tool_call` with `in_progress` status after buffer flush blocks mid-turn failover so
+    // partial tool executions are never duplicated onto another account.
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+    let trace_b = daemon.data_dir.join("trace-b-guarded.ndjson");
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "turns": [
+                    {
+                        "action": "rate_limited_429_end_turn",
+                        "permission": {
+                            "title": "Delete file?",
+                            "options": [{ "option_id": "allow-1", "name": "Allow", "kind": "allow_once" }]
+                        }
+                    }
+                ]
+            }),
+            true,
+            vec![make_entitlement("acc-1", "gemini-3-pro", "Gemini", true, &[])],
+        )
+        .await;
+
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({
+                "trace_file": trace_b,
+                "turns": [{ "action": "success", "reply": "Should succeed only when safe!" }]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-2",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    // Case A: Client answers permission (`pending_callbacks` becomes empty, `in_progress_tools` empty),
+    // so mid-turn continuation on 429 IS safe -> fails over to acc-2 cleanly!
+    let prompt_req = agy_proxy_acp_protocol::JsonRpcRequest::new(
+        JsonRpcId::from(77_i64),
+        methods::SESSION_PROMPT,
+        Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "guarded safe" }] })),
+    );
+    client.writer.write_request(&prompt_req).await.unwrap();
+
+    let mut prompt_reply = None;
+    let mut side = Vec::new();
+    while prompt_reply.is_none() {
+        match client.read_next_message().await {
+            JsonRpcMessage::Request(cb) if cb.method == methods::SESSION_REQUEST_PERMISSION => {
+                let resp = JsonRpcResponse::result(
+                    cb.id,
+                    json!({ "outcome": { "outcome": "selected", "optionId": "allow-1" } }),
+                );
+                client.writer.write_response(&resp).await.unwrap();
+            }
+            JsonRpcMessage::Response(resp) if resp.id == JsonRpcId::from(77_i64) => {
+                prompt_reply = Some(resp.into_result().unwrap());
+            }
+            other => side.push(other),
+        }
+    }
+    assert_eq!(prompt_reply.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&side).contains("Should succeed only when safe!"));
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+
+    // Case B1: Live `in_progress` tool call after buffer flush (`forces_flush`) on Account A
+    // BLOCKS mid-turn failover on 429 so partial tool work is never duplicated onto Account B!
+    {
+        let daemon_b1 = TestDaemon::start(false).await;
+        let ws_b1 = workspace_dir(&daemon_b1);
+        let trace_b1 = daemon_b1.data_dir.join("trace-b1-blocked.ndjson");
+        daemon_b1
+            .update_settings_patch(DaemonSettingsPatch {
+                agy_binary_path: Some(Some(scripted_wrapper_binary().to_path_buf())),
+                ..DaemonSettingsPatch::default()
+            })
+            .await;
+
+        let acc1 = daemon_b1
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "turns": [{
+                        "action": "rate_limited_429_end_turn",
+                        "stream_chunk": "Partial tool chunk before 429"
+                    }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+        write_wrapper_directives(
+            &acc1.gemini_home,
+            &[
+                r#"ON_PROMPT_BEFORE_RESPONSE|blocked tool|{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$SID","update":{"sessionUpdate":"tool_call","toolCallId":"edit-1","title":"Edit file","kind":"edit","status":"in_progress"}}}"#.to_owned(),
+            ],
+        );
+
+        daemon_b1
+            .add_account(
+                "acc-2",
+                2,
+                json!({
+                    "trace_file": trace_b1,
+                    "turns": [{ "action": "success", "reply": "MUST NOT RUN" }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-2",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let mut client_b1 = daemon_b1
+            .spawn_acp_client(AcpProxyLaunchArgs::default())
+            .await;
+        let _ = client_b1
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client_b1
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws_b1, "mcpServers": [] })),
+            )
+            .await;
+        let sid_b1 = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let (p_res, p_side) = client_b1
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid_b1, "prompt": [{ "type": "text", "text": "blocked tool" }] })),
+            )
+            .await;
+        assert_eq!(p_res.unwrap()["stopReason"], json!("end_turn"));
+        assert!(!collect_streamed_text(&p_side).contains("MUST NOT RUN"));
+        assert!(
+            count_trace_events(&trace_b1).is_empty(),
+            "in_progress tool after flush must block mid-turn failover onto acc-2"
+        );
+        let persisted = daemon_b1
+            .storage
+            .get_session(&sid_b1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.active_account_id, AccountId::from("acc-1"));
+
+        client_b1.close_and_wait().await;
+        daemon_b1.shutdown().await;
+    }
+
+    // Case B2: Unanswered `session/request_permission` callback in flight when Account A crashes
+    // mid-turn BLOCKS mid-turn failover and returns a clean error without switching to Account B!
+    {
+        let daemon_b2 = TestDaemon::start(false).await;
+        let ws_b2 = workspace_dir(&daemon_b2);
+        let trace_b2 = daemon_b2.data_dir.join("trace-b2-perm-blocked.ndjson");
+        daemon_b2
+            .update_settings_patch(DaemonSettingsPatch {
+                agy_binary_path: Some(Some(scripted_wrapper_binary().to_path_buf())),
+                ..DaemonSettingsPatch::default()
+            })
+            .await;
+
+        let acc1 = daemon_b2
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "turns": [{
+                        "action": "success",
+                        "permission": {
+                            "title": "Approve destructive action?",
+                            "options": [{ "option_id": "allow-1", "name": "Allow", "kind": "allow_once" }]
+                        }
+                    }]
+                }),
+                true,
+                vec![make_entitlement("acc-1", "gemini-3-pro", "Gemini", true, &[])],
+            )
+            .await;
+        write_wrapper_directives(&acc1.gemini_home, &["ON_PERMISSION_CRASH".to_owned()]);
+
+        daemon_b2
+            .add_account(
+                "acc-2",
+                2,
+                json!({
+                    "trace_file": trace_b2,
+                    "turns": [{ "action": "success", "reply": "MUST NOT RUN" }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-2",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let mut client_b2 = daemon_b2
+            .spawn_acp_client(AcpProxyLaunchArgs::default())
+            .await;
+        let _ = client_b2
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client_b2
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws_b2, "mcpServers": [] })),
+            )
+            .await;
+        let sid_b2 = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let prompt_req = agy_proxy_acp_protocol::JsonRpcRequest::new(
+            JsonRpcId::from(88_i64),
+            methods::SESSION_PROMPT,
+            Some(
+                json!({ "sessionId": sid_b2, "prompt": [{ "type": "text", "text": "perm crash" }] }),
+            ),
+        );
+        client_b2.writer.write_request(&prompt_req).await.unwrap();
+
+        let mut saw_perm_req = false;
+        let prompt_err = loop {
+            match client_b2.read_next_message().await {
+                JsonRpcMessage::Request(cb) if cb.method == methods::SESSION_REQUEST_PERMISSION => {
+                    // Intentionally do NOT answer `session/request_permission`.
+                    saw_perm_req = true;
+                }
+                JsonRpcMessage::Response(resp) if resp.id == JsonRpcId::from(88_i64) => {
+                    break resp
+                        .into_result()
+                        .expect_err("must fail cleanly without failover");
+                }
+                _ => {}
+            }
+        };
+        assert!(saw_perm_req);
+        assert!(prompt_err.message.contains("exited unexpectedly"));
+        assert!(
+            count_trace_events(&trace_b2).is_empty(),
+            "unanswered permission callback must block mid-turn failover onto acc-2"
+        );
+        assert!(daemon_b2.state.active_leases.read().await.is_empty());
+
+        client_b2.close_and_wait().await;
+        daemon_b2.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn concurrent_prompt_steering_and_mid_handoff_cancel_work_cleanly() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "match_turns": [
+                    {
+                        "prompt_contains": "base",
+                        "action": "success",
+                        "wait_for_steer_ms": 1500,
+                        "reply": "Steered base turn"
+                    },
+                    {
+                        "prompt_contains": "long",
+                        "action": "success",
+                        "delay_ms": 3000,
+                        "reply": "Should cancel"
+                    }
+                ]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    // 1. Send first prompt + immediate steered prompt on live `agy >= 1.5.0`.
+    let p1 = agy_proxy_acp_protocol::JsonRpcRequest::new(
+        JsonRpcId::from(201_i64),
+        methods::SESSION_PROMPT,
+        Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "base" }] })),
+    );
+    client.writer.write_request(&p1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let p2 = agy_proxy_acp_protocol::JsonRpcRequest::new(
+        JsonRpcId::from(202_i64),
+        methods::SESSION_PROMPT,
+        Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "steer!" }] })),
+    );
+    client.writer.write_request(&p2).await.unwrap();
+
+    let mut r1 = None;
+    let mut r2 = None;
+    while r1.is_none() || r2.is_none() {
+        match client.read_next_message().await {
+            JsonRpcMessage::Response(resp) if resp.id == JsonRpcId::from(201_i64) => {
+                r1 = Some(resp.into_result().unwrap());
+            }
+            JsonRpcMessage::Response(resp) if resp.id == JsonRpcId::from(202_i64) => {
+                r2 = Some(resp.into_result().unwrap());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(r1.unwrap()["stopReason"], json!("end_turn"));
+    assert_eq!(r2.unwrap()["stopReason"], json!("end_turn"));
+
+    // 2. Send long prompt + immediate `session/cancel` -> completes with `cancelled`.
+    let p3 = agy_proxy_acp_protocol::JsonRpcRequest::new(
+        JsonRpcId::from(203_i64),
+        methods::SESSION_PROMPT,
+        Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "long" }] })),
+    );
+    client.writer.write_request(&p3).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let cancel_notif = agy_proxy_acp_protocol::JsonRpcNotification::new(
+        methods::SESSION_CANCEL,
+        Some(json!({ "sessionId": sid })),
+    );
+    client
+        .writer
+        .write_notification(&cancel_notif)
+        .await
+        .unwrap();
+
+    let cancel_resp = loop {
+        match client.read_next_message().await {
+            JsonRpcMessage::Response(resp) if resp.id == JsonRpcId::from(203_i64) => {
+                break resp.into_result().unwrap();
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(cancel_resp["stopReason"], json!("cancelled"));
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn validation_required_and_proactive_pre_turn_quota_switch_work_cleanly() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .update_settings_patch(DaemonSettingsPatch {
+            proactive_switch_threshold: Some(0.10),
+            ..DaemonSettingsPatch::default()
+        })
+        .await;
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "turns": [
+                    {
+                        "action": "validation_required",
+                        "validation_url": "https://accounts.google.com/signin/continue?s=mock-check",
+                        "stream_chunk": "LEAKED_VERIFY_URL"
+                    }
+                ]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({
+                "turns": [
+                    { "action": "success", "reply": "Turn1 on acc-2 after validation failover" }
+                ]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-2",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    daemon
+        .add_account(
+            "acc-3",
+            3,
+            json!({
+                "turns": [
+                    { "action": "success", "reply": "Turn2 on acc-3 via proactive PreTurnExhausted" }
+                ]
+            }),
+            true,
+            vec![make_entitlement("acc-3", "gemini-3-pro", "Gemini", true, &[])],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    // 1. ValidationRequired on acc-1 fails over cleanly to acc-2 and marks ValidationRequired URL.
+    let (p1, s1) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "t1" }] })),
+        )
+        .await;
+    assert_eq!(p1.unwrap()["stopReason"], json!("end_turn"));
+    let t1 = collect_streamed_text(&s1);
+    assert!(t1.contains("Turn1 on acc-2"));
+    assert!(!t1.contains("LEAKED_VERIFY_URL"));
+
+    let acc1 = daemon
+        .storage
+        .get_account(&AccountId::from("acc-1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        acc1.auth_status,
+        AuthStatus::ValidationRequired(
+            "https://accounts.google.com/signin/continue?s=mock-check".to_owned()
+        )
+    );
+
+    // 2. Drop acc-2's cached quota below 0.10 threshold -> next prompt proactively switches to acc-3 BEFORE prompting acc-2!
+    daemon
+        .storage
+        .upsert_quota_buckets(vec![agy_proxy_core::QuotaBucketSnapshot {
+            account_id: AccountId::from("acc-2"),
+            group_name: agy_proxy_core::QUOTA_GROUP_GEMINI.to_owned(),
+            bucket_id: "gemini-5h".to_owned(),
+            window: agy_proxy_core::QuotaWindowKind::FiveHour,
+            remaining_fraction: 0.05,
+            resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+            source: agy_proxy_core::QuotaSource::ProactiveUsageCli,
+            observed_at: Utc::now(),
+        }])
+        .await
+        .unwrap();
+
+    let (p2, s2) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "t2" }] })),
+        )
+        .await;
+    assert_eq!(p2.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&s2).contains("Turn2 on acc-3"));
+
+    let persisted = daemon.storage.get_session(&sid).await.unwrap().unwrap();
+    assert_eq!(persisted.active_account_id, AccountId::from("acc-3"));
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn mid_handoff_cancel_interrupts_spawn_and_releases_lease() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+    let trace_b = daemon.data_dir.join("trace-b-mid-handoff-cancel.ndjson");
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "turns": [{ "action": "quota_exhausted_refusal" }]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({
+                "trace_file": trace_b,
+                "initialize_delay_ms": 3500,
+                "turns": [{ "action": "success", "reply": "Should never finish" }]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-2",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    let prompt_req = agy_proxy_acp_protocol::JsonRpcRequest::new(
+        JsonRpcId::from(301_i64),
+        methods::SESSION_PROMPT,
+        Some(
+            json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "trigger handoff" }] }),
+        ),
+    );
+    client.writer.write_request(&prompt_req).await.unwrap();
+
+    // Wait until acc-2's `initialize` RPC is actively in flight inside `spawn_and_resume_account`.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if count_trace_events(&trace_b)
+                .iter()
+                .any(|ev| ev.get("method").and_then(Value::as_str) == Some("initialize"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("acc-2 initialize should start during handoff");
+
+    let start_cancel = std::time::Instant::now();
+    let cancel_notif = agy_proxy_acp_protocol::JsonRpcNotification::new(
+        methods::SESSION_CANCEL,
+        Some(json!({ "sessionId": sid })),
+    );
+    client
+        .writer
+        .write_notification(&cancel_notif)
+        .await
+        .unwrap();
+
+    let cancel_err = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let JsonRpcMessage::Response(resp) = client.read_next_message().await
+                && resp.id == JsonRpcId::from(301_i64)
+            {
+                break resp
+                    .into_result()
+                    .expect_err("mid-handoff cancel returns error");
+            }
+        }
+    })
+    .await
+    .expect("mid-handoff cancel must abort promptly before 3500ms initialize delay");
+
+    assert!(start_cancel.elapsed() < Duration::from_secs(2));
+    assert_eq!(cancel_err.code, REQUEST_CANCELLED);
+    assert!(daemon.state.active_leases.read().await.is_empty());
+    assert_eq!(
+        daemon
+            .state
+            .upstream_pids
+            .read()
+            .await
+            .get(&sid)
+            .copied()
+            .flatten(),
+        None
+    );
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn crash_mid_turn_recovers_onto_replacement_account_and_records_upstream_crash_recovery() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "turns": [{
+                    "action": "crash_mid_turn",
+                    "omit_thought": true,
+                    "stream_chunk": "LEAKED_CRASH_PARTIAL",
+                    "exit_code": 2
+                }]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({
+                "turns": [{ "action": "success", "reply": "Recovered cleanly on acc-2!" }]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-2",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    let (prompt_res, side) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "crash test" }] })),
+        )
+        .await;
+    assert_eq!(prompt_res.unwrap()["stopReason"], json!("end_turn"));
+    let text = collect_streamed_text(&side);
+    assert!(text.contains("Recovered cleanly on acc-2!"));
+    assert!(!text.contains("LEAKED_CRASH_PARTIAL"));
+
+    let events = daemon.storage.list_failover_events(10).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev.session_id == sid && ev.reason == SwitchReason::UpstreamCrashRecovery)
+    );
+    let persisted = daemon.storage.get_session(&sid).await.unwrap().unwrap();
+    assert_eq!(persisted.active_account_id, AccountId::from("acc-2"));
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_outlives_prompt_defers_pre_turn_switch_and_completed_or_stopped_turns_never_poison_failovers()
+ {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+    let trace_acc1 = daemon.data_dir.join("trace-outlives-1.ndjson");
+    let trace_acc2 = daemon.data_dir.join("trace-outlives-2.ndjson");
+
+    daemon
+        .update_settings_patch(DaemonSettingsPatch {
+            agy_binary_path: Some(Some(scripted_wrapper_binary().to_path_buf())),
+            proactive_switch_threshold: Some(0.10),
+            ..DaemonSettingsPatch::default()
+        })
+        .await;
+
+    let acc1 = daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "trace_file": trace_acc1,
+                "match_turns": [
+                    {
+                        "prompt_contains": "start schedule",
+                        "action": "success",
+                        "reply": "Scheduled job running"
+                    },
+                    {
+                        "prompt_contains": "finish schedule",
+                        "action": "success",
+                        "reply": "Still on acc-1 while schedule active"
+                    },
+                    {
+                        "prompt_contains": "non-outliving",
+                        "action": "success",
+                        "reply": "Read tool finished turn"
+                    },
+                    {
+                        "prompt_contains": "flushed 429",
+                        "action": "rate_limited_429_end_turn",
+                        "stream_chunk": "A".repeat(70000)
+                    }
+                ]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+    write_wrapper_directives(
+        &acc1.gemini_home,
+        &[
+            r#"ON_PROMPT_BEFORE_RESPONSE|start schedule|{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$SID","update":{"sessionUpdate":"tool_call","toolCallId":"sched-1","title":"Run schedule","kind":"other","status":"in_progress"}}}"#.to_owned(),
+            r#"ON_PROMPT_BEFORE_RESPONSE|finish schedule|{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$SID","update":{"sessionUpdate":"tool_call_update","toolCallId":"sched-1","status":"completed"}}}"#.to_owned(),
+            r#"ON_PROMPT_BEFORE_RESPONSE|non-outliving|{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$SID","update":{"sessionUpdate":"tool_call","toolCallId":"read-1","title":"Read file","kind":"read","status":"in_progress"}}}"#.to_owned(),
+        ],
+    );
+
+    let acc2 = daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({
+                "trace_file": trace_acc2,
+                "match_turns": [
+                    {
+                        "prompt_contains": "after schedule",
+                        "action": "success",
+                        "reply": "Switched to acc-2 after schedule finished!"
+                    },
+                    {
+                        "prompt_contains": "flushed 429",
+                        "action": "success",
+                        "reply": "Recovered after non-outliving turn!"
+                    },
+                    {
+                        "prompt_contains": "after evict",
+                        "action": "success",
+                        "reply": "Switched to acc-2 after upstream stop!"
+                    }
+                ]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-2",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    // 1. Turn 1 starts `"Run schedule"` (`outlives_prompt: true`) and completes `end_turn`.
+    let (p1, _) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "start schedule" }] })),
+        )
+        .await;
+    assert_eq!(p1.unwrap()["stopReason"], json!("end_turn"));
+
+    // Lower acc-1's proactive quota below 0.10 so pre-turn routing WOULD normally switch to acc-2.
+    daemon
+        .storage
+        .upsert_quota_buckets(vec![agy_proxy_core::QuotaBucketSnapshot {
+            account_id: AccountId::from("acc-1"),
+            group_name: agy_proxy_core::QUOTA_GROUP_GEMINI.to_owned(),
+            bucket_id: "gemini-5h".to_owned(),
+            window: agy_proxy_core::QuotaWindowKind::FiveHour,
+            remaining_fraction: 0.02,
+            resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+            source: agy_proxy_core::QuotaSource::ProactiveUsageCli,
+            observed_at: Utc::now(),
+        }])
+        .await
+        .unwrap();
+
+    // 2. Turn 2 MUST stay on acc-1 because `sched-1` (`Run schedule`) is still in progress!
+    //    During Turn 2, `sched-1` transitions to `"completed"`.
+    let (p2, s2) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "finish schedule" }] })),
+        )
+        .await;
+    assert_eq!(p2.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&s2).contains("Still on acc-1 while schedule active"));
+    assert!(count_trace_events(&trace_acc2).is_empty());
+
+    // 3. Now that `sched-1` completed, Turn 3 allows pre-turn switching onto acc-2!
+    let (p3, s3) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "after schedule" }] })),
+        )
+        .await;
+    assert_eq!(p3.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&s3).contains("Switched to acc-2 after schedule finished!"));
+
+    // Close `sid` before opening the next verification sessions.
+    let (close1_res, _) = client
+        .call(methods::SESSION_CLOSE, Some(json!({ "sessionId": sid })))
+        .await;
+    assert!(close1_res.is_ok());
+
+    // 4. Verify stopping upstream (`EvictAccountLease`) clears outliving tools completely:
+    // Restore acc-1 quota above threshold (no cooldown yet) so `sid3` starts on acc-1.
+    daemon
+        .storage
+        .upsert_quota_buckets(vec![agy_proxy_core::QuotaBucketSnapshot {
+            account_id: AccountId::from("acc-1"),
+            group_name: agy_proxy_core::QUOTA_GROUP_GEMINI.to_owned(),
+            bucket_id: "gemini-5h".to_owned(),
+            window: agy_proxy_core::QuotaWindowKind::FiveHour,
+            remaining_fraction: 0.90,
+            resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+            source: agy_proxy_core::QuotaSource::ProactiveUsageCli,
+            observed_at: Utc::now(),
+        }])
+        .await
+        .unwrap();
+
+    let (new3_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid3 = new3_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let _ = acc2;
+    let (s3_t1, _) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid3, "prompt": [{ "type": "text", "text": "start schedule" }] })),
+        )
+        .await;
+    assert_eq!(s3_t1.unwrap()["stopReason"], json!("end_turn"));
+    assert_eq!(
+        daemon
+            .storage
+            .get_session(&sid3)
+            .await
+            .unwrap()
+            .unwrap()
+            .active_account_id,
+        AccountId::from("acc-1")
+    );
+
+    daemon
+        .push_evict_account("acc-1", "stop upstream clears outliving tools")
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if daemon
+                .state
+                .upstream_pids
+                .read()
+                .await
+                .get(&sid3)
+                .copied()
+                .flatten()
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("eviction drains sid3");
+
+    // Drop acc-1 quota below threshold; because `stop_upstream_and_clear_pid` / eviction cleared `sched-1`,
+    // `sid3`'s next prompt switches cleanly to acc-2!
+    daemon
+        .storage
+        .upsert_quota_buckets(vec![agy_proxy_core::QuotaBucketSnapshot {
+            account_id: AccountId::from("acc-1"),
+            group_name: agy_proxy_core::QUOTA_GROUP_GEMINI.to_owned(),
+            bucket_id: "gemini-5h".to_owned(),
+            window: agy_proxy_core::QuotaWindowKind::FiveHour,
+            remaining_fraction: 0.01,
+            resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+            source: agy_proxy_core::QuotaSource::ProactiveUsageCli,
+            observed_at: Utc::now(),
+        }])
+        .await
+        .unwrap();
+    let (s3_t2, _) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(
+                json!({ "sessionId": sid3, "prompt": [{ "type": "text", "text": "after evict" }] }),
+            ),
+        )
+        .await;
+    assert_eq!(s3_t2.unwrap()["stopReason"], json!("end_turn"));
+    let sid3_persisted = daemon.storage.get_session(&sid3).await.unwrap().unwrap();
+    assert_eq!(sid3_persisted.active_account_id, AccountId::from("acc-2"));
+
+    let (close3_res, _) = client
+        .call(methods::SESSION_CLOSE, Some(json!({ "sessionId": sid3 })))
+        .await;
+    assert!(close3_res.is_ok());
+
+    // 5. Verify completed turns with non-outliving `in_progress` tools never poison later failovers.
+    daemon
+        .storage
+        .upsert_quota_buckets(vec![agy_proxy_core::QuotaBucketSnapshot {
+            account_id: AccountId::from("acc-1"),
+            group_name: agy_proxy_core::QUOTA_GROUP_GEMINI.to_owned(),
+            bucket_id: "gemini-5h".to_owned(),
+            window: agy_proxy_core::QuotaWindowKind::FiveHour,
+            remaining_fraction: 0.90,
+            resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+            source: agy_proxy_core::QuotaSource::ProactiveUsageCli,
+            observed_at: Utc::now(),
+        }])
+        .await
+        .unwrap();
+
+    let (new2_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid2 = new2_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    // Emit non-outliving `kind: "read", status: "in_progress"` without `"completed"` before end_turn.
+    let (r1, _) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid2, "prompt": [{ "type": "text", "text": "non-outliving" }] })),
+        )
+        .await;
+    assert_eq!(r1.unwrap()["stopReason"], json!("end_turn"));
+
+    // Next turn flushes >64KB output then hits 429: MUST NOT be blocked by Turn 1's stale `read-1`!
+    let (r2, rs2) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(
+                json!({ "sessionId": sid2, "prompt": [{ "type": "text", "text": "flushed 429" }] }),
+            ),
+        )
+        .await;
+    assert_eq!(r2.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&rs2).contains("Recovered after non-outliving turn!"));
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn negotiating_initialize_at_zero_accounts_selects_gen1_and_enforces_upstream_generation() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+
+    // 1. T3's `toNegotiatingInitializeRequest` (`protocolVersion: 2` + `info` + `clientCapabilities`)
+    //    at 0 cached accounts MUST synthesize Gen 1 (`agentInfo`, NO `"info"` key!).
+    let (init_res, _) = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({
+                "protocolVersion": 2,
+                "info": { "name": "t3code", "version": "1.0.0" },
+                "capabilities": {},
+                "clientInfo": { "name": "t3code", "version": "1.0.0" },
+                "clientCapabilities": { "auth": { "terminal": true } }
+            })),
+        )
+        .await;
+    let init_val = init_res.expect("negotiating initialize ok");
+    assert!(
+        init_val.get("agentInfo").is_some(),
+        "expected agentInfo in {init_val}"
+    );
+    assert!(
+        init_val.get("info").is_none(),
+        "must NOT include 'info' key in {init_val}"
+    );
+    assert_eq!(
+        init_val.pointer("/authMethods/0/id"),
+        Some(&Value::String("oauth-personal-terminal".to_owned()))
+    );
+
+    // Negotiated Gen 1 must reject Gen 2-only `providers/list` with -32601.
+    let (prov_res, _) = client.call(methods::PROVIDERS_LIST, None).await;
+    let prov_err = prov_res.expect_err("Gen 1 must reject providers/list");
+    assert_eq!(prov_err.code, agy_proxy_acp_protocol::METHOD_NOT_FOUND);
+
+    // 2. Add a Gen 2 account first -> generation enforcement MUST reject mismatched Gen 2 upstream!
+    daemon
+        .add_account(
+            "acc-gen2-mismatch",
+            1,
+            json!({ "generation": "gen2" }),
+            true,
+            vec![make_entitlement(
+                "acc-gen2-mismatch",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+    let (mismatch_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let mismatch_err = mismatch_res.expect_err("mismatched upstream generation must error");
+    assert!(mismatch_err.message.contains("conflicts with negotiated"));
+    assert!(daemon.state.active_leases.read().await.is_empty());
+    assert!(daemon.state.session_locks.read().await.is_empty());
+
+    // Disable mismatched Gen 2 account and add a valid Gen 1 account -> clean Gen 1 turns succeed!
+    daemon
+        .storage
+        .delete_account(&AccountId::from("acc-gen2-mismatch"))
+        .await
+        .unwrap();
+    daemon
+        .add_account(
+            "acc-gen1",
+            1,
+            json!({
+                "generation": "gen1",
+                "turns": [{ "action": "success", "reply": "Gen1 after negotiating init!" }]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-gen1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let (prompt_res, side) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "hello" }] })),
+        )
+        .await;
+    assert_eq!(prompt_res.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&side).contains("Gen1 after negotiating init!"));
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn all_accounts_unauthenticated_during_session_new_and_load_returns_32000_without_leaks() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    // Seed acc-1 as Authenticated in DB, but configure upstream to reject with -32000 auth error.
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({ "auth_error": "-32000" }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let new_err =
+        new_res.expect_err("all accounts failing auth during session/new must return -32000");
+    assert_eq!(new_err.code, AUTH_REQUIRED);
+    assert!(new_err.message.contains("http://127.0.0.1:4242"));
+    assert!(!new_err.message.contains("#token="));
+    assert!(daemon.state.active_leases.read().await.is_empty());
+    assert!(daemon.state.session_locks.read().await.is_empty());
+
+    // Re-enable acc-1 as Authenticated in DB with broken auth, then test `session/load`.
+    daemon
+        .storage
+        .set_account_auth_status(&AccountId::from("acc-1"), AuthStatus::Authenticated, None)
+        .await
+        .unwrap();
+    let random_sid = uuid::Uuid::new_v4().to_string();
+    let (load_res, _) = client
+        .call(
+            methods::SESSION_LOAD,
+            Some(json!({ "sessionId": random_sid, "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let load_err =
+        load_res.expect_err("all accounts failing auth during session/load must return -32000");
+    assert_eq!(load_err.code, AUTH_REQUIRED);
+    assert!(load_err.message.contains("http://127.0.0.1:4242"));
+    assert!(!load_err.message.contains("#token="));
+    assert!(daemon.state.active_leases.read().await.is_empty());
+    assert!(daemon.state.session_locks.read().await.is_empty());
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn spawn_binary_and_rpc_failures_in_new_list_and_fork_leave_zero_leaked_leases_or_locks() {
+    // 1. Non-existent `agy_binary_path` during `session/new` & `session/list` leaves zero leases/locks.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({}),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+        daemon
+            .update_settings_patch(DaemonSettingsPatch {
+                agy_binary_path: Some(Some(daemon.data_dir.join("missing-agy-binary.exe"))),
+                ..DaemonSettingsPatch::default()
+            })
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        assert!(new_res.is_err());
+        assert!(daemon.state.active_leases.read().await.is_empty());
+        assert!(daemon.state.session_locks.read().await.is_empty());
+
+        let (list_res, _) = client.call(methods::SESSION_LIST, Some(json!({}))).await;
+        assert!(list_res.is_err());
+        assert!(daemon.state.active_leases.read().await.is_empty());
+        assert!(daemon.state.session_locks.read().await.is_empty());
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+
+    // 2. Upstream RPC failure (`-32602` on empty cwd) in `session/new` & lease failure in `session/fork`
+    //    leave zero leaked leases/locks.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({ "turns": [{ "action": "success", "reply": "ok" }] }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+
+        // `session/new` with empty cwd -> upstream returns -32602 invalid params; temp lease must release!
+        let (bad_new, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": "", "mcpServers": [] })),
+            )
+            .await;
+        assert_eq!(bad_new.expect_err("empty cwd must fail").code, -32602);
+        assert!(daemon.state.active_leases.read().await.is_empty());
+        assert!(daemon.state.session_locks.read().await.is_empty());
+
+        // Start a valid source session, then mark acc-1 Unauthenticated so `session/fork` succeeds
+        // on source `up` + acquires `forked_session_id` lock, then fails `acquire_account_lease` ->
+        // `forked_session_id` lock MUST be released!
+        let (ok_new, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let src_sid = ok_new.unwrap()["sessionId"].as_str().unwrap().to_owned();
+        daemon
+            .storage
+            .set_account_auth_status(&AccountId::from("acc-1"), AuthStatus::Unauthenticated, None)
+            .await
+            .unwrap();
+
+        let (fork_res, _) = client
+            .call(
+                methods::SESSION_FORK,
+                Some(json!({ "sessionId": src_sid, "cwd": ws })),
+            )
+            .await;
+        assert_eq!(fork_res.expect_err("fork lease fail").code, AUTH_REQUIRED);
+        // Only the original source session lock/lease should exist — zero leaked fork locks!
+        let locks = daemon.state.session_locks.read().await;
+        assert_eq!(locks.len(), 1);
+        assert!(locks.contains_key(&src_sid));
+        drop(locks);
+        assert_eq!(daemon.state.active_leases.read().await.len(), 1);
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn steered_prompt_drains_cleanly_on_failover_failure_and_usage_update_is_suppressed_on_zero_output_retry()
+ {
+    // 1. Steered second prompt fails cleanly when failover fails AFTER leasing Account B,
+    //    with zero leaked `active_leases`.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "turns": [{
+                        "action": "quota_exhausted_refusal",
+                        "wait_for_steer_ms": 1500
+                    }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+        daemon
+            .add_account(
+                "acc-2",
+                2,
+                json!({ "auth_error": "-32000" }),
+                true,
+                vec![make_entitlement(
+                    "acc-2",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let p1 = agy_proxy_acp_protocol::JsonRpcRequest::new(
+            JsonRpcId::from(401_i64),
+            methods::SESSION_PROMPT,
+            Some(
+                json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "base steer fail" }] }),
+            ),
+        );
+        client.writer.write_request(&p1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let p2 = agy_proxy_acp_protocol::JsonRpcRequest::new(
+            JsonRpcId::from(402_i64),
+            methods::SESSION_PROMPT,
+            Some(
+                json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "steered follow-up" }] }),
+            ),
+        );
+        client.writer.write_request(&p2).await.unwrap();
+
+        let mut e1 = None;
+        let mut e2 = None;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while e1.is_none() || e2.is_none() {
+                match client.read_next_message().await {
+                    JsonRpcMessage::Response(resp) if resp.id == JsonRpcId::from(401_i64) => {
+                        e1 = Some(resp.into_result().expect_err("p1 must fail cleanly"));
+                    }
+                    JsonRpcMessage::Response(resp) if resp.id == JsonRpcId::from(402_i64) => {
+                        e2 = Some(
+                            resp.into_result()
+                                .expect_err("steered p2 must drain cleanly"),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("both base and steered prompts must receive errors when failover fails");
+
+        assert_eq!(e1.unwrap().code, AUTH_REQUIRED);
+        assert_eq!(e2.unwrap().code, AUTH_REQUIRED);
+        assert!(daemon.state.active_leases.read().await.is_empty());
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+
+    // 2. Silent zero-output retry suppresses Account A's `usage_update` while forwarding Account B's.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+        daemon
+            .update_settings_patch(DaemonSettingsPatch {
+                agy_binary_path: Some(Some(scripted_wrapper_binary().to_path_buf())),
+                ..DaemonSettingsPatch::default()
+            })
+            .await;
+
+        let acc1 = daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "turns": [{ "action": "quota_exhausted_refusal" }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+        write_wrapper_directives(
+            &acc1.gemini_home,
+            &[
+                r#"ON_PROMPT_BEFORE_RESPONSE|usage retry|{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$SID","update":{"sessionUpdate":"usage_update","used":999,"size":1000}}}"#.to_owned(),
+            ],
+        );
+
+        let acc2 = daemon
+            .add_account(
+                "acc-2",
+                2,
+                json!({
+                    "turns": [{ "action": "success", "reply": "Clean reply from acc-2!" }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-2",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+        write_wrapper_directives(
+            &acc2.gemini_home,
+            &[
+                r#"ON_PROMPT_BEFORE_RESPONSE|usage retry|{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$SID","update":{"sessionUpdate":"usage_update","used":42,"size":1000}}}"#.to_owned(),
+            ],
+        );
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let (p_res, side) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "usage retry" }] })),
+            )
+            .await;
+        assert_eq!(p_res.unwrap()["stopReason"], json!("end_turn"));
+        assert!(collect_streamed_text(&side).contains("Clean reply from acc-2!"));
+
+        let usages: Vec<u64> = side
+            .iter()
+            .filter_map(|m| {
+                let JsonRpcMessage::Notification(n) = m else {
+                    return None;
+                };
+                let upd = n.params.as_ref()?.get("update")?;
+                if upd.get("sessionUpdate").and_then(Value::as_str) == Some("usage_update") {
+                    upd.get("used").and_then(Value::as_u64)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            usages.contains(&42),
+            "expected acc-2 usage_update 42: {usages:?}"
+        );
+        assert!(
+            !usages.contains(&999),
+            "leaked acc-1 usage_update 999: {usages:?}"
+        );
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn session_delete_cleans_all_artifacts_refuses_junction_and_session_list_skips_prune_on_io_error()
+ {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+    daemon
+        .update_settings_patch(DaemonSettingsPatch {
+            agy_binary_path: Some(Some(scripted_wrapper_binary().to_path_buf())),
+            ..DaemonSettingsPatch::default()
+        })
+        .await;
+
+    let acc1 = daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "turns": [{ "action": "success", "reply": "artifact test" }]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+
+    // 1. Create a session, seed `.db-journal`, `annotations/<id>.pbtxt`, `brain/<id>/`, and verify
+    //    `session/delete` cleans all of them.
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid1 = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let conv_dir = daemon.shared_root.join("conversations");
+    let ann_dir = daemon.shared_root.join("annotations");
+    let brain_dir = daemon.shared_root.join("brain").join(&sid1);
+    fs::create_dir_all(&ann_dir).unwrap();
+    fs::create_dir_all(&brain_dir).unwrap();
+    fs::write(conv_dir.join(format!("{sid1}.db-journal")), b"journal").unwrap();
+    fs::write(ann_dir.join(format!("{sid1}.pbtxt")), b"annotation").unwrap();
+    fs::write(brain_dir.join("note.md"), b"brain").unwrap();
+
+    let (del1, _) = client
+        .call(methods::SESSION_DELETE, Some(json!({ "sessionId": sid1 })))
+        .await;
+    assert_eq!(del1.unwrap(), json!({}));
+    assert!(!conv_dir.join(format!("{sid1}.db")).exists());
+    assert!(!conv_dir.join(format!("{sid1}.db-journal")).exists());
+    assert!(!ann_dir.join(format!("{sid1}.pbtxt")).exists());
+    assert!(!brain_dir.exists());
+
+    // 2. Junction/symlink at `brain/<sid2>` MUST cause `session/delete` to refuse without deleting
+    //    files in the junction/symlink target!
+    let sid2 = uuid::Uuid::new_v4().to_string();
+    let target_dir = daemon
+        .data_dir
+        .parent()
+        .unwrap()
+        .join("protected-brain-target");
+    fs::create_dir_all(&target_dir).unwrap();
+    let protected_file = target_dir.join("precious.txt");
+    fs::write(&protected_file, b"keep").unwrap();
+    let linked_brain = daemon.shared_root.join("brain").join(&sid2);
+    #[cfg(windows)]
+    junction::create(&target_dir, &linked_brain).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target_dir, &linked_brain).unwrap();
+
+    let (del2, _) = client
+        .call(methods::SESSION_DELETE, Some(json!({ "sessionId": sid2 })))
+        .await;
+    assert!(del2.is_err());
+    assert!(protected_file.exists());
+
+    // 3. `session/list` encountering a non-`NotFound` `read_dir` error skips `PruneMissingSessions`
+    //    so existing persisted session rows are NOT deleted!
+    let keep_sid = uuid::Uuid::new_v4().to_string();
+    daemon
+        .storage
+        .upsert_session(agy_proxy_core::PersistedSessionState {
+            session_id: keep_sid.clone(),
+            active_account_id: AccountId::from("acc-1"),
+            cwd: ws.clone(),
+            selected_model: None,
+            selected_mode: None,
+            selected_options: serde_json::Map::new(),
+            additional_directories: Vec::new(),
+            session_meta: None,
+            last_turn_at: None,
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    write_wrapper_directives(
+        &acc1.gemini_home,
+        &[format!(
+            "ON_RPC_REPLACE_DIR_WITH_FILE|session/list|{}",
+            conv_dir.display()
+        )],
+    );
+
+    let (list_res, _) = client.call(methods::SESSION_LIST, Some(json!({}))).await;
+    assert!(list_res.is_ok());
+    assert!(
+        daemon
+            .storage
+            .get_session(&keep_sid)
+            .await
+            .unwrap()
+            .is_some(),
+        "session/list must NOT prune sessions when read_dir fails with non-NotFound error"
+    );
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}

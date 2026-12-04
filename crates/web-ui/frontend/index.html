@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agy-acp-proxy Control Plane</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/icon.svg">
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Access Token Gate (shown when no valid bearer token is stored) -->
+  <main id="auth-gate" class="auth-gate hidden">
+    <section class="auth-card" aria-labelledby="auth-gate-title">
+      <div class="brand-row">
+        <img src="/assets/icon.svg" alt="" class="brand-icon">
+        <div>
+          <h1 id="auth-gate-title">agy-acp-proxy</h1>
+          <p class="muted">Local Antigravity Account Pool Control Plane</p>
+        </div>
+      </div>
+      <p class="auth-desc">
+        Enter the per-boot daemon access token from <code>agy-acp-proxy ui</code> or your
+        local <code>daemon.json</code> file. The token is stored only in this browser tab's
+        <code>sessionStorage</code>.
+      </p>
+      <form id="auth-form" class="stack-md">
+        <label class="field">
+          <span>Access Token</span>
+          <div class="input-with-action">
+            <input
+              id="auth-token-input"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Paste per-boot bearer token..."
+              required
+            >
+            <button id="toggle-token-visibility" type="button" class="btn btn-secondary btn-sm">
+              Show
+            </button>
+          </div>
+        </label>
+        <div id="auth-error" class="alert alert-danger hidden" role="alert"></div>
+        <button id="auth-submit-btn" type="submit" class="btn btn-primary">
+          Unlock Console
+        </button>
+      </form>
+    </section>
+  </main>
+
+  <!-- Authenticated Control Plane Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <img src="/assets/icon.svg" alt="" class="brand-icon">
+        <div>
+          <div class="topbar-title-row">
+            <h1>agy-acp-proxy</h1>
+            <span id="sse-status-badge" class="badge badge-neutral">Connecting</span>
+          </div>
+          <div id="agy-binary-meta" class="topbar-meta muted">Loading daemon overview...</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-open-doctor" type="button" class="btn btn-secondary btn-sm">Doctor</button>
+        <button id="btn-open-sessions" type="button" class="btn btn-secondary btn-sm">Sessions &amp; Failovers</button>
+        <button id="btn-open-overrides" type="button" class="btn btn-secondary btn-sm">Model Overrides</button>
+        <button id="btn-open-settings" type="button" class="btn btn-secondary btn-sm">Settings</button>
+        <button id="btn-lock-session" type="button" class="btn btn-ghost btn-sm" title="Clear token from sessionStorage">Lock</button>
+      </div>
+    </header>
+
+    <div id="upgrade-banner" class="banner banner-warn hidden" role="status"></div>
+
+    <section class="overview-section" aria-label="Pool overview">
+      <div id="overview-counters" class="counter-grid"></div>
+      <div id="overview-groups" class="group-grid"></div>
+    </section>
+
+    <section class="toolbar" aria-label="Account controls">
+      <div class="toolbar-row">
+        <div class="search-wrap">
+          <input
+            id="account-search"
+            type="search"
+            placeholder="Search label, email hint, notes, tier, ID, or model..."
+            aria-label="Search accounts"
+          >
+          <span id="account-match-count" class="muted match-count">0 accounts</span>
+        </div>
+        <div class="toolbar-buttons">
+          <button id="btn-refresh-all" type="button" class="btn btn-secondary">Refresh All Quotas</button>
+          <button id="btn-repair-links" type="button" class="btn btn-secondary">Repair Links</button>
+          <button id="btn-add-account" type="button" class="btn btn-primary">+ Add Account</button>
+        </div>
+      </div>
+      <div id="status-filter-chips" class="chip-row" role="group" aria-label="Filter by status"></div>
+    </section>
+
+    <main class="table-card">
+      <div class="table-scroll">
+        <table class="accounts-table">
+          <thead>
+            <tr>
+              <th class="col-rank">Priority</th>
+              <th class="col-account">Account</th>
+              <th class="col-status">Health &amp; Leases</th>
+              <th class="col-quota">Quota &amp; Cooldowns</th>
+              <th class="col-models">Entitled Models</th>
+              <th class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="accounts-tbody"></tbody>
+        </table>
+      </div>
+      <div id="accounts-empty" class="empty-state hidden"></div>
+    </main>
+  </div>
+
+  <!-- Shared Modal Backdrop & Dialogs -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="presentation">
+    <div id="modal-dialog" class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-header">
+        <h2 id="modal-title">Modal</h2>
+        <button id="modal-close-btn" type="button" class="btn btn-ghost btn-sm" aria-label="Close modal">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer hidden"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

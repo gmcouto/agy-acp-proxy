@@ -1,0 +1,14 @@
+/target/
+**/*.rs.bk
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db
+tmp/
+.agy-acp-proxy-data-dir

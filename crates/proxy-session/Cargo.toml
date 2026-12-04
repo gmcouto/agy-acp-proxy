@@ -1,0 +1,36 @@
+[package]
+name = "agy-proxy-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agy-proxy-acp-protocol = { workspace = true }
+agy-proxy-core = { workspace = true }
+agy-proxy-ipc = { workspace = true }
+agy-proxy-quota = { workspace = true }
+agy-proxy-runtime = { workspace = true }
+chrono = { workspace = true }
+dunce = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+junction = { workspace = true }
+
+[dev-dependencies]
+agy-proxy-core = { workspace = true, features = ["test-support"] }
+agy-proxy-router = { workspace = true }
+agy-proxy-storage = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,527 @@
+//! Duplex IPC bridge between `agy-proxy-session` (`acp` / `acp --login`) and the local daemon.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use agy_proxy_core::{
+    AccountId, AccountRecord, AuthStatus, CachedBinaryKey, CooldownReason, CooldownScope,
+    DaemonSettings, IpcClientRole, IpcPushEvent, IpcRequest, IpcResponse, ModelEntitlement,
+    PersistedSessionState, QUOTA_GROUP_CLAUDE_GPT, QUOTA_GROUP_GEMINI, RoutingDecision,
+    SwitchReason, TurnOutcomeClassification, UnionModelCatalog,
+};
+use agy_proxy_ipc::{BootstrapOptions, IpcClient, RuntimePaths, ensure_daemon_connected_duplex};
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::error::ProxySessionError;
+
+/// Cached upstream `initialize` capabilities and pool auth summary returned by the daemon.
+#[derive(Debug, Clone)]
+pub struct CachedInitializeSnapshot {
+    /// Cached upstream JSON `InitializeResponse`, if already probed.
+    pub initialize_json: Option<Value>,
+    /// Binary metadata cache key.
+    pub key: Option<CachedBinaryKey>,
+    /// Cached `agy --version` string, if known.
+    pub agy_version: Option<String>,
+    /// Count of enabled authenticated accounts in the pool.
+    pub authenticated_accounts: usize,
+}
+
+/// Parameters for [`DaemonBridge::failover_lease`].
+#[derive(Debug, Clone)]
+pub struct FailoverLeaseParams {
+    /// Native 1:1 UUID v4 `sessionId`.
+    pub session_id: String,
+    /// Failed backend account ID.
+    pub failed_account_id: AccountId,
+    /// Active requested model slug, if known.
+    pub requested_model: Option<String>,
+    /// Audit reason recorded in `failover_events`.
+    pub reason: SwitchReason,
+    /// Optional cooldown scope to persist on `failed_account_id`.
+    pub cooldown_scope: Option<CooldownScope>,
+    /// Optional cooldown cause to persist on `failed_account_id`.
+    pub cooldown_reason: Option<CooldownReason>,
+    /// Optional cooldown expiration timestamp.
+    pub reset_at: Option<DateTime<Utc>>,
+    /// Optional updated auth status for `failed_account_id`.
+    pub mark_auth_status: Option<AuthStatus>,
+    /// Accounts already attempted during the current turn.
+    pub excluded_accounts: Vec<AccountId>,
+    /// Non-secret diagnostic detail recorded in `failover_events`.
+    pub detail: Option<String>,
+}
+
+/// Thin async wrapper around a duplex [`IpcClient`] talking to `agy-acp-proxy daemon`.
+#[derive(Clone)]
+pub struct DaemonBridge {
+    client: IpcClient,
+    data_dir: PathBuf,
+    web_ui_url: Option<String>,
+}
+
+impl std::fmt::Debug for DaemonBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonBridge")
+            .field("data_dir", &self.data_dir)
+            .field("web_ui_url", &self.web_ui_url)
+            .field("connected", &self.client.is_connected())
+            .finish()
+    }
+}
+
+impl DaemonBridge {
+    /// Connects to the running daemon (or auto-starts a detached daemon via `daemon.spawn.lock`)
+    /// and returns a duplex bridge plus the inbound [`IpcPushEvent`] stream.
+    pub async fn connect_duplex(
+        data_dir: Option<&Path>,
+        role: IpcClientRole,
+    ) -> Result<(Self, mpsc::Receiver<IpcPushEvent>), ProxySessionError> {
+        let runtime_paths = match data_dir {
+            Some(dir) => RuntimePaths::resolve(dir)?,
+            None => RuntimePaths::from_env_or_default()?,
+        };
+        let exe_path = std::env::current_exe()?;
+        let spawn_args = vec![
+            OsString::from("daemon"),
+            OsString::from("start"),
+            OsString::from("--data-dir"),
+            runtime_paths.data_dir.as_os_str().to_os_string(),
+        ];
+
+        let (connected, push_rx) = ensure_daemon_connected_duplex(
+            &runtime_paths,
+            &exe_path,
+            &spawn_args,
+            role,
+            std::process::id(),
+            BootstrapOptions::default(),
+        )
+        .await?;
+
+        Ok((
+            Self {
+                client: connected.client,
+                data_dir: runtime_paths.data_dir,
+                web_ui_url: Some(connected.discovery.web_ui_url),
+            },
+            push_rx,
+        ))
+    }
+
+    /// Constructs a bridge directly from an already-authenticated [`IpcClient`] (for tests).
+    pub fn from_parts(client: IpcClient, data_dir: PathBuf, web_ui_url: Option<String>) -> Self {
+        Self {
+            client,
+            data_dir,
+            web_ui_url,
+        }
+    }
+
+    /// Returns the resolved `<data_dir>` for this daemon connection.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Returns the loopback Web UI base URL (`http://127.0.0.1:<port>`, never containing `#token=`).
+    pub fn web_ui_url(&self) -> Option<&str> {
+        self.web_ui_url.as_deref()
+    }
+
+    /// Returns `true` while the underlying duplex IPC transport remains open.
+    pub fn is_connected(&self) -> bool {
+        self.client.is_connected()
+    }
+
+    async fn send(&self, request: IpcRequest) -> Result<IpcResponse, ProxySessionError> {
+        let resp = self.client.request(request).await?;
+        match resp {
+            IpcResponse::Error { code, message } => {
+                Err(ProxySessionError::DaemonRejected { code, message })
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Fetches the current persisted [`DaemonSettings`].
+    pub async fn get_settings(&self) -> Result<DaemonSettings, ProxySessionError> {
+        match self.send(IpcRequest::GetSettings).await? {
+            IpcResponse::Settings(settings) => Ok(settings),
+            other => Err(unexpected_ipc_response("Settings", &other)),
+        }
+    }
+
+    /// Fetches cached `InitializeResponse` JSON and authenticated pool count from the daemon.
+    pub async fn get_cached_initialize(
+        &self,
+        agy_binary: Option<PathBuf>,
+    ) -> Result<CachedInitializeSnapshot, ProxySessionError> {
+        match self
+            .send(IpcRequest::GetCachedInitialize { agy_binary })
+            .await?
+        {
+            IpcResponse::CachedInitialize {
+                initialize_json,
+                key,
+                agy_version,
+                authenticated_accounts,
+            } => Ok(CachedInitializeSnapshot {
+                initialize_json,
+                key,
+                agy_version,
+                authenticated_accounts,
+            }),
+            other => Err(unexpected_ipc_response("CachedInitialize", &other)),
+        }
+    }
+
+    /// Fetches the daemon's merged union model catalog.
+    pub async fn get_union_model_catalog(&self) -> Result<UnionModelCatalog, ProxySessionError> {
+        match self.send(IpcRequest::GetUnionModelCatalog).await? {
+            IpcResponse::UnionCatalog(catalog) => Ok(catalog),
+            other => Err(unexpected_ipc_response("UnionCatalog", &other)),
+        }
+    }
+
+    /// Acquires an exclusive connection-scoped session lock and loads any persisted session state.
+    pub async fn acquire_session_lock(
+        &self,
+        session_id: &str,
+        requested_model: Option<&str>,
+        owner_pid: u32,
+    ) -> Result<Option<PersistedSessionState>, ProxySessionError> {
+        match self
+            .send(IpcRequest::AcquireSessionLock {
+                session_id: session_id.to_owned(),
+                requested_model: requested_model.map(str::to_owned),
+                owner_pid,
+            })
+            .await?
+        {
+            IpcResponse::SessionLockAcquired { existing_state, .. } => Ok(existing_state),
+            other => Err(unexpected_ipc_response("SessionLockAcquired", &other)),
+        }
+    }
+
+    /// Updates or clears the recorded live upstream `agy` child PID for `session_id`.
+    pub async fn update_session_upstream_pid(
+        &self,
+        session_id: &str,
+        upstream_pid: Option<u32>,
+    ) -> Result<(), ProxySessionError> {
+        expect_ok(
+            self.send(IpcRequest::UpdateSessionUpstreamPid {
+                session_id: session_id.to_owned(),
+                upstream_pid,
+            })
+            .await?,
+        )
+    }
+
+    /// Releases a held connection-scoped session lock.
+    pub async fn release_session_lock(&self, session_id: &str) -> Result<(), ProxySessionError> {
+        expect_ok(
+            self.send(IpcRequest::ReleaseSessionLock {
+                session_id: session_id.to_owned(),
+            })
+            .await?,
+        )
+    }
+
+    /// Acquires a connection-scoped `account_lease` for `session_id`.
+    pub async fn acquire_account_lease(
+        &self,
+        session_id: &str,
+        requested_model: Option<&str>,
+        preferred_account_id: Option<&AccountId>,
+        excluded_accounts: &[AccountId],
+        allow_cooled_down_for_non_prompt: bool,
+    ) -> Result<RoutingDecision, ProxySessionError> {
+        match self
+            .send(IpcRequest::AcquireAccountLease {
+                session_id: session_id.to_owned(),
+                requested_model: requested_model.map(str::to_owned),
+                preferred_account_id: preferred_account_id.cloned(),
+                excluded_accounts: excluded_accounts.to_vec(),
+                allow_cooled_down_for_non_prompt,
+            })
+            .await?
+        {
+            IpcResponse::AccountLeaseAcquired { decision } => Ok(decision),
+            other => Err(unexpected_ipc_response("AccountLeaseAcquired", &other)),
+        }
+    }
+
+    /// Releases a held `account_lease` without penalizing the account (e.g. idle eviction).
+    pub async fn release_account_lease(
+        &self,
+        session_id: &str,
+        account_id: &AccountId,
+    ) -> Result<(), ProxySessionError> {
+        expect_ok(
+            self.send(IpcRequest::ReleaseAccountLease {
+                session_id: session_id.to_owned(),
+                account_id: account_id.clone(),
+            })
+            .await?,
+        )
+    }
+
+    /// Atomically records reactive cooldown/auth state for `failed_account_id` and leases a
+    /// replacement account.
+    pub async fn failover_lease(
+        &self,
+        params: FailoverLeaseParams,
+    ) -> Result<(RoutingDecision, i64), ProxySessionError> {
+        match self
+            .send(IpcRequest::FailoverLease {
+                session_id: params.session_id,
+                failed_account_id: params.failed_account_id,
+                requested_model: params.requested_model,
+                reason: params.reason,
+                cooldown_scope: params.cooldown_scope,
+                cooldown_reason: params.cooldown_reason,
+                reset_at: params.reset_at,
+                mark_auth_status: params.mark_auth_status,
+                excluded_accounts: params.excluded_accounts,
+                detail: params.detail,
+            })
+            .await?
+        {
+            IpcResponse::FailoverLeaseGranted {
+                decision,
+                failover_event_id,
+            } => Ok((decision, failover_event_id)),
+            other => Err(unexpected_ipc_response("FailoverLeaseGranted", &other)),
+        }
+    }
+
+    /// Reports a turn outcome for telemetry and non-failover diagnostics.
+    pub async fn record_turn_outcome(
+        &self,
+        session_id: &str,
+        account_id: &AccountId,
+        model_id: Option<&str>,
+        classification: TurnOutcomeClassification,
+    ) -> Result<(), ProxySessionError> {
+        expect_ok(
+            self.send(IpcRequest::RecordTurnOutcome {
+                session_id: session_id.to_owned(),
+                account_id: account_id.clone(),
+                model_id: model_id.map(str::to_owned),
+                classification,
+            })
+            .await?,
+        )
+    }
+
+    /// Persists session metadata (`mcpServers` excluded) in SQLite `sessions`.
+    pub async fn save_session_state(
+        &self,
+        state: PersistedSessionState,
+    ) -> Result<(), ProxySessionError> {
+        expect_ok(self.send(IpcRequest::SaveSessionState { state }).await?)
+    }
+
+    /// Fetches persisted session metadata from SQLite `sessions`.
+    pub async fn get_session_state(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<PersistedSessionState>, ProxySessionError> {
+        match self
+            .send(IpcRequest::GetSessionState {
+                session_id: session_id.to_owned(),
+            })
+            .await?
+        {
+            IpcResponse::SessionState(state) => Ok(state),
+            other => Err(unexpected_ipc_response("SessionState", &other)),
+        }
+    }
+
+    /// Removes stale `sessions` rows whose `.db` files were externally deleted.
+    pub async fn prune_missing_sessions(
+        &self,
+        existing_session_ids: Vec<String>,
+    ) -> Result<(), ProxySessionError> {
+        expect_ok(
+            self.send(IpcRequest::PruneMissingSessions {
+                existing_session_ids,
+            })
+            .await?,
+        )
+    }
+
+    /// Deletes a session row and associated shared session artifacts.
+    pub async fn delete_session(&self, session_id: &str) -> Result<(), ProxySessionError> {
+        expect_ok(
+            self.send(IpcRequest::DeleteSession {
+                session_id: session_id.to_owned(),
+            })
+            .await?,
+        )
+    }
+
+    /// Updates discovered per-account model entitlements in the daemon catalog.
+    pub async fn sync_account_models(
+        &self,
+        account_id: &AccountId,
+        models: Vec<ModelEntitlement>,
+    ) -> Result<(), ProxySessionError> {
+        expect_ok(
+            self.send(IpcRequest::SyncAccountModels {
+                account_id: account_id.clone(),
+                models,
+            })
+            .await?,
+        )
+    }
+
+    /// Allocates an isolated staged directory for headless `acp --login`.
+    pub async fn create_staged_login_account(
+        &self,
+        label: String,
+        email_hint: Option<String>,
+        notes: Option<String>,
+        tier: Option<String>,
+    ) -> Result<(String, PathBuf), ProxySessionError> {
+        match self
+            .send(IpcRequest::CreateStagedLoginAccount {
+                label,
+                email_hint,
+                notes,
+                tier,
+            })
+            .await?
+        {
+            IpcResponse::StagedLoginAccount {
+                staged_id,
+                gemini_home,
+            } => Ok((staged_id, gemini_home)),
+            other => Err(unexpected_ipc_response("StagedLoginAccount", &other)),
+        }
+    }
+
+    /// Commits a staged `acp --login` directory into the active account pool after exit 0.
+    pub async fn commit_staged_login_account(
+        &self,
+        staged_id: String,
+        gemini_home: PathBuf,
+        agy_version: Option<String>,
+    ) -> Result<AccountRecord, ProxySessionError> {
+        match self
+            .send(IpcRequest::CommitStagedLoginAccount {
+                staged_id,
+                gemini_home,
+                agy_version,
+            })
+            .await?
+        {
+            IpcResponse::CommittedAccount(record) => Ok(record),
+            other => Err(unexpected_ipc_response("CommittedAccount", &other)),
+        }
+    }
+
+    /// Cleans up an aborted or failed staged `acp --login` directory.
+    pub async fn abort_staged_login_account(
+        &self,
+        staged_id: String,
+    ) -> Result<(), ProxySessionError> {
+        expect_ok(
+            self.send(IpcRequest::AbortStagedLoginAccount { staged_id })
+                .await?,
+        )
+    }
+
+    /// Synchronizes the non-secret T3 Drop-In sentinel marker (`proxy-pool-managed\n`).
+    pub async fn sync_drop_in_sentinel(&self) -> Result<(), ProxySessionError> {
+        expect_ok(self.send(IpcRequest::SyncDropInSentinel).await?)
+    }
+
+    /// Acknowledges completion of an `EvictAccountLease` drain for one session.
+    pub async fn notify_account_lease_drained(
+        &self,
+        account_id: &AccountId,
+        session_id: &str,
+    ) -> Result<(), ProxySessionError> {
+        expect_ok(
+            self.send(IpcRequest::NotifyAccountLeaseDrained {
+                account_id: account_id.clone(),
+                session_id: session_id.to_owned(),
+            })
+            .await?,
+        )
+    }
+}
+
+/// Infers a conservative [`CooldownScope`] from an optional quota group hint and model slug.
+pub fn infer_cooldown_scope(group_hint: Option<&str>, model_id: Option<&str>) -> CooldownScope {
+    if let Some(group) = group_hint.map(str::trim).filter(|g| !g.is_empty()) {
+        return CooldownScope::Group(group.to_owned());
+    }
+    let Some(raw_model) = model_id.map(str::trim).filter(|m| !m.is_empty()) else {
+        return CooldownScope::Global;
+    };
+    let normalized = raw_model.to_lowercase();
+    if normalized.starts_with("gemini") {
+        CooldownScope::Group(QUOTA_GROUP_GEMINI.to_owned())
+    } else if normalized.starts_with("claude")
+        || normalized.starts_with("gpt")
+        || matches_token_prefix(&normalized, "o1")
+        || matches_token_prefix(&normalized, "o3")
+        || matches_token_prefix(&normalized, "o4")
+    {
+        CooldownScope::Group(QUOTA_GROUP_CLAUDE_GPT.to_owned())
+    } else {
+        CooldownScope::Model(raw_model.to_owned())
+    }
+}
+
+fn matches_token_prefix(model: &str, prefix: &str) -> bool {
+    model == prefix
+        || model
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|ch| matches!(ch, '-' | '_' | '.' | ':' | '/'))
+}
+
+fn expect_ok(resp: IpcResponse) -> Result<(), ProxySessionError> {
+    match resp {
+        IpcResponse::Ok => Ok(()),
+        other => Err(unexpected_ipc_response("Ok", &other)),
+    }
+}
+
+fn unexpected_ipc_response(expected: &str, actual: &IpcResponse) -> ProxySessionError {
+    ProxySessionError::Protocol(format!(
+        "unexpected daemon IPC response: expected {expected}, got {actual:?}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooldown_scope_inference_matches_antigravity_groups() {
+        assert_eq!(
+            infer_cooldown_scope(Some("Gemini Models"), Some("claude-sonnet-4-6")),
+            CooldownScope::Group("Gemini Models".to_owned())
+        );
+        assert_eq!(
+            infer_cooldown_scope(None, Some("gemini-3.8-flash-high")),
+            CooldownScope::Group(QUOTA_GROUP_GEMINI.to_owned())
+        );
+        assert_eq!(
+            infer_cooldown_scope(None, Some("claude-opus-4-6-thinking")),
+            CooldownScope::Group(QUOTA_GROUP_CLAUDE_GPT.to_owned())
+        );
+        assert_eq!(
+            infer_cooldown_scope(None, Some("o3-mini")),
+            CooldownScope::Group(QUOTA_GROUP_CLAUDE_GPT.to_owned())
+        );
+        assert_eq!(infer_cooldown_scope(None, None), CooldownScope::Global);
+    }
+}

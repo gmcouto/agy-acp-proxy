@@ -1,0 +1,34 @@
+//! Proactive Antigravity quota probing, tiered bounded scheduler, and reactive turn outcome
+//! classification (`AntigravityTurnOutcome.ts` and `antigravityUsageLimits.ts` parity).
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod error;
+pub mod proactive;
+pub mod reactive;
+pub mod scheduler;
+pub mod tier;
+
+pub use agy_proxy_core as core;
+pub use error::QuotaError;
+pub use proactive::{
+    AccountUsageProbeResult, DEFAULT_USAGE_PROBE_TIMEOUT, EPOCH_ZERO_RESET_TIME,
+    EffectiveGroupState, MAX_USAGE_STDERR_BYTES, MAX_USAGE_STDOUT_BYTES, UsageTokenGuard,
+    account_token_path, aggregate_pool_usage, effective_group_state, epoch_zero_utc,
+    parse_usage_cli_output, probe_account_usage, purge_usage_home_tokens, summarize_pool_groups,
+};
+pub use reactive::{
+    DONE_STEP_STATUS, DetailedTurnOutcome, ERROR_STEP_TYPE, MAX_ERROR_PAYLOAD_BYTES,
+    PLANNER_RESPONSE_STEP_TYPE, SessionFileIdentity, TurnStepBaseline, classify_rpc_auth_error,
+    classify_step_and_stop_reason, inspect_turn_outcome, inspect_turn_outcome_detailed,
+    inspect_turn_outcome_resilient, is_valid_session_id, reset_at_from, snapshot_baseline,
+    snapshot_steered_baseline, verification_error_info,
+};
+pub use scheduler::{
+    AccountProbeTracking, ProbeReason, ProbeTier, QuotaScheduler, RefreshTrigger, ScheduledProbe,
+    SchedulerConfig, SchedulerPoolInput, SchedulerQuery, select_due_accounts,
+};
+pub use tier::{
+    extract_tier_from_authenticate_result, extract_tier_from_usage_cli_output,
+    infer_tier_from_quota_and_models, quota_buckets_contradict_detected_tier,
+};

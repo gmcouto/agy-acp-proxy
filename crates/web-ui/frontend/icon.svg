@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>agy-acp-proxy</title>
+  <defs>
+    <linearGradient id="bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#161f33"/>
+      <stop offset="100%" stop-color="#090d16"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.24"/>
+      <stop offset="50%" stop-color="#60a5fa" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <radialGradient id="ambient" cx="50%" cy="46%" r="46%">
+      <stop offset="0%" stop-color="#3186ff" stop-opacity="0.24"/>
+      <stop offset="65%" stop-color="#00b95c" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#090d16" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="echo-fill" x1="12" y1="44" x2="52" y2="9" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3186ff"/>
+      <stop offset="35%" stop-color="#00c864"/>
+      <stop offset="65%" stop-color="#ffe432"/>
+      <stop offset="100%" stop-color="#fc413d"/>
+    </linearGradient>
+    <clipPath id="arch-clip">
+      <path d="M49.8 47.6c2.3 1.7 5.5.3 2.6-2.7C42.9 35.3 44.3 12.5 32 12.5S21.1 35.3 11.6 44.9c-2.9 3 .3 4.4 2.6 2.7 8.5-5.9 8.4-16.1 17.8-16.1s9.3 10.2 17.8 16.1z"/>
+    </clipPath>
+    <linearGradient id="mesh-base" x1="11" y1="48" x2="53" y2="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3186ff"/>
+      <stop offset="48%" stop-color="#4f8cff"/>
+      <stop offset="100%" stop-color="#fc413d"/>
+    </linearGradient>
+    <radialGradient id="mesh-green" cx="13" cy="23" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00c864" stop-opacity="1"/>
+      <stop offset="55%" stop-color="#00b95c" stop-opacity="0.76"/>
+      <stop offset="100%" stop-color="#00b95c" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="mesh-yellow" cx="27" cy="12" r="19" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffe432" stop-opacity="1"/>
+      <stop offset="55%" stop-color="#fbbc04" stop-opacity="0.80"/>
+      <stop offset="100%" stop-color="#fbbc04" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="mesh-red" cx="46" cy="20" r="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fc413d" stop-opacity="1"/>
+      <stop offset="60%" stop-color="#fc413d" stop-opacity="0.74"/>
+      <stop offset="100%" stop-color="#fc413d" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="mesh-blue-l" cx="15" cy="48" r="23" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3186ff" stop-opacity="1"/>
+      <stop offset="65%" stop-color="#3186ff" stop-opacity="0.86"/>
+      <stop offset="100%" stop-color="#3186ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="mesh-blue-r" cx="49" cy="46" r="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3186ff" stop-opacity="1"/>
+      <stop offset="60%" stop-color="#60a5fa" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#3186ff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)"/>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#ambient)"/>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="14.5" fill="none" stroke="url(#rim)" stroke-width="1"/>
+  <path d="M49.8 47.6c2.3 1.7 5.5.3 2.6-2.7C42.9 35.3 44.3 12.5 32 12.5S21.1 35.3 11.6 44.9c-2.9 3 .3 4.4 2.6 2.7 8.5-5.9 8.4-16.1 17.8-16.1s9.3 10.2 17.8 16.1z" fill="url(#echo-fill)" opacity="0.22" transform="translate(2.56 -1.64) scale(0.92)"/>
+  <g clip-path="url(#arch-clip)">
+    <rect x="8" y="9" width="48" height="44" fill="url(#mesh-base)"/>
+    <rect x="8" y="9" width="48" height="44" fill="url(#mesh-green)"/>
+    <rect x="8" y="9" width="48" height="44" fill="url(#mesh-yellow)"/>
+    <rect x="8" y="9" width="48" height="44" fill="url(#mesh-red)"/>
+    <rect x="8" y="9" width="48" height="44" fill="url(#mesh-blue-l)"/>
+    <rect x="8" y="9" width="48" height="44" fill="url(#mesh-blue-r)"/>
+  </g>
+  <circle cx="25.5" cy="50.5" r="2.1" fill="#34d399"/>
+  <circle cx="32" cy="50.5" r="2.4" fill="#60a5fa"/>
+  <circle cx="38.5" cy="50.5" r="2.1" fill="#fbbf24"/>
+</svg>
