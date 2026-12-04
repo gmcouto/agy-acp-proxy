@@ -52,6 +52,12 @@ impl MockAgyHarness {
         let user_gemini_dir = root.join("user-gemini");
 
         fs::create_dir_all(&data_dir).expect("create data_dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 data_dir");
+        }
         fs::create_dir_all(&upstream_bin_dir).expect("create upstream-bin");
         fs::create_dir_all(&t3_profile_dir).expect("create t3_profile_dir");
         fs::create_dir_all(&user_gemini_dir).expect("create user_gemini_dir");
