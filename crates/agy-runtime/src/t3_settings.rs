@@ -353,8 +353,7 @@ pub fn plan_t3_provider_registration(
         }
     };
 
-    let clean_shim =
-        normalize_path_best_effort(shim_path).unwrap_or_else(|_| shim_path.to_path_buf());
+    let clean_shim = normalize_shim_path_preserving_leaf(shim_path);
 
     let (instance_id, reused_existing_instance) = if let Some(explicit_id) = explicit_instance_id {
         (validate_t3_instance_id(explicit_id)?, false)
@@ -467,8 +466,7 @@ pub fn apply_t3_provider_registration(
         plan.display_name.clone()
     };
 
-    let clean_shim =
-        normalize_path_best_effort(shim_path).unwrap_or_else(|_| shim_path.to_path_buf());
+    let clean_shim = normalize_shim_path_preserving_leaf(shim_path);
     let clean_shim_str = clean_shim.to_string_lossy().into_owned();
 
     entry_obj.insert("driver".to_owned(), Value::String("antigravity".to_owned()));
@@ -533,6 +531,21 @@ pub fn apply_t3_provider_registration(
     })
 }
 
+fn normalize_shim_path_preserving_leaf(path: &Path) -> PathBuf {
+    // Canonicalize the parent directory (resolving OS-level symlinks like macOS `/var` ->
+    // `/private/var` and stripping Windows `\\?\` prefixes) WITHOUT dereferencing the leaf
+    // shim symlink (`<data_dir>/bin/agy` -> `agy-acp-proxy`), since T3 Code requires the
+    // configured `binaryPath` basename to remain `agy` / `agy.exe`.
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+    {
+        let norm_parent =
+            normalize_path_best_effort(parent).unwrap_or_else(|_| parent.to_path_buf());
+        return norm_parent.join(file_name);
+    }
+    path.to_path_buf()
+}
+
 fn read_settings_root(settings_path: &Path) -> Result<Map<String, Value>, RuntimeError> {
     let raw = fs::read_to_string(settings_path).map_err(|err| RuntimeError::ShimInstall {
         path: settings_path.to_path_buf(),
@@ -574,8 +587,7 @@ fn find_existing_shim_instance(
         let Some(raw_bin) = candidate_bin.map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let normalized_bin = normalize_path_best_effort(Path::new(raw_bin))
-            .unwrap_or_else(|_| PathBuf::from(raw_bin));
+        let normalized_bin = normalize_shim_path_preserving_leaf(Path::new(raw_bin));
         if paths_equal_platform(&normalized_bin, clean_shim)
             && validate_t3_instance_id(key).is_ok_and(|validated| validated == *key)
         {
@@ -1092,5 +1104,51 @@ mod tests {
             updated["providerInstances"][DEFAULT_T3_INSTANCE_ID]["driver"],
             "antigravity"
         );
+    }
+
+    #[test]
+    fn symlink_shim_preserves_agy_leaf_name_in_binary_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("t3-state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let bin_dir = tmp.path().join("pool-data").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let real_exe = tmp.path().join("agy-acp-proxy");
+        fs::write(&real_exe, b"fake-proxy").unwrap();
+        let shim_link = bin_dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&real_exe, &shim_link);
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_file(&real_exe, &shim_link);
+
+        if let Err(err) = link_res {
+            #[cfg(windows)]
+            if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test shim symlink: {err}");
+        }
+
+        let plan = plan_t3_provider_registration(&state_dir, &shim_link, None, None).unwrap();
+        apply_t3_provider_registration(&plan, &shim_link, None).unwrap();
+
+        let expected = dunce::canonicalize(&bin_dir)
+            .unwrap()
+            .join(shim_link.file_name().unwrap());
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(state_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            written["providerInstances"][DEFAULT_T3_INSTANCE_ID]["config"]["binaryPath"].as_str(),
+            Some(expected.to_string_lossy().as_ref())
+        );
+
+        // Re-planning must recognize the existing symlink shim entry as a match and stay idempotent.
+        let plan2 = plan_t3_provider_registration(&state_dir, &shim_link, None, None).unwrap();
+        assert!(plan2.reused_existing_instance);
+        let res2 = apply_t3_provider_registration(&plan2, &shim_link, None).unwrap();
+        assert_eq!(res2.action, T3RegistrationAction::AlreadyCurrent);
     }
 }

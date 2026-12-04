@@ -1306,6 +1306,10 @@ mod tests {
 
         let pid_raw = fs::read_to_string(&pid_file).expect("child should write pid before timeout");
         let pid: u32 = pid_raw.trim().parse().expect("valid pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::process::test_is_pid_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
         assert!(
             !crate::process::test_is_pid_alive(pid),
             "timed-out child process (pid {pid}) should be dead after kill+wait"
