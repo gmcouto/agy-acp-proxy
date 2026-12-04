@@ -244,11 +244,33 @@ pub enum ConfigCommand {
 }
 
 /// Arguments accepted by `agy-acp-proxy install-shim`.
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 pub struct InstallShimArgs {
     /// Align with a T3 Code Antigravity profile (`auto` or an explicit profile directory).
     #[arg(long = "t3-profile", value_name = "DIR|auto")]
     pub t3_profile: Option<String>,
+
+    /// Register/update an Antigravity provider instance in T3 Code's `settings.json`,
+    /// create/align its profile directory, and configure Drop-In mode.
+    #[arg(long = "register-t3", conflicts_with = "t3_profile")]
+    pub register_t3: bool,
+
+    /// Override the T3 `ProviderInstanceId` (default: reuse existing shim-pointing instance or `antigravity-proxy`).
+    #[arg(long = "t3-instance", value_name = "ID", requires = "register_t3")]
+    pub t3_instance: Option<String>,
+
+    /// Display name for the provider in T3 Code (default: `Antigravity Proxy`, or preserve existing on update).
+    #[arg(long = "t3-name", value_name = "NAME", requires = "register_t3")]
+    pub t3_name: Option<String>,
+
+    /// Explicit T3 Code state directory (default: auto-detected from T3CODE_STATE_DIR, T3CODE_HOME, ~/.t3/userdata, or ~/.t3/dev).
+    #[arg(long = "t3-state-dir", value_name = "DIR", requires = "register_t3")]
+    pub t3_state_dir: Option<PathBuf>,
+
+    /// Best-effort mode: if no existing T3 Code installation is detected (and `--t3-state-dir` is not passed),
+    /// still install/refresh the shim and exit cleanly without creating `~/.t3`.
+    #[arg(long = "if-t3-present", requires = "register_t3")]
+    pub if_t3_present: bool,
 
     /// Emit JSON output.
     #[arg(long)]

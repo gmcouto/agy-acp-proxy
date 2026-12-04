@@ -4,22 +4,126 @@
 
 An open-source, cross-platform **Rust Agent Client Protocol (ACP) proxy** that lets **T3 Code** (and any generic ACP harness) register a **single provider** while transparently rotating and multiplexing across **dozens of Google Antigravity (`agy`) accounts** in the backend.
 
-```text
-T3 Code / Generic ACP Client (sees 1 provider, 1 merged model catalog, 1 session history)
-   │  stdio NDJSON JSON-RPC 2.0 (ACP v1 / v2)
-   ▼
-agy-acp-proxy acp ◄──── local IPC ────► agy-acp-proxy daemon
-   │                                       ├── SQLite Store (accounts, priority, quotas, sessions)
-   │  lazy on-demand spawn                 ├── Tiered Demand-Driven Quota Scheduler (bounded pool)
-   │  (stop & flush on switch)             ├── Connection-Scoped Session Locks & Account Leases
-   │                                       └── Embedded Web UI (127.0.0.1:4242)
-   ▼
-Unmodified `agy acp` (per-account isolated GEMINI_HOME)
-   ├── Private per account: OAuth token, settings, cache, logs, mcp, usage-home
-   ├── Linked to canonical shared store (symlink / NTFS junction):
-   │     conversations/, brain/, annotations/, implicit/
-   └── Linked to user ~/.gemini/ (symlink / NTFS junction / managed copy):
-         config/skills/, antigravity-cli/skills/, config/skills.json, config/mcp_config.json, AGENTS.md, GEMINI.md
+---
+
+## Install
+
+### Prerequisite
+
+- **Official Antigravity CLI (`agy`):** version **1.5.1 or newer** (`1.5.22+` recommended for proactive `agy usage --json` quota polling).
+
+### Quick Install (Recommended)
+
+The installer downloads the latest prebuilt binary from GitHub Releases for your OS and CPU architecture, verifies its `SHA256SUMS` checksum, installs it into a per-user `bin` directory, adds that directory to your `PATH`, and **automatically registers the `Antigravity Proxy` provider in T3 Code** when T3 Code is detected.
+
+**macOS & Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gmcouto/agy-acp-proxy/master/scripts/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/gmcouto/agy-acp-proxy/master/scripts/install.ps1 | iex
+```
+
+<details>
+<summary>Installer options (pin version, custom install directory, skip PATH or T3 setup)</summary>
+
+Both installers support environment variables (and CLI flags when run locally):
+
+| Option | Environment Variable | CLI Flag | Default |
+| ------ | -------------------- | -------- | ------- |
+| Pin a specific release tag | `AGY_ACP_PROXY_VERSION=v0.1.0` | `--version` / `-Version` | Latest release |
+| Custom install directory | `AGY_ACP_PROXY_INSTALL_DIR=<dir>` | `--install-dir` / `-InstallDir` | `~/.local/bin` (Unix) / `%LOCALAPPDATA%\Programs\agy-acp-proxy\bin` (Windows) |
+| Skip modifying `PATH` | `AGY_ACP_PROXY_NO_MODIFY_PATH=1` | `--no-modify-path` / `-NoModifyPath` | `0` (modifies `PATH`) |
+| Skip automatic T3 Code registration | `AGY_ACP_PROXY_NO_T3_SETUP=1` | `--no-t3-setup` / `-NoT3Setup` | `0` (registers T3 provider if T3 is detected) |
+
+Examples:
+
+```bash
+# macOS / Linux
+AGY_ACP_PROXY_VERSION=v0.1.0 curl -fsSL https://raw.githubusercontent.com/gmcouto/agy-acp-proxy/master/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+$env:AGY_ACP_PROXY_VERSION = "v0.1.0"; irm https://raw.githubusercontent.com/gmcouto/agy-acp-proxy/master/scripts/install.ps1 | iex
+```
+
+</details>
+
+Prefer manual download or compiling yourself? See [Supported Platforms & Build from Source](#supported-platforms--build-from-source) below.
+
+---
+
+## Setup
+
+### 1. Start the Web UI & Add Your Google Accounts
+
+```bash
+# Start the local daemon and open the embedded Web UI (default: http://127.0.0.1:4242)
+agy-acp-proxy ui
+```
+
+In the Web UI:
+1. Click **+ Add Account**, enter a clear label and optional email hint/notes/tier (e.g., `work-ultra`, `personal-pro`), and click **Start Google Sign-In**.
+2. Open the generated Google OAuth URL **in an incognito/private window or a dedicated browser profile** for each subscription so Google doesn't auto-sign into the same account twice, then paste the authorization code (or redirect URL) back.
+3. Repeat for as many subscriptions as you want in your pool and set your preferred priority order.
+
+*(Tip: On headless/SSH machines, run `agy-acp-proxy accounts add` directly over SSH, or run `agy-acp-proxy ui --no-open --print-url` and forward the port with `ssh -L 4242:127.0.0.1:4242 <host>`.)*
+
+### 2. Open T3 Code
+
+If you used the Quick Installer while T3 Code was already installed, **Antigravity Proxy** is already registered in your T3 Code `settings.json` (and hot-reloaded automatically—no restart required). Simply open T3 Code and select **Antigravity Proxy**!
+
+![T3 Code Antigravity provider configured with agy-acp-proxy shim](docs/t3.png)
+
+If you built from source, skipped auto-setup (`--no-t3-setup`), or installed T3 Code later, run one command to create the shim, align the T3 profile directory, and register the provider automatically:
+
+```bash
+agy-acp-proxy install-shim --register-t3
+```
+
+*(This creates a dedicated shim binary at `<data_dir>/bin/agy` on macOS/Linux or `%LOCALAPPDATA%\agy-acp-proxy\bin\agy.exe` on Windows—kept outside `PATH` so it never shadows the real `agy` CLI—aligns `t3-profile` and `shared-dir` (`canonical_shared_root`) with your T3 Antigravity profile, and atomically writes the `antigravity-proxy` instance to `<t3_state>/settings.json`.)*
+
+<details>
+<summary>Manual T3 Code configuration & Generic Local ACP (Option A vs Option B)</summary>
+
+#### Option A: Manual Antigravity Drop-In Mode (Full T3 Code UX)
+
+1. Install the shim and align your T3 profile without editing `settings.json`:
+   ```bash
+   agy-acp-proxy install-shim --t3-profile auto
+   ```
+2. In T3 Code, open **Settings → Providers → Antigravity** (or add a new Antigravity provider instance).
+3. Ensure **Sign-in method** is set to **Google account**.
+4. Set **Binary path** to the shim path printed above (for example, `%LOCALAPPDATA%\agy-acp-proxy\bin\agy.exe` on Windows or `<data_dir>/bin/agy` on macOS/Linux).
+5. If your pool already has authenticated accounts, T3 detects readiness immediately (via the non-secret `proxy-pool-managed\n` sentinel at `<t3_profile>/antigravity-acp/antigravity-oauth-token`), and **Sign in** inside T3 can also onboard a new pool account via `--login`.
+
+#### Option B: Generic Local ACP Command (or Zed / Any ACP Harness)
+
+1. In T3 Code, open **Settings → Providers → Add provider → Show more → Local ACP command**.
+2. Set **Command** to `<data_dir>/bin/agy[.exe]` (so T3 enables Antigravity-aware ACP flags) and **Arguments** to `acp`.
+3. For other ACP-compatible clients (e.g., Zed), configure `agy-acp-proxy acp` directly.
+
+| Capability | Option A: Antigravity Drop-In (`Binary path`) | Option B: Generic Local ACP Command |
+| ---------- | --------------------------------------------- | ----------------------------------- |
+| **Setup in T3 Code** | Automatic via `--register-t3` (or **Settings → Providers → Antigravity → Binary path** → `<data_dir>/bin/agy[.exe]`) | **Settings → Providers → Add provider → Show more → Local ACP command** → Command `<data_dir>/bin/agy[.exe]`, Args `acp` |
+| **Single-provider multi-account rotation & failover** | Yes | Yes |
+| **Union model catalog & per-model `thought_level`** | Yes | Yes |
+| **Pool-aggregated `Usage → Limits` panel** | Yes (`usage --json`) | No (use proxy Web UI) |
+| **Native `ask_question`, `update_steps` plans, subagent inspector, `client_view_file` repair, prompt steering** | Yes (`AntigravityAdapterV2`) | Partial (`wakeOnDetachedRequest`, `deferMcpTools`, post-settle continuations when shim is named `agy[.exe]`) |
+| **Shared store constraint** | Requires `shared-dir` (`canonical_shared_root`) pointed at `<t3_profile>/antigravity-acp` (real non-symlink dirs) | Zero coupling to T3 profile directories |
+
+</details>
+
+### 3. Verify Your Setup
+
+```bash
+agy-acp-proxy doctor
+agy-acp-proxy usage
 ```
 
 ---
@@ -49,7 +153,27 @@ Unmodified `agy acp` (per-account isolated GEMINI_HOME)
 
 ---
 
-## How Account Isolation & Seamless Switching Work
+## Architecture & How It Works
+
+```text
+T3 Code / Generic ACP Client (sees 1 provider, 1 merged model catalog, 1 session history)
+   │  stdio NDJSON JSON-RPC 2.0 (ACP v1 / v2)
+   ▼
+agy-acp-proxy acp ◄──── local IPC ────► agy-acp-proxy daemon
+   │                                       ├── SQLite Store (accounts, priority, quotas, sessions)
+   │  lazy on-demand spawn                 ├── Tiered Demand-Driven Quota Scheduler (bounded pool)
+   │  (stop & flush on switch)             ├── Connection-Scoped Session Locks & Account Leases
+   │                                       └── Embedded Web UI (127.0.0.1:4242)
+   ▼
+Unmodified `agy acp` (per-account isolated GEMINI_HOME)
+   ├── Private per account: OAuth token, settings, cache, logs, mcp, usage-home
+   ├── Linked to canonical shared store (symlink / NTFS junction):
+   │     conversations/, brain/, annotations/, implicit/
+   └── Linked to user ~/.gemini/ (symlink / NTFS junction / managed copy):
+         config/skills/, antigravity-cli/skills/, config/skills.json, config/mcp_config.json, AGENTS.md, GEMINI.md
+```
+
+### How Account Isolation & Seamless Switching Work
 
 1. **Private credentials per account:** Each account gets an isolated `GEMINI_HOME` under `<data_dir>/accounts/<short_id>/` where unmodified `agy` stores `antigravity-acp/antigravity-oauth-token`, `settings.json`, `cache/`, `log/`, `crashes/`, `mcp/`, and `usage-home/`.
 2. **Canonical shared session store:** One real canonical directory (`canonical_shared_root`, configurable—defaults to `<data_dir>/shared/`, or bound to your T3 Antigravity profile's `antigravity-acp/` subfolder (`<t3_profile>/antigravity-acp/`) in Drop-In mode, or `~/.gemini/antigravity-cli/`) holds `conversations/`, `brain/`, `annotations/`, and `implicit/`. Each account home points those folders at the canonical store via symlinks / NTFS junctions so every account sees the exact same session databases and artifacts.
@@ -67,89 +191,6 @@ Override resolution order: `--data-dir <PATH>` → `AGY_ACP_PROXY_DATA_DIR` → 
 
 ---
 
-## Installation & Supported Platforms
-
-### Prerequisites
-
-- **Official Antigravity CLI (`agy`):** version **1.5.1 or newer** (`1.5.22+` recommended for proactive `agy usage --json` quota polling).
-- **Rust toolchain** (only if building from source; pinned in [rust-toolchain.toml](rust-toolchain.toml) to `1.99.1`, `edition = "2024"`, MSRV `1.89`).
-
-### Prebuilt Binaries (GitHub Releases)
-
-Tag-triggered GitHub Releases publish archives and `SHA256SUMS` for:
-
-| OS      | Architecture  | Target Triple                  | Archive Format |
-| ------- | ------------- | ------------------------------ | -------------- |
-| Linux   | x86_64        | `x86_64-unknown-linux-gnu`     | `.tar.gz`      |
-| Linux   | x86_64        | `x86_64-unknown-linux-musl`    | `.tar.gz`      |
-| Linux   | ARM64         | `aarch64-unknown-linux-gnu`    | `.tar.gz`      |
-| Linux   | ARM64         | `aarch64-unknown-linux-musl`   | `.tar.gz`      |
-| macOS   | Apple Silicon | `aarch64-apple-darwin`         | `.tar.gz`      |
-| macOS   | Intel         | `x86_64-apple-darwin`          | `.tar.gz`      |
-| Windows | x86_64        | `x86_64-pc-windows-msvc`       | `.zip`         |
-| Windows | ARM64         | `aarch64-pc-windows-msvc`      | `.zip`         |
-
-### Build from Source
-
-```bash
-git clone https://github.com/gmcouto/agy-acp-proxy.git
-cd agy-acp-proxy
-cargo build --release
-```
-
-*(The `t3code/` submodule is strictly an optional development/protocol reference and is not required to build, test, or run `agy-acp-proxy`.)*
-
----
-
-## Quick Start & Client Configuration
-
-### 1. Start the Web UI & Add Your Google Accounts
-
-```bash
-# Start the local daemon and open the embedded Web UI (default: http://127.0.0.1:4242)
-agy-acp-proxy ui
-```
-
-In the Web UI:
-1. Click **+ Add Account**, enter a clear label and optional email hint/notes/tier (e.g., `work-ultra`, `personal-pro`), and click **Start Google Sign-In**.
-2. Open the generated Google OAuth URL **in an incognito/private window or a dedicated browser profile** for each subscription so Google doesn't auto-sign into the same account twice, then paste the authorization code (or redirect URL) back.
-3. Repeat for as many subscriptions as you want in your pool and set your preferred priority order.
-
-*(Tip: On headless/SSH machines, you can either run `agy-acp-proxy accounts add` directly over SSH or run `agy-acp-proxy ui --no-open --print-url` and forward the port with `ssh -L 4242:127.0.0.1:4242 <host>`.)*
-
-### 2. Install the `agy` Shim (Required for T3 Code)
-
-T3 Code checks that the Antigravity executable filename matches `agy` / `antigravity` (and on Windows rejects `.cmd`/`.bat` scripts in Local ACP mode). Install a real binary shim (symlink/hardlink/copy named `agy` or `agy.exe`, placed in a dedicated directory outside `PATH` so it never shadows the real `agy` CLI, alongside a `.agy-acp-proxy-data-dir` sidecar so `usage --json` works even when T3 overrides `HOME`/`USERPROFILE`):
-
-```bash
-agy-acp-proxy install-shim --t3-profile auto
-```
-
-This prints the shim path (e.g., `<data_dir>/bin/agy` or `<data_dir>/bin/agy.exe`) and sets `t3-profile` to your detected T3 Antigravity profile and `shared-dir` (`canonical_shared_root`) to its `antigravity-acp/` subfolder (keeping `mcp_config.json`/`hooks.json` untouched).
-
-### 3. Configure T3 Code (Choose One Mode)
-
-| Capability | Option A: Antigravity Drop-In (`Binary path`) | Option B: Generic Local ACP Command |
-| ---------- | --------------------------------------------- | ----------------------------------- |
-| **Setup in T3 Code** | **Settings → Providers → Antigravity → Binary path** → `<data_dir>/bin/agy[.exe]` | **Settings → Providers → Add provider → Show more → Local ACP command** → Command `<data_dir>/bin/agy[.exe]`, Args `acp` |
-| **Single-provider multi-account rotation & failover** | Yes | Yes |
-| **Union model catalog & per-model `thought_level`** | Yes | Yes |
-| **Pool-aggregated `Usage → Limits` panel** | Yes (`usage --json`) | No (use proxy Web UI) |
-| **Native `ask_question`, `update_steps` plans, subagent inspector, `client_view_file` repair, prompt steering** | Yes (`AntigravityAdapterV2`) | Partial (`wakeOnDetachedRequest`, `deferMcpTools`, post-settle continuations when shim is named `agy[.exe]`) |
-| **Shared store constraint** | Requires `shared-dir` (`canonical_shared_root`) pointed at `<t3_profile>/antigravity-acp` (real non-symlink dirs) | Zero coupling to T3 profile directories |
-
-#### Option A: Antigravity Drop-In Mode (Recommended for Full T3 Code UX)
-1. Point `shared-dir` (`canonical_shared_root`) to your T3 Antigravity instance's profile `antigravity-acp` folder via `agy-acp-proxy install-shim --t3-profile auto` (or `--t3-profile <DIR>`).
-2. In T3 Code, open **Settings → Providers → Antigravity**, set **Binary path** to `<data_dir>/bin/agy[.exe]`, and ensure **Sign-in method** is **Google account**.
-3. If the pool already has authenticated accounts, T3 detects readiness immediately (via the non-secret `proxy-pool-managed\n` sentinel at `<t3_profile>/antigravity-acp/antigravity-oauth-token`), and **Sign in** inside T3 can also onboard a new pool account via `--login`.
-
-#### Option B: Generic Local ACP Command (or Zed / Any ACP Harness)
-1. In T3 Code, open **Settings → Providers → Add provider → Show more → Local ACP command**.
-2. Set **Command** to `<data_dir>/bin/agy[.exe]` (so T3 enables Antigravity-aware ACP flags) and **Arguments** to `acp`.
-3. For other ACP-compatible clients (e.g., Zed), configure `agy-acp-proxy acp` directly.
-
----
-
 ## CLI Reference
 
 Every subcommand accepts the global `--data-dir <PATH>` flag.
@@ -162,7 +203,7 @@ Every subcommand accepts the global `--data-dir <PATH>` flag.
 | `agy-acp-proxy usage [--json]` | Print pool quota summary or emit pool-aggregated `agy usage --json` output. |
 | `agy-acp-proxy accounts <subcmd>` | Manage pool accounts: `list [--json]`, `add [--label <LABEL>] [--email-hint <EMAIL>] [--notes <NOTES>] [--tier <TIER>]`, `refresh-auth <ID>`, `refresh-quota [ID]`, `refresh-models <ID>`, `clear-cooldown <ID>`, `reorder <ID>...`, `enable <ID>`, `disable <ID>`, `remove <ID> [--force-drain]`, `status [ID] [--json]`. |
 | `agy-acp-proxy config <get [--json] \| set <KEY> <VALUE> [--json]>` | Inspect or update persistent daemon settings (see keys below). |
-| `agy-acp-proxy install-shim [--t3-profile <DIR\|auto>] [--json]` | Create `<data_dir>/bin/agy[.exe]` + `.agy-acp-proxy-data-dir` sidecar and optionally align `t3-profile` / `shared-dir`. |
+| `agy-acp-proxy install-shim [--register-t3 [--t3-instance <ID>] [--t3-name <NAME>] [--t3-state-dir <DIR>] [--if-t3-present]] [--t3-profile <DIR\|auto>] [--json]` | Create `<data_dir>/bin/agy[.exe]` + `.agy-acp-proxy-data-dir` sidecar, optionally align `t3-profile` / `shared-dir`, or with `--register-t3` atomically register/update the provider in T3 Code's `settings.json` (`--if-t3-present` skips registration cleanly when T3 Code is not installed). |
 | `agy-acp-proxy doctor [--fix] [--json]` | Run online or read-only offline checks across `agy` binary & version, self-recursion safety, permissions/ACLs, Linux ARM64 4 KiB pages, shim integrity, symlink/junction health, Drop-In sentinel, and stale temp dirs (`--fix` repairs links, stale shims, stale `usage-home` tokens, and orphan temp dirs). |
 | `agy-acp-proxy --version` | Print version information. |
 
@@ -184,6 +225,37 @@ Every subcommand accepts the global `--data-dir <PATH>` flag.
 
 ---
 
+## Supported Platforms & Build from Source
+
+### Prebuilt Binaries (GitHub Releases)
+
+Tag-triggered [GitHub Releases](https://github.com/gmcouto/agy-acp-proxy/releases) publish archives and `SHA256SUMS` for:
+
+| OS      | Architecture  | Target Triple                  | Archive Format |
+| ------- | ------------- | ------------------------------ | -------------- |
+| Linux   | x86_64        | `x86_64-unknown-linux-gnu`     | `.tar.gz`      |
+| Linux   | x86_64        | `x86_64-unknown-linux-musl`    | `.tar.gz`      |
+| Linux   | ARM64         | `aarch64-unknown-linux-gnu`    | `.tar.gz`      |
+| Linux   | ARM64         | `aarch64-unknown-linux-musl`   | `.tar.gz`      |
+| macOS   | Apple Silicon | `aarch64-apple-darwin`         | `.tar.gz`      |
+| macOS   | Intel         | `x86_64-apple-darwin`          | `.tar.gz`      |
+| Windows | x86_64        | `x86_64-pc-windows-msvc`       | `.zip`         |
+| Windows | ARM64         | `aarch64-pc-windows-msvc`      | `.zip`         |
+
+### Build from Source
+
+Requires the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml) (`1.99.1`, `edition = "2024"`, MSRV `1.89`):
+
+```bash
+git clone https://github.com/gmcouto/agy-acp-proxy.git
+cd agy-acp-proxy
+cargo build --release
+```
+
+*(The `t3code/` submodule is strictly an optional development/protocol reference and is not required to build, test, or run `agy-acp-proxy`.)*
+
+---
+
 ## Repository Structure
 
 ```text
@@ -191,7 +263,8 @@ agy-acp-proxy/
 ├── .github/            # CI and 8-target GitHub Actions release workflows
 ├── assets/             # Project icon and visual assets
 ├── crates/             # Rust Cargo workspace crates (see CONTRIBUTING.md)
-├── docs/               # Architecture overview, Phase 0 spike notes, and T3 smoke checklist
+├── docs/               # Architecture overview, T3 setup screenshot, and smoke checklist
+├── scripts/            # Cross-platform installers (install.sh, install.ps1) and release helpers
 ├── t3code/             # Read-only reference git submodule (pingdotgg/t3code)
 ├── AGENTS.md           # Engineering rules, protocol reference map, and agent guide
 ├── CHANGELOG.md        # Release changelog

@@ -61,26 +61,116 @@ pub const fn shim_filename() -> &'static str {
     if cfg!(windows) { "agy.exe" } else { "agy" }
 }
 
-/// Resolves the default T3 Code state directory (`T3CODE_STATE_DIR`, `$T3CODE_HOME/userdata`, or
-/// `~/.t3/userdata`), checking `~/.t3/dev` if `userdata` is absent and `dev` exists.
-pub fn default_t3_state_dir() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("T3CODE_STATE_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(raw));
+/// Trims whitespace and expands `"~"` or leading `"~/"` / `"~\\"` against `home_dir`.
+pub fn expand_tilde(raw: &str, home_dir: Option<&Path>) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(trimmed));
     }
-    if let Some(raw) = std::env::var_os("T3CODE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(raw).join("userdata"));
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = home_dir
+    {
+        return if rest.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        };
     }
-    let home = etcetera::home_dir().ok()?;
+    PathBuf::from(trimmed)
+}
+
+/// Returns `true` when `dir` looks like an existing T3 Code state directory (contains
+/// `settings.json`, `statev2.sqlite`, or a `providers/` directory).
+pub fn t3_state_dir_has_installation(dir: &Path) -> bool {
+    dir.join("settings.json").is_file()
+        || dir.join("statev2.sqlite").is_file()
+        || dir.join("providers").is_dir()
+}
+
+/// Pure, testable variant of [`default_t3_state_dir`] accepting explicit environment values and
+/// home directory without mutating process-global state.
+pub fn default_t3_state_dir_with(
+    state_dir_env: Option<&str>,
+    t3_home_env: Option<&str>,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(val) = state_dir_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(expand_tilde(val, home_dir));
+    }
+    if let Some(val) = t3_home_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(expand_tilde(val, home_dir).join("userdata"));
+    }
+    let home = home_dir?;
     let t3_root = home.join(".t3");
     let userdata = t3_root.join("userdata");
-    if userdata.join("providers").join("antigravity").is_dir() {
+    if t3_state_dir_has_installation(&userdata) {
         return Some(userdata);
     }
     let dev = t3_root.join("dev");
-    if dev.join("providers").join("antigravity").is_dir() {
+    if t3_state_dir_has_installation(&dev) {
         return Some(dev);
     }
     Some(userdata)
+}
+
+/// Pure, testable variant of [`detect_installed_t3_state_dir`] accepting explicit environment
+/// values and home directory.
+pub fn detect_installed_t3_state_dir_with(
+    state_dir_env: Option<&str>,
+    t3_home_env: Option<&str>,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(val) = state_dir_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = expand_tilde(val, home_dir);
+        return (t3_state_dir_has_installation(&candidate) || candidate.is_dir())
+            .then_some(candidate);
+    }
+    if let Some(val) = t3_home_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = expand_tilde(val, home_dir).join("userdata");
+        return (t3_state_dir_has_installation(&candidate) || candidate.is_dir())
+            .then_some(candidate);
+    }
+    let home = home_dir?;
+    let t3_root = home.join(".t3");
+    let userdata = t3_root.join("userdata");
+    if t3_state_dir_has_installation(&userdata) {
+        return Some(userdata);
+    }
+    let dev = t3_root.join("dev");
+    if t3_state_dir_has_installation(&dev) {
+        return Some(dev);
+    }
+    None
+}
+
+/// Resolves the default T3 Code state directory (`T3CODE_STATE_DIR`, `$T3CODE_HOME/userdata`, or
+/// `~/.t3/userdata`), checking `~/.t3/dev` if `userdata` is absent and `dev` exists.
+pub fn default_t3_state_dir() -> Option<PathBuf> {
+    let state_dir_env = std::env::var("T3CODE_STATE_DIR").ok();
+    let t3_home_env = std::env::var("T3CODE_HOME").ok();
+    let home_dir = etcetera::home_dir().ok();
+    default_t3_state_dir_with(
+        state_dir_env.as_deref(),
+        t3_home_env.as_deref(),
+        home_dir.as_deref(),
+    )
+}
+
+/// Detects an already-installed T3 Code state directory, returning `None` if T3 Code is not
+/// present on the system.
+pub fn detect_installed_t3_state_dir() -> Option<PathBuf> {
+    let state_dir_env = std::env::var("T3CODE_STATE_DIR").ok();
+    let t3_home_env = std::env::var("T3CODE_HOME").ok();
+    let home_dir = etcetera::home_dir().ok();
+    detect_installed_t3_state_dir_with(
+        state_dir_env.as_deref(),
+        t3_home_env.as_deref(),
+        home_dir.as_deref(),
+    )
 }
 
 /// Detects a single `<t3_state_dir>/providers/antigravity/<64-hex>` profile directory.
@@ -514,6 +604,128 @@ mod tests {
         assert_eq!(
             res_explicit.t3_profile_dir,
             Some(dunce::canonicalize(&prof2).unwrap())
+        );
+    }
+
+    #[test]
+    fn expand_tilde_handles_home_prefixes_whitespace_and_missing_home() {
+        let home = PathBuf::from("/fake/home");
+        assert_eq!(expand_tilde("  ~  ", Some(&home)), home);
+        assert_eq!(
+            expand_tilde("~/custom/t3", Some(&home)),
+            home.join("custom/t3")
+        );
+        assert_eq!(
+            expand_tilde(" ~\\custom\\t3 ", Some(&home)),
+            home.join("custom\\t3")
+        );
+        assert_eq!(expand_tilde("~/", Some(&home)), home);
+        assert_eq!(expand_tilde("~\\", Some(&home)), home);
+        assert_eq!(
+            expand_tilde("~other/dir", Some(&home)),
+            PathBuf::from("~other/dir")
+        );
+        assert_eq!(expand_tilde("~/custom", None), PathBuf::from("~/custom"));
+        assert_eq!(
+            expand_tilde(" /abs/path ", Some(&home)),
+            PathBuf::from("/abs/path")
+        );
+    }
+
+    #[test]
+    fn default_and_detect_t3_state_dir_with_env_overrides_and_fallbacks() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).expect("mkdir home");
+
+        // No T3 installation anywhere: default falls back to ~/.t3/userdata, detect returns None.
+        assert_eq!(
+            default_t3_state_dir_with(None, None, Some(&home)),
+            Some(home.join(".t3").join("userdata"))
+        );
+        assert_eq!(
+            detect_installed_t3_state_dir_with(None, None, Some(&home)),
+            None
+        );
+
+        // Whitespace-only env vars are ignored.
+        assert_eq!(
+            default_t3_state_dir_with(Some("   "), Some("\t\n"), Some(&home)),
+            Some(home.join(".t3").join("userdata"))
+        );
+        assert_eq!(
+            detect_installed_t3_state_dir_with(Some("   "), Some("  "), Some(&home)),
+            None
+        );
+
+        // T3CODE_HOME with leading ~/ expansion appends userdata.
+        let custom_t3_home = home.join("custom-t3");
+        let custom_userdata = custom_t3_home.join("userdata");
+        assert_eq!(
+            default_t3_state_dir_with(None, Some(" ~/custom-t3 "), Some(&home)),
+            Some(custom_userdata.clone())
+        );
+        // Before directory exists, detect returns None; once created, detect returns Some.
+        assert_eq!(
+            detect_installed_t3_state_dir_with(None, Some("~/custom-t3"), Some(&home)),
+            None
+        );
+        fs::create_dir_all(&custom_userdata).expect("mkdir custom userdata");
+        assert_eq!(
+            detect_installed_t3_state_dir_with(None, Some("~/custom-t3"), Some(&home)),
+            Some(custom_userdata)
+        );
+
+        // T3CODE_STATE_DIR takes precedence over T3CODE_HOME and expands ~/.
+        let explicit_state = home.join("explicit-state");
+        assert_eq!(
+            default_t3_state_dir_with(Some("~/explicit-state"), Some("~/custom-t3"), Some(&home)),
+            Some(explicit_state.clone())
+        );
+        assert_eq!(
+            detect_installed_t3_state_dir_with(
+                Some("~/explicit-state"),
+                Some("~/custom-t3"),
+                Some(&home)
+            ),
+            None
+        );
+        fs::create_dir_all(&explicit_state).expect("mkdir explicit state");
+        assert_eq!(
+            detect_installed_t3_state_dir_with(
+                Some("~/explicit-state"),
+                Some("~/custom-t3"),
+                Some(&home)
+            ),
+            Some(explicit_state)
+        );
+
+        // Dev fallback when ~/.t3/dev has an installation marker (statev2.sqlite) and userdata does not.
+        let dev_dir = home.join(".t3").join("dev");
+        fs::create_dir_all(&dev_dir).expect("mkdir dev");
+        fs::write(dev_dir.join("statev2.sqlite"), b"").expect("write sqlite marker");
+        assert!(t3_state_dir_has_installation(&dev_dir));
+        assert_eq!(
+            default_t3_state_dir_with(None, None, Some(&home)),
+            Some(dev_dir.clone())
+        );
+        assert_eq!(
+            detect_installed_t3_state_dir_with(None, None, Some(&home)),
+            Some(dev_dir)
+        );
+
+        // Fresh T3 install with settings.json only (no providers/antigravity yet) in userdata wins over dev.
+        let userdata_dir = home.join(".t3").join("userdata");
+        fs::create_dir_all(&userdata_dir).expect("mkdir userdata");
+        fs::write(userdata_dir.join("settings.json"), b"{}").expect("write settings.json");
+        assert!(t3_state_dir_has_installation(&userdata_dir));
+        assert_eq!(
+            default_t3_state_dir_with(None, None, Some(&home)),
+            Some(userdata_dir.clone())
+        );
+        assert_eq!(
+            detect_installed_t3_state_dir_with(None, None, Some(&home)),
+            Some(userdata_dir)
         );
     }
 }

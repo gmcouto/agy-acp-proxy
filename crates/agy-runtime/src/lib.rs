@@ -8,6 +8,7 @@ pub mod home;
 pub mod login;
 pub mod process;
 pub mod shim;
+pub mod t3_settings;
 pub mod temp_dir;
 
 pub use agy_proxy_core as core;
@@ -38,8 +39,15 @@ pub use login::{
 pub use process::{DEFAULT_SHUTDOWN_GRACE, ManagedAgyProcess, SpawnProcessConfig};
 pub use shim::{
     ShimInstallResult, ShimLinkKind, T3ProfileSelection, default_t3_state_dir,
-    detect_single_t3_profile_dir, ensure_shim_refreshed, install_shim, install_shim_with_t3_state,
-    shim_filename,
+    default_t3_state_dir_with, detect_installed_t3_state_dir, detect_installed_t3_state_dir_with,
+    detect_single_t3_profile_dir, ensure_shim_refreshed, expand_tilde, install_shim,
+    install_shim_with_t3_state, shim_filename, t3_state_dir_has_installation,
+};
+pub use t3_settings::{
+    DEFAULT_T3_DISPLAY_NAME, DEFAULT_T3_INSTANCE_ID, T3ProviderRegistrationPlan,
+    T3ProviderRegistrationResult, T3RegistrationAction, apply_t3_provider_registration,
+    compute_t3_antigravity_profile_dir, plan_t3_provider_registration,
+    resolve_settings_target_path, strip_jsonc, validate_t3_display_name, validate_t3_instance_id,
 };
 pub use temp_dir::{
     IsolatedTempDir, SweepReport, sweep_orphan_temp_dirs, sweep_orphan_temp_dirs_with_policy,
