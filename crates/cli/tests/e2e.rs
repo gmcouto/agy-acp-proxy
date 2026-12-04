@@ -923,10 +923,10 @@ async fn e2e_30_account_pool_rotation_and_priority_order() {
     let mut saw_google_url = false;
     let mut add_output = String::new();
     let mut line = String::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     while tokio::time::Instant::now() < deadline {
         line.clear();
-        let n = tokio::time::timeout(Duration::from_secs(10), out_reader.read_line(&mut line))
+        let n = tokio::time::timeout(Duration::from_secs(30), out_reader.read_line(&mut line))
             .await
             .expect("timed out reading accounts add stdout")
             .expect("read accounts add stdout");

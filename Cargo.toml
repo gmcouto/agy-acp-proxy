@@ -43,7 +43,7 @@ serde_json = "1"
 clap = { version = "4", features = ["derive", "env"] }
 
 # Storage
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 # HTTP / Web UI
 axum = "0.8"
