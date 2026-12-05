@@ -18,9 +18,12 @@ const state = {
   activeLoginPollTimer: null,
   activeTestAbort: null,
   activeTestTimer: null,
+  activeProxyTestAbort: null,
+  settingsExternalUpdateBanner: null,
+  isSavingSettings: false,
   sessionsCache: null,
   failoversCache: null,
-  openDrawerMode: null, // "sessions" | null
+  openDrawerMode: null, // "sessions" | "settings" | null
 };
 
 const dom = {
@@ -32,6 +35,7 @@ const dom = {
   authError: document.getElementById("auth-error"),
   appShell: document.getElementById("app-shell"),
   sseStatusBadge: document.getElementById("sse-status-badge"),
+  proxyStatusPill: document.getElementById("proxy-status-pill"),
   agyBinaryMeta: document.getElementById("agy-binary-meta"),
   upgradeBanner: document.getElementById("upgrade-banner"),
   overviewCounters: document.getElementById("overview-counters"),
@@ -396,6 +400,14 @@ function handleSseEvent(eventName, rawData) {
     refreshSessionsAndFailovers();
   }
 
+  if (kind === "settings_updated" && state.openDrawerMode === "settings" && !state.isSavingSettings) {
+    if (state.settingsExternalUpdateBanner) {
+      state.settingsExternalUpdateBanner.textContent =
+        "Settings changed externally while this dialog was open. Unsaved edits were preserved; close and reopen to discard and reload.";
+      state.settingsExternalUpdateBanner.classList.remove("hidden");
+    }
+  }
+
   schedulePoolRefresh();
 }
 
@@ -485,9 +497,27 @@ function updateLiveCountdowns() {
   }
 }
 
+function renderProxyStatusPill(proxy) {
+  const pill = dom.proxyStatusPill;
+  if (!pill) return;
+  if (proxy && proxy.enabled && proxy.url) {
+    const urlText = String(proxy.url);
+    pill.textContent = `Proxy: ON · ${urlText}`;
+    pill.title = `Network proxy active: ${urlText} (click to configure)`;
+    pill.setAttribute("aria-label", "Network proxy active — open settings");
+    pill.classList.remove("hidden");
+  } else {
+    pill.textContent = "";
+    pill.removeAttribute("title");
+    pill.classList.add("hidden");
+  }
+}
+
 function renderOverview() {
   const ov = state.overview;
   if (!ov) return;
+
+  renderProxyStatusPill(ov.proxy);
 
   // Header metadata & upgrade banner
   const binText = ov.agy_binary ? ov.agy_binary : "Not found";
@@ -1317,8 +1347,11 @@ function openModal(title, bodyNodes, footerNodes = [], wide = false) {
 function closeModal() {
   stopLoginPolling();
   stopAccountTestRequest();
+  stopProxyTestRequest();
   state.activeLoginFlow = null;
   state.openDrawerMode = null;
+  state.settingsExternalUpdateBanner = null;
+  state.isSavingSettings = false;
   dom.modalBackdrop.classList.add("hidden");
   dom.modalBody.replaceChildren();
   dom.modalFooter.replaceChildren();
@@ -1332,6 +1365,13 @@ function stopAccountTestRequest() {
   if (state.activeTestAbort) {
     state.activeTestAbort.abort();
     state.activeTestAbort = null;
+  }
+}
+
+function stopProxyTestRequest() {
+  if (state.activeProxyTestAbort) {
+    state.activeProxyTestAbort.abort();
+    state.activeProxyTestAbort = null;
   }
 }
 
@@ -2410,9 +2450,133 @@ async function openOverridesModal() {
 
 /* Settings Modal */
 
-async function openSettingsModal() {
+function parseClientProxyUrl(raw) {
+  const str = String(raw ?? "");
+  if (/[\x00-\x1f\x7f]/.test(str)) {
+    return { error: "Proxy URL must not contain control characters." };
+  }
+  const trimmed = str.trim();
+  if (!trimmed) {
+    return { empty: true };
+  }
+  if (/\s/.test(trimmed)) {
+    return { error: "Proxy URL must not contain whitespace." };
+  }
+  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(.*)$/.exec(trimmed);
+  if (!match) {
+    return {
+      error: "Invalid proxy URL; expected http://host:port, https://host:port, or socks5://host:port.",
+    };
+  }
+  const rawScheme = match[1].toLowerCase();
+  const rest = match[2];
+  if (rawScheme === "socks4" || rawScheme === "socks4a") {
+    return {
+      error: "SOCKS4/SOCKS4a is not supported by agy; use a socks5://, http://, or https:// proxy instead.",
+    };
+  }
+  if (rawScheme !== "http" && rawScheme !== "https" && rawScheme !== "socks5" && rawScheme !== "socks5h") {
+    return {
+      error: `Unsupported proxy scheme "${rawScheme}"; expected http://, https://, or socks5://.`,
+    };
+  }
+  if (rest.startsWith("/") || rest.startsWith("\\")) {
+    return {
+      error: "Invalid proxy URL; expected scheme://host:port without extra leading slashes.",
+    };
+  }
+  const normScheme = rawScheme === "socks5h" ? "socks5" : rawScheme;
+  const normalizedFromSocks5h = rawScheme === "socks5h";
+  const defaultPort = normScheme === "http" ? 80 : normScheme === "https" ? 443 : 1080;
+
+  let parsed;
+  try {
+    parsed = new URL(`http://${rest}`);
+  } catch {
+    return {
+      error: "Invalid proxy URL; expected http://host:port, https://host:port, or socks5://host:port.",
+    };
+  }
+  if (parsed.search || parsed.hash || (parsed.pathname && parsed.pathname !== "/")) {
+    return { error: "Proxy URL must not contain a path, query string, or fragment." };
+  }
+  if (!parsed.hostname) {
+    return { error: "Proxy URL must include a hostname or IP address." };
+  }
+
+  const authEnd = rest.search(/[/?#]/);
+  const authority = authEnd >= 0 ? rest.slice(0, authEnd) : rest;
+  const atIdx = authority.lastIndexOf("@");
+  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  let port;
+  if (parsed.port) {
+    port = Number.parseInt(parsed.port, 10);
+  } else if (/:0*80$/.test(hostPort)) {
+    port = 80;
+  } else {
+    port = defaultPort;
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { error: "Proxy URL port must be between 1 and 65535." };
+  }
+
+  let userinfoUser = null;
+  let userinfoCredential = null;
+  if (atIdx >= 0) {
+    const rawUserinfo = authority.slice(0, atIdx);
+    if (!rawUserinfo) {
+      return { error: "Proxy URL must not contain empty userinfo before '@'." };
+    }
+    const colonIdx = rawUserinfo.indexOf(":");
+    const rawUser = colonIdx >= 0 ? rawUserinfo.slice(0, colonIdx) : rawUserinfo;
+    const rawCredential = colonIdx >= 0 ? rawUserinfo.slice(colonIdx + 1) : null;
+    if (!rawUser) {
+      return { error: "Proxy username is required when a proxy password is set." };
+    }
+    if (rawCredential === "") {
+      return { error: "Proxy password cannot be empty." };
+    }
+    try {
+      userinfoUser = decodeURIComponent(rawUser);
+      if (rawCredential !== null) {
+        userinfoCredential = decodeURIComponent(rawCredential);
+      }
+    } catch {
+      return { error: "Invalid percent-encoding in proxy URL credentials." };
+    }
+  }
+
+  return {
+    canonicalUrl: `${normScheme}://${parsed.hostname}:${port}`,
+    scheme: normScheme,
+    normalizedFromSocks5h,
+    userinfoUser,
+    userinfoCredential,
+  };
+}
+
+function parseNoProxyInput(raw) {
+  return String(raw || "")
+    .split(/[,\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+async function openSettingsModal(options = {}) {
   try {
     const settings = await apiFetch("/api/settings");
+    const savedProxy = settings.proxy || {
+      enabled: false,
+      url: null,
+      username: null,
+      has_password: false,
+      no_proxy: [],
+      ca_cert_path: null,
+    };
+    const savedHasPassword = Boolean(savedProxy.has_password);
+    const savedCanonicalUrl = savedProxy.url || "";
+    const savedUsername = savedProxy.username || "";
+
     const fields = {
       agy_binary_path: h("input", { type: "text", value: settings.agy_binary_path || "", placeholder: "Auto-discover (leave blank)" }),
       canonical_shared_root: h("input", { type: "text", value: settings.canonical_shared_root || "", required: true }),
@@ -2427,14 +2591,527 @@ async function openSettingsModal() {
       custom_models: h("textarea", { rows: "2", value: (settings.custom_models || []).join(", "), placeholder: "Comma-separated custom model slugs" }),
     };
 
-    const errBox = h("div", { className: "alert alert-danger hidden" });
+    const proxyEnabledInput = h("input", {
+      id: "proxy-enabled-checkbox",
+      type: "checkbox",
+      checked: Boolean(savedProxy.enabled),
+    });
+    const proxyStatusBadge = h("span", {
+      className: savedProxy.enabled ? "badge badge-info" : "badge badge-neutral",
+      textContent: savedProxy.enabled ? "Enabled" : "Disabled",
+    });
+    const proxyUrlInput = h("input", {
+      id: "proxy-url-input",
+      type: "text",
+      spellcheck: "false",
+      autocomplete: "off",
+      autocapitalize: "off",
+      value: savedCanonicalUrl,
+      placeholder: "http://proxy.corp:8080 or socks5://127.0.0.1:1080",
+    });
+    const proxyUsernameInput = h("input", {
+      id: "proxy-username-input",
+      type: "text",
+      autocomplete: "off",
+      spellcheck: "false",
+      value: savedUsername,
+      placeholder: "Optional proxy username",
+    });
+    const proxyPasswordInput = h("input", {
+      id: "proxy-password-input",
+      type: "password",
+      autocomplete: "new-password",
+      value: "",
+      placeholder: savedHasPassword ? "Saved (leave blank to keep)" : "Optional proxy password",
+    });
+    const toggleProxyPasswordBtn = h("button", {
+      type: "button",
+      className: "btn btn-secondary btn-sm",
+      "aria-pressed": "false",
+      textContent: "Show",
+      onClick: () => {
+        const isPass = proxyPasswordInput.type === "password";
+        proxyPasswordInput.type = isPass ? "text" : "password";
+        toggleProxyPasswordBtn.textContent = isPass ? "Hide" : "Show";
+        toggleProxyPasswordBtn.setAttribute("aria-pressed", isPass ? "true" : "false");
+      },
+    });
+    const clearSavedPasswordInput = h("input", {
+      id: "proxy-clear-password-checkbox",
+      type: "checkbox",
+      checked: false,
+    });
+    const clearSavedPasswordLabel = h(
+      "label",
+      { className: savedHasPassword ? "checkbox-field" : "checkbox-field hidden" },
+      clearSavedPasswordInput,
+      h("span", { textContent: "Clear saved password" }),
+    );
+    const proxyNoProxyInput = h("input", {
+      id: "proxy-no-proxy-input",
+      type: "text",
+      spellcheck: "false",
+      autocomplete: "off",
+      value: (savedProxy.no_proxy || []).join(", "),
+      placeholder: ".internal.corp, 10.0.0.0/8",
+    });
+    const proxyCaCertInput = h("input", {
+      id: "proxy-ca-cert-input",
+      type: "text",
+      spellcheck: "false",
+      autocomplete: "off",
+      value: savedProxy.ca_cert_path || "",
+      placeholder: "Path to PEM CA bundle (AGY_CA_CERT)",
+    });
+
+    const externalUpdateBanner = h("div", {
+      className: "alert alert-info hidden",
+      role: "status",
+    });
+    const proxyUrlNote = h("div", {
+      className: "alert alert-info hidden",
+      role: "status",
+    });
+    const proxyCredNote = h("div", {
+      className: "alert alert-warn hidden",
+      role: "status",
+    });
+    const proxyTestResultBox = h("div", {
+      id: "proxy-test-result",
+      className: "hidden",
+      role: "status",
+      "aria-live": "polite",
+    });
+    const errBox = h("div", { className: "alert alert-danger hidden", role: "alert" });
+
+    const clearProxyTestResult = () => {
+      proxyTestResultBox.replaceChildren();
+      proxyTestResultBox.className = "hidden";
+    };
+
+    const extractInlineCredentialsIfPresent = () => {
+      const parsed = parseClientProxyUrl(proxyUrlInput.value);
+      if (parsed.error || parsed.empty) return parsed;
+      const notes = [];
+      if (parsed.userinfoUser || parsed.userinfoCredential) {
+        proxyUrlInput.value = parsed.canonicalUrl;
+        proxyUsernameInput.value = parsed.userinfoUser || "";
+        if (parsed.userinfoCredential !== null) {
+          proxyPasswordInput.value = parsed.userinfoCredential;
+          clearSavedPasswordInput.checked = false;
+        }
+        notes.push("Extracted inline credentials from URL into Username / Password fields.");
+      } else if (parsed.normalizedFromSocks5h) {
+        proxyUrlInput.value = parsed.canonicalUrl;
+        notes.push("Normalized socks5h:// to socks5:// (agy uses remote DNS automatically).");
+      }
+      if (notes.length > 0) {
+        proxyUrlNote.textContent = notes.join(" ");
+        proxyUrlNote.classList.remove("hidden");
+      }
+      return parsed;
+    };
+
+    const getCredentialConsistency = () => {
+      const parsed = parseClientProxyUrl(proxyUrlInput.value);
+      const effectiveCanonicalUrl = parsed.canonicalUrl || proxyUrlInput.value.trim();
+      const currentUsername = proxyUsernameInput.value.trim();
+      const typedPassword = proxyPasswordInput.value; // Do NOT trim password!
+      const clearPassword = savedHasPassword && clearSavedPasswordInput.checked;
+
+      const willAutoClearOnUrlClear =
+        savedHasPassword && !typedPassword && !clearPassword && Boolean(parsed.empty);
+      const willAutoClearPassword =
+        willAutoClearOnUrlClear ||
+        (savedHasPassword && !typedPassword && !clearPassword && !currentUsername);
+      const pivotRequiresPasswordAction =
+        savedHasPassword &&
+        !typedPassword &&
+        !clearPassword &&
+        !willAutoClearPassword &&
+        (effectiveCanonicalUrl !== savedCanonicalUrl || currentUsername !== savedUsername);
+      const canReuseSavedPassword =
+        savedHasPassword &&
+        !typedPassword &&
+        !clearPassword &&
+        !willAutoClearPassword &&
+        !pivotRequiresPasswordAction &&
+        effectiveCanonicalUrl === savedCanonicalUrl &&
+        currentUsername === savedUsername;
+
+      return {
+        parsed,
+        effectiveCanonicalUrl,
+        currentUsername,
+        typedPassword,
+        clearPassword,
+        willAutoClearOnUrlClear,
+        willAutoClearPassword,
+        pivotRequiresPasswordAction,
+        canReuseSavedPassword,
+      };
+    };
+
+    const updateCredentialGuidance = () => {
+      const c = getCredentialConsistency();
+      if (c.willAutoClearOnUrlClear) {
+        proxyCredNote.className = "alert alert-info";
+        proxyCredNote.textContent = "Clearing proxy URL will also remove saved credentials.";
+      } else if (c.willAutoClearPassword) {
+        proxyCredNote.className = "alert alert-info";
+        proxyCredNote.textContent = "Clearing username will also remove the saved password.";
+      } else if (c.pivotRequiresPasswordAction) {
+        proxyCredNote.className = "alert alert-warn";
+        proxyCredNote.textContent =
+          "Enter a password for the new proxy/username or check 'Clear saved password'.";
+      } else {
+        proxyCredNote.className = "hidden";
+        proxyCredNote.textContent = "";
+      }
+    };
+
+    const onProxyFieldEdited = () => {
+      clearProxyTestResult();
+      errBox.classList.add("hidden");
+      updateCredentialGuidance();
+    };
+
+    proxyEnabledInput.addEventListener("change", () => {
+      const on = proxyEnabledInput.checked;
+      proxyStatusBadge.className = on ? "badge badge-info" : "badge badge-neutral";
+      proxyStatusBadge.textContent = on ? "Enabled" : "Disabled";
+      onProxyFieldEdited();
+    });
+    proxyUrlInput.addEventListener("input", () => {
+      proxyUrlNote.classList.add("hidden");
+      onProxyFieldEdited();
+    });
+    proxyUrlInput.addEventListener("blur", () => {
+      extractInlineCredentialsIfPresent();
+      updateCredentialGuidance();
+    });
+    proxyUrlInput.addEventListener("paste", () => {
+      window.setTimeout(() => {
+        extractInlineCredentialsIfPresent();
+        onProxyFieldEdited();
+      }, 0);
+    });
+    proxyUsernameInput.addEventListener("input", onProxyFieldEdited);
+    proxyPasswordInput.addEventListener("input", () => {
+      if (proxyPasswordInput.value.length > 0 && clearSavedPasswordInput.checked) {
+        clearSavedPasswordInput.checked = false;
+      }
+      onProxyFieldEdited();
+    });
+    clearSavedPasswordInput.addEventListener("change", () => {
+      if (clearSavedPasswordInput.checked) {
+        proxyPasswordInput.value = "";
+      }
+      onProxyFieldEdited();
+    });
+    proxyNoProxyInput.addEventListener("input", onProxyFieldEdited);
+    proxyCaCertInput.addEventListener("input", onProxyFieldEdited);
+
+    const renderProxyTestResult = (res, fallbackError = null) => {
+      if (fallbackError) {
+        proxyTestResultBox.className = "alert alert-danger";
+        proxyTestResultBox.replaceChildren(
+          h(
+            "div",
+            { className: "proxy-test-result-head" },
+            h("span", { className: "badge badge-danger", textContent: "Test Failed" }),
+          ),
+          h("div", { textContent: fallbackError }),
+        );
+        return;
+      }
+      const ok = Boolean(res && res.ok);
+      const stage = res && res.stage ? String(res.stage) : ok ? "ok" : "error";
+      const isTcpOnly = ok && stage === "tls_note";
+      const latency = res && typeof res.latency_ms === "number" ? `${res.latency_ms} ms` : "";
+      const target = res && res.redacted_url ? String(res.redacted_url) : "";
+      proxyTestResultBox.className = isTcpOnly
+        ? "alert alert-warn"
+        : ok
+          ? "alert alert-ok"
+          : "alert alert-danger";
+      proxyTestResultBox.replaceChildren(
+        h(
+          "div",
+          { className: "proxy-test-result-head" },
+          h("span", {
+            className: isTcpOnly
+              ? "badge badge-warn"
+              : ok
+                ? "badge badge-ok"
+                : "badge badge-danger",
+            textContent: isTcpOnly
+              ? "TCP Reachable (TLS/Auth Unverified)"
+              : ok
+                ? "Proxy Reachable"
+                : `Failed · ${stage}`,
+          }),
+          latency ? h("span", { className: "badge badge-neutral mono", textContent: latency }) : null,
+          target ? h("span", { className: "acct-sub mono", textContent: target }) : null,
+        ),
+        h("div", { textContent: (res && res.message) || (ok ? "Connectivity verified." : "Proxy test failed.") }),
+      );
+    };
+
+    const testProxyBtn = h("button", {
+      id: "btn-test-proxy",
+      type: "button",
+      className: "btn btn-secondary",
+      textContent: "Test Proxy",
+      onClick: async () => {
+        clearProxyTestResult();
+        errBox.classList.add("hidden");
+        extractInlineCredentialsIfPresent();
+        const c = getCredentialConsistency();
+        updateCredentialGuidance();
+
+        if (c.parsed.empty) {
+          renderProxyTestResult(null, "Enter a proxy URL before running a connectivity test.");
+          proxyUrlInput.focus();
+          return;
+        }
+        if (c.parsed.error) {
+          renderProxyTestResult(null, c.parsed.error);
+          proxyUrlInput.focus();
+          return;
+        }
+        if (c.pivotRequiresPasswordAction) {
+          renderProxyTestResult(
+            null,
+            "Enter a password for the new proxy/username or check 'Clear saved password' before testing.",
+          );
+          proxyPasswordInput.focus();
+          return;
+        }
+        if (c.typedPassword.length > 0 && !c.currentUsername) {
+          renderProxyTestResult(null, "Proxy username is required when a proxy password is provided.");
+          proxyUsernameInput.focus();
+          return;
+        }
+
+        stopProxyTestRequest();
+        const controller = new AbortController();
+        state.activeProxyTestAbort = controller;
+        testProxyBtn.disabled = true;
+        testProxyBtn.textContent = "Testing…";
+
+        try {
+          const payload = {
+            url: c.parsed.canonicalUrl,
+            username: c.currentUsername || null,
+            use_saved_password: c.canReuseSavedPassword,
+            ca_cert_path: proxyCaCertInput.value.trim() || null,
+          };
+          if (c.typedPassword.length > 0) {
+            payload.password = c.typedPassword;
+          }
+          const res = await apiFetch("/api/settings/proxy/test", {
+            method: "POST",
+            body: payload,
+            signal: controller.signal,
+          });
+          renderProxyTestResult(res);
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          renderProxyTestResult(null, (err && err.message) || "Proxy connectivity test failed.");
+        } finally {
+          if (state.activeProxyTestAbort === controller) {
+            state.activeProxyTestAbort = null;
+          }
+          testProxyBtn.disabled = false;
+          testProxyBtn.textContent = "Test Proxy";
+        }
+      },
+    });
+
+    const saveBtn = h("button", {
+      id: "btn-save-settings",
+      type: "submit",
+      form: "settings-form",
+      className: "btn btn-primary",
+      textContent: "Save Settings",
+    });
+    const cancelBtn = h("button", {
+      type: "button",
+      className: "btn btn-secondary",
+      textContent: "Cancel",
+      onClick: closeModal,
+    });
+
+    const proxySection = h(
+      "section",
+      { id: "settings-proxy-section", className: "settings-section" },
+      h(
+        "div",
+        { className: "settings-section-head" },
+        h("h3", { textContent: "Network Proxy (All agy Instances)" }),
+        proxyStatusBadge,
+      ),
+      h(
+        "label",
+        { className: "checkbox-field" },
+        proxyEnabledInput,
+        h("span", { textContent: "Enable Proxy for all spawned and running agy instances" }),
+      ),
+      h(
+        "label",
+        { className: "field" },
+        h("span", { textContent: "Proxy URL" }),
+        proxyUrlInput,
+        h("span", {
+          className: "field-hint",
+          textContent:
+            "Supports http://, https://, and socks5:// (socks5h:// is normalized to socks5:// with remote DNS; socks4:// is unsupported).",
+        }),
+      ),
+      proxyUrlNote,
+      h(
+        "div",
+        { className: "field-grid" },
+        h(
+          "label",
+          { className: "field" },
+          h("span", { textContent: "Username (Optional)" }),
+          proxyUsernameInput,
+        ),
+        h(
+          "label",
+          { className: "field" },
+          h("span", { textContent: "Password (Optional)" }),
+          h("div", { className: "input-with-action" }, proxyPasswordInput, toggleProxyPasswordBtn),
+        ),
+      ),
+      clearSavedPasswordLabel,
+      h("span", {
+        className: "field-hint",
+        textContent:
+          "Security note: When proxy authentication is configured, credentials are passed via environment variables to spawned agy child processes.",
+      }),
+      proxyCredNote,
+      h(
+        "div",
+        { className: "field-grid" },
+        h(
+          "label",
+          { className: "field" },
+          h("span", { textContent: "Bypass List (No Proxy)" }),
+          proxyNoProxyInput,
+          h("span", {
+            className: "field-hint",
+            textContent:
+              "localhost, 127.0.0.1, and ::1 are always bypassed automatically. Use .domain.com suffix or CIDR notation.",
+          }),
+        ),
+        h(
+          "label",
+          { className: "field" },
+          h("span", { textContent: "Custom CA Certificate (Optional)" }),
+          proxyCaCertInput,
+          h("span", {
+            className: "field-hint",
+            textContent: "PEM CA bundle appended via AGY_CA_CERT for TLS-inspecting corporate proxies.",
+          }),
+        ),
+      ),
+      h("div", { className: "proxy-test-row" }, testProxyBtn),
+      proxyTestResultBox,
+    );
+
     const form = h(
       "form",
       {
+        id: "settings-form",
         className: "stack-md",
         onSubmit: async (e) => {
           e.preventDefault();
           errBox.classList.add("hidden");
+
+          extractInlineCredentialsIfPresent();
+          const c = getCredentialConsistency();
+          updateCredentialGuidance();
+
+          const enabled = proxyEnabledInput.checked;
+          if (enabled && c.parsed.empty) {
+            errBox.textContent = "Proxy URL must be set before enabling the proxy.";
+            errBox.classList.remove("hidden");
+            proxyUrlInput.focus();
+            return;
+          }
+          if (!c.parsed.empty && c.parsed.error) {
+            errBox.textContent = c.parsed.error;
+            errBox.classList.remove("hidden");
+            proxyUrlInput.focus();
+            return;
+          }
+          if (c.parsed.empty && c.typedPassword.length > 0) {
+            errBox.textContent = "Enter a proxy URL before setting a proxy password.";
+            errBox.classList.remove("hidden");
+            proxyUrlInput.focus();
+            return;
+          }
+          if (c.pivotRequiresPasswordAction) {
+            errBox.textContent =
+              "Changing proxy URL or username while a password is saved requires entering a new password or checking 'Clear saved password'.";
+            errBox.classList.remove("hidden");
+            proxyPasswordInput.focus();
+            return;
+          }
+          if (c.typedPassword.length > 0 && !c.currentUsername) {
+            errBox.textContent = "Proxy username is required when setting a proxy password.";
+            errBox.classList.remove("hidden");
+            proxyUsernameInput.focus();
+            return;
+          }
+          if (
+            enabled &&
+            c.parsed.scheme === "socks5" &&
+            c.currentUsername &&
+            !c.typedPassword &&
+            !c.canReuseSavedPassword
+          ) {
+            errBox.textContent = "SOCKS5 authentication requires both username and password (RFC 1929).";
+            errBox.classList.remove("hidden");
+            proxyPasswordInput.focus();
+            return;
+          }
+
+          const nextUrl = c.parsed.empty ? null : c.parsed.canonicalUrl;
+          const nextUsername = nextUrl ? c.currentUsername || null : null;
+          const nextNoProxy = parseNoProxyInput(proxyNoProxyInput.value);
+          const nextCaCert = proxyCaCertInput.value.trim() || null;
+
+          const proxyPatch = {
+            enabled,
+            url: nextUrl,
+            username: nextUsername,
+            no_proxy: nextNoProxy,
+            ca_cert_path: nextCaCert,
+          };
+          const clearingSavedPassword =
+            savedHasPassword && (c.clearPassword || c.willAutoClearPassword || !nextUrl);
+          if (nextUrl && c.typedPassword.length > 0) {
+            proxyPatch.password = c.typedPassword;
+          } else if (clearingSavedPassword) {
+            proxyPatch.password = null;
+          }
+
+          const wasEnabled = Boolean(savedProxy.enabled);
+          const proxyChanged =
+            enabled !== wasEnabled ||
+            nextUrl !== (savedProxy.url || null) ||
+            nextUsername !== (savedProxy.username || null) ||
+            Object.prototype.hasOwnProperty.call(proxyPatch, "password") ||
+            JSON.stringify(nextNoProxy) !== JSON.stringify(savedProxy.no_proxy || []) ||
+            nextCaCert !== (savedProxy.ca_cert_path || null);
+
+          saveBtn.disabled = true;
+          saveBtn.textContent = "Saving…";
+          state.isSavingSettings = true;
           try {
             const customModels = fields.custom_models.value
               .split(/[,\n]/)
@@ -2459,17 +3136,35 @@ async function openSettingsModal() {
                 max_failovers_per_turn: Number.parseInt(fields.max_failovers_per_turn.value, 10),
                 hot_tier_size: Number.parseInt(fields.hot_tier_size.value, 10),
                 custom_models: customModels,
+                proxy: proxyPatch,
               },
             });
-            showToast("Daemon settings updated.", "ok");
+            if (proxyChanged && enabled) {
+              showToast(
+                "Settings saved. Idle agy instances are being recycled; active sessions will switch on their next turn. Restart any in-progress login flow to use the new proxy.",
+                "ok",
+              );
+            } else if (wasEnabled && !enabled) {
+              showToast(
+                "Settings saved. Proxy disabled; idle agy instances are being recycled; active sessions will switch on their next turn.",
+                "ok",
+              );
+            } else {
+              showToast("Daemon settings updated.", "ok");
+            }
             closeModal();
             await refreshPoolData({ silent: true });
           } catch (err) {
             errBox.textContent = err.message || "Failed to update settings.";
             errBox.classList.remove("hidden");
+          } finally {
+            state.isSavingSettings = false;
+            saveBtn.disabled = false;
+            saveBtn.textContent = "Save Settings";
           }
         },
       },
+      externalUpdateBanner,
       h(
         "div",
         { className: "field-grid" },
@@ -2485,16 +3180,22 @@ async function openSettingsModal() {
         h("label", { className: "field" }, h("span", { textContent: "Hot Quota Tier Size" }), fields.hot_tier_size),
       ),
       h("label", { className: "field" }, h("span", { textContent: "Custom Model Slugs" }), fields.custom_models),
+      proxySection,
       errBox,
-      h(
-        "div",
-        { className: "row-wrap" },
-        h("button", { type: "submit", className: "btn btn-primary", textContent: "Save Settings" }),
-        h("button", { type: "button", className: "btn btn-secondary", textContent: "Cancel", onClick: closeModal }),
-      ),
     );
 
-    openModal("Daemon Settings", [form], [], true);
+    openModal("Daemon Settings", [form], [cancelBtn, saveBtn], true);
+    state.openDrawerMode = "settings";
+    state.settingsExternalUpdateBanner = externalUpdateBanner;
+
+    if (options && options.focusProxy) {
+      window.requestAnimationFrame(() => {
+        if (typeof proxySection.scrollIntoView === "function") {
+          proxySection.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        proxyUrlInput.focus({ preventScroll: true });
+      });
+    }
   } catch (err) {
     showToast(err.message || "Failed to load settings.", "danger");
   }
@@ -2754,7 +3455,10 @@ function bindEvents() {
   dom.btnOpenDoctor.addEventListener("click", () => runDoctor(false));
   dom.btnAddAccount.addEventListener("click", openAddAccountWizard);
   dom.btnOpenOverrides.addEventListener("click", openOverridesModal);
-  dom.btnOpenSettings.addEventListener("click", openSettingsModal);
+  dom.btnOpenSettings.addEventListener("click", () => openSettingsModal());
+  if (dom.proxyStatusPill) {
+    dom.proxyStatusPill.addEventListener("click", () => openSettingsModal({ focusProxy: true }));
+  }
   dom.btnOpenSessions.addEventListener("click", openSessionsAndFailoversModal);
   dom.btnLockSession.addEventListener("click", () => enterLockedState(null));
 

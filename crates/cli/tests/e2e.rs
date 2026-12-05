@@ -17,9 +17,9 @@ use agy_proxy_core::{
     AGY_ACP_PROXY_ACTIVE_ENV, AGY_ACP_PROXY_DATA_DIR_ENV, ANTIGRAVITY_APP_DATA_DIR,
     AccountHealthState, AccountId, AccountRecord, AccountSummary, AuthStatus, CSRF_HEADER_NAME,
     DATA_DIR_SIDECAR_FILENAME, DaemonDiscoveryInfo, DaemonSettings, DoctorCheckStatus,
-    DoctorReport, ModelEntitlement, OAUTH_TOKEN_FILENAME, PoolOverview, SelectChoice,
-    ThoughtLevelOption, UsageCliOutput, account_home_dir, bin_dir, default_shared_root,
-    normalize_path_best_effort, test_support::resolve_mock_agy_bin,
+    DoctorReport, ModelEntitlement, OAUTH_TOKEN_FILENAME, PoolOverview, ProxySettings,
+    SelectChoice, ThoughtLevelOption, UsageCliOutput, account_home_dir, bin_dir,
+    default_shared_root, normalize_path_best_effort, test_support::resolve_mock_agy_bin,
 };
 use agy_proxy_ipc::{RuntimePaths, is_daemon_lock_held, read_daemon_info};
 use agy_proxy_runtime::{ensure_canonical_shared_root, provision_account_home, shim_filename};
@@ -2406,4 +2406,407 @@ fn e2e_doctor_live_agy_discovery_smoke() {
 
     // Confirm isolated HOME/T3 state remained completely free of unexpected writes.
     assert!(!env.isolated_home.join(".gemini").exists());
+}
+
+fn read_trace_entries(trace_path: &Path) -> Vec<Value> {
+    let Ok(content) = fs::read_to_string(trace_path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn e2e_cli_proxy_set_env_injection_and_live_child_recycle_on_disable() {
+    use std::io::Write as _;
+
+    let env = E2eEnv::new();
+    let trace_path = env.root.join("proxy-e2e-trace.ndjson");
+    let ca_cert_path = env.root.join("corp-ca.pem");
+    fs::write(
+        &ca_cert_path,
+        "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write corp CA PEM");
+    let canonical_ca_cert =
+        normalize_path_best_effort(&ca_cert_path).expect("normalize CA cert path");
+
+    // Seed 1 healthy account with a trace-logging mock-agy scenario.
+    env.seed_accounts(
+        vec![SeedAccountSpec::healthy(
+            "acct-proxy",
+            0,
+            Some(json!({
+                "version": "1.5.24",
+                "trace_file": trace_path.to_string_lossy(),
+                "turns": [
+                    {
+                        "action": "success",
+                        "reply": "turn-reply-ok"
+                    }
+                ]
+            })),
+        )],
+        |_| {},
+    )
+    .await;
+
+    // Strip any ambient host proxy variables from spawned daemon and ACP client so assertions
+    // about post-disable absence are deterministic on any host machine.
+    let strip_proxy_env_tokio = |cmd: &mut TokioCommand| {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "AGY_CA_CERT",
+        ] {
+            cmd.env_remove(key);
+        }
+    };
+
+    // 1. Start the real daemon binary with clean proxy env.
+    let mut daemon_cmd = TokioCommand::new(proxy_bin());
+    daemon_cmd
+        .args([
+            "--data-dir",
+            env.data_dir.to_string_lossy().as_ref(),
+            "daemon",
+            "start",
+            "--port",
+            "0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    env.configure_tokio_cmd(&mut daemon_cmd, true);
+    strip_proxy_env_tokio(&mut daemon_cmd);
+
+    let mut daemon_child = daemon_cmd.spawn().expect("spawn daemon start");
+    if let Some(pid) = daemon_child.id() {
+        env.register_child_pid(pid);
+    }
+    let daemon_stderr = daemon_child.stderr.take().expect("daemon stderr");
+    let daemon_stderr_buf = Arc::new(Mutex::new(String::new()));
+    let daemon_stderr_buf_c = Arc::clone(&daemon_stderr_buf);
+    let daemon_stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(daemon_stderr);
+        let mut line = String::new();
+        while let Ok(n) = reader.read_line(&mut line).await {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut g) = daemon_stderr_buf_c.lock() {
+                g.push_str(&line);
+            }
+            line.clear();
+        }
+    });
+
+    let runtime_paths = RuntimePaths::resolve(&env.data_dir).expect("resolve runtime paths");
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(Some(st)) = daemon_child.try_wait() {
+            let err_txt = daemon_stderr_buf
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            panic!("daemon exited early ({st}): {err_txt}");
+        }
+        if is_daemon_lock_held(&runtime_paths).unwrap_or(false)
+            && let Ok(Some(info)) = read_daemon_info(&runtime_paths)
+            && TcpStream::connect(extract_host_port(&info.web_ui_url))
+                .await
+                .is_ok()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "timed out waiting for daemon readiness"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 2. Configure application-wide proxy via real CLI `config proxy set` with `--password-stdin`,
+    //    `--no-proxy`, and `--ca-cert`.
+    let mut set_cmd = Command::new(proxy_bin());
+    set_cmd
+        .args([
+            "config",
+            "proxy",
+            "set",
+            "http://127.0.0.1:18080",
+            "--username",
+            "alice",
+            "--password-stdin",
+            "--no-proxy",
+            ".internal.corp,10.0.0.0/8",
+            "--ca-cert",
+            ca_cert_path.to_string_lossy().as_ref(),
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    env.configure_std_cmd(&mut set_cmd, true);
+
+    let set_out = tokio::task::spawn_blocking(move || {
+        let mut child = set_cmd.spawn().expect("spawn config proxy set");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(b"s3cr3t@pw\n")
+            .expect("write proxy password to stdin");
+        drop(stdin);
+        child.wait_with_output().expect("wait config proxy set")
+    })
+    .await
+    .expect("join config proxy set");
+    assert!(
+        set_out.status.success(),
+        "config proxy set failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&set_out.stdout),
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let set_stdout = String::from_utf8_lossy(&set_out.stdout);
+    let set_stderr = String::from_utf8_lossy(&set_out.stderr);
+    assert!(!set_stdout.contains("s3cr3t@pw"));
+    assert!(!set_stderr.contains("s3cr3t@pw"));
+    let configured: ProxySettings =
+        serde_json::from_slice(&set_out.stdout).expect("parse ProxySettings JSON");
+    assert!(configured.enabled);
+    assert!(configured.has_password);
+    assert_eq!(configured.url.as_deref(), Some("http://127.0.0.1:18080"));
+    assert_eq!(configured.username.as_deref(), Some("alice"));
+
+    // 3. Spawn real `agy-acp-proxy acp` (with clean ambient proxy env) and run turn 1.
+    let mut acp_cmd = TokioCommand::new(proxy_bin());
+    acp_cmd
+        .args(["acp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    env.configure_tokio_cmd(&mut acp_cmd, true);
+    strip_proxy_env_tokio(&mut acp_cmd);
+
+    let mut acp_child = acp_cmd.spawn().expect("spawn acp");
+    if let Some(pid) = acp_child.id() {
+        env.register_child_pid(pid);
+    }
+    let acp_stdin = acp_child.stdin.take().expect("acp stdin");
+    let acp_stdout = acp_child.stdout.take().expect("acp stdout");
+    let acp_stderr = acp_child.stderr.take().expect("acp stderr");
+    let acp_stderr_buf = Arc::new(Mutex::new(String::new()));
+    let acp_stderr_buf_c = Arc::clone(&acp_stderr_buf);
+    let acp_stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(acp_stderr);
+        let mut line = String::new();
+        while let Ok(n) = reader.read_line(&mut line).await {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut g) = acp_stderr_buf_c.lock() {
+                g.push_str(&line);
+            }
+            line.clear();
+        }
+    });
+    let mut client = AcpStdioClient {
+        child: Some(acp_child),
+        writer: Some(AcpWriter::new(acp_stdin)),
+        reader: AcpReader::new(BufReader::new(acp_stdout)),
+        stderr_buf: acp_stderr_buf,
+        stderr_task: Some(acp_stderr_task),
+        next_id: 1,
+    };
+
+    let (init_res, _) = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    assert!(init_res.is_ok(), "initialize failed: {init_res:?}");
+
+    let ws = env.workspace_dir("proxy-e2e");
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.expect("session/new")["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+    assert!(is_valid_uuid_v4(&sid));
+
+    let (turn1_res, turn1_side) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "hello through proxy" }]
+            })),
+        )
+        .await;
+    assert_eq!(
+        turn1_res.expect("turn 1 succeeded")["stopReason"],
+        json!("end_turn")
+    );
+    assert!(collect_streamed_text(&turn1_side).contains("turn-reply-ok"));
+
+    // 4. Inspect mock-agy spawn trace #1 for exact proxy env + platform casing!
+    let entries_after_turn1 = read_trace_entries(&trace_path);
+    let acp_spawns_1: Vec<&Value> = entries_after_turn1
+        .iter()
+        .filter(|e| e["event"] == "spawn" && e["mode"] == "acp")
+        .collect();
+    assert!(
+        !acp_spawns_1.is_empty(),
+        "expected at least one mock-agy acp spawn in trace: {entries_after_turn1:?}"
+    );
+    // Use the session's live spawn (the last `acp` spawn, in case daemon did an initialize probe first).
+    let spawn1 = acp_spawns_1.last().expect("live acp spawn #1");
+    let pid1 = spawn1["pid"].as_u64().expect("spawn1 pid");
+    let expected_env_url = "http://alice:s3cr3t%40pw@127.0.0.1:18080";
+    let expected_no_proxy = "localhost,127.0.0.1,::1,.internal.corp,10.0.0.0/8";
+    let penv1 = &spawn1["proxy_env"];
+    assert_eq!(penv1["HTTP_PROXY"].as_str(), Some(expected_env_url));
+    assert_eq!(penv1["HTTPS_PROXY"].as_str(), Some(expected_env_url));
+    assert_eq!(penv1["ALL_PROXY"].as_str(), Some(expected_env_url));
+    assert_eq!(penv1["NO_PROXY"].as_str(), Some(expected_no_proxy));
+    let actual_ca = penv1["AGY_CA_CERT"]
+        .as_str()
+        .expect("AGY_CA_CERT must be injected");
+    assert_eq!(
+        normalize_path_best_effort(Path::new(actual_ca)).expect("norm actual ca"),
+        canonical_ca_cert
+    );
+    #[cfg(windows)]
+    {
+        assert!(
+            penv1["http_proxy"].is_null(),
+            "Windows must inject uppercase-only proxy env: {penv1}"
+        );
+        assert!(penv1["https_proxy"].is_null());
+        assert!(penv1["all_proxy"].is_null());
+        assert!(penv1["no_proxy"].is_null());
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(penv1["http_proxy"].as_str(), Some(expected_env_url));
+        assert_eq!(penv1["https_proxy"].as_str(), Some(expected_env_url));
+        assert_eq!(penv1["all_proxy"].as_str(), Some(expected_env_url));
+        assert_eq!(penv1["no_proxy"].as_str(), Some(expected_no_proxy));
+    }
+
+    // 5. While `agy-acp-proxy acp` is live and idle, disable the proxy via CLI and verify
+    //    `pid1` exits promptly due to live idle-child recycling!
+    let dis_out = env.run_cli_ok(&["config", "proxy", "disable"]);
+    assert!(
+        String::from_utf8_lossy(&dis_out.stdout).contains("Proxy disabled."),
+        "expected disable confirmation: {}",
+        String::from_utf8_lossy(&dis_out.stdout)
+    );
+
+    let recycle_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let pid1_u32 = u32::try_from(pid1).expect("pid1 fits in u32");
+    loop {
+        let entries = read_trace_entries(&trace_path);
+        let pid1_exited = entries
+            .iter()
+            .any(|e| e["event"] == "exit" && e["mode"] == "acp" && e["pid"].as_u64() == Some(pid1))
+            || !is_pid_alive_sysinfo(pid1_u32);
+        if pid1_exited {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < recycle_deadline,
+            "timed out waiting for live idle mock-agy pid={pid1} to recycle after `config proxy disable`; trace={entries:?}; acp_stderr={}",
+            client.stderr_text()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 6. Send turn 2 on the SAME ACP session and verify a fresh mock-agy spawns with ZERO injected
+    //    proxy env variables!
+    let (turn2_res, turn2_side) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "hello after proxy disabled" }]
+            })),
+        )
+        .await;
+    assert_eq!(
+        turn2_res.expect("turn 2 succeeded")["stopReason"],
+        json!("end_turn")
+    );
+    assert!(collect_streamed_text(&turn2_side).contains("turn-reply-ok"));
+
+    let entries_after_turn2 = read_trace_entries(&trace_path);
+    let acp_spawns_2: Vec<&Value> = entries_after_turn2
+        .iter()
+        .filter(|e| e["event"] == "spawn" && e["mode"] == "acp")
+        .collect();
+    assert!(
+        acp_spawns_2.len() > acp_spawns_1.len(),
+        "expected a fresh mock-agy spawn after recycle; before={} after={}",
+        acp_spawns_1.len(),
+        acp_spawns_2.len()
+    );
+    let spawn2 = acp_spawns_2.last().expect("live acp spawn #2");
+    let pid2 = spawn2["pid"].as_u64().expect("spawn2 pid");
+    assert_ne!(pid2, pid1, "fresh child must have a new PID");
+    let penv2 = &spawn2["proxy_env"];
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "AGY_CA_CERT",
+    ] {
+        assert!(
+            penv2[key].is_null(),
+            "post-disable spawn must not have {key} injected: {penv2}"
+        );
+    }
+
+    let (acp_status, _) = client.close_and_wait().await;
+    assert!(acp_status.success(), "acp client exited cleanly");
+
+    let stop_out = env.run_cli_ok(&["daemon", "stop"]);
+    assert!(
+        stop_out.status.success(),
+        "daemon stop CLI failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let daemon_status = tokio::time::timeout(Duration::from_secs(15), daemon_child.wait())
+        .await
+        .expect("daemon exit timeout")
+        .expect("daemon wait");
+    let _ = tokio::time::timeout(Duration::from_secs(2), daemon_stderr_task).await;
+    let daemon_err = daemon_stderr_buf
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    assert!(
+        daemon_status.success(),
+        "daemon exited cleanly (status={daemon_status:?}): {daemon_err}"
+    );
 }

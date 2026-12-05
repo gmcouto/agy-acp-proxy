@@ -122,3 +122,23 @@ pub const DEFAULT_ACCOUNT_TEST_PROMPT: &str = "How much is 2 + 5?";
 
 /// Maximum byte length allowed for an ad-hoc Web UI Account Test prompt.
 pub const MAX_ACCOUNT_TEST_PROMPT_BYTES: usize = 8_192;
+
+/// Mandatory loopback bypass hosts always merged into `NO_PROXY` when proxying is enabled,
+/// preventing local HTTP MCP servers (T3 Code / IDE MCP) and Web UI traffic from looping
+/// through the upstream proxy.
+pub const MANDATORY_NO_PROXY_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1"];
+
+/// Maximum allowed size for a custom proxy CA certificate PEM file (`4 MiB`).
+pub const MAX_CA_CERT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum user-configured `no_proxy` entries (prevents env-block overflow).
+pub const MAX_NO_PROXY_ENTRIES: usize = 128;
+
+/// Maximum length of a single `no_proxy` entry.
+pub const MAX_NO_PROXY_ENTRY_LEN: usize = 255;
+
+/// Maximum UTF-8 byte length for HTTP/HTTPS proxy username or password.
+pub const MAX_HTTP_PROXY_CRED_BYTES: usize = 1024;
+
+/// Maximum UTF-8 byte length for SOCKS5 RFC 1929 username or password (`u8` length field).
+pub const MAX_SOCKS5_PROXY_CRED_BYTES: usize = 255;

@@ -103,6 +103,16 @@ pub async fn start_login(
         .map_err(|err| DaemonError::Internal(format!("login staging task panicked: {err}")))??;
     let stage_dir = normalize_path_best_effort(&stage_dir_raw).unwrap_or(stage_dir_raw);
 
+    let runtime_proxy = match state.storage.get_proxy_runtime_config().await {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let cleanup_dir = stage_dir.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || safe_delete_account_home(&cleanup_dir)).await;
+            return Err(DaemonError::Storage(err));
+        }
+    };
+
     let tmp_base = tmp_root(&state.data_dir);
     let handle = match spawn_login_process_with_env(
         &discovered.path,
@@ -110,6 +120,7 @@ pub async fn start_login(
         &tmp_base,
         &state.base_env,
         &[],
+        Some(&runtime_proxy),
     ) {
         Ok(h) => h,
         Err(err) => {
@@ -433,6 +444,14 @@ pub async fn refresh_auth(
         return Err(err);
     }
 
+    let runtime_proxy = match state.storage.get_proxy_runtime_config().await {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            cleanup_aborted_refresh_setup(state, &flow_id, completion_guard, drain_guard).await;
+            return Err(DaemonError::Storage(err));
+        }
+    };
+
     let tmp_base = tmp_root(&state.data_dir);
     let handle = match spawn_login_process_with_env(
         &discovered.path,
@@ -440,6 +459,7 @@ pub async fn refresh_auth(
         &tmp_base,
         &state.base_env,
         &[],
+        Some(&runtime_proxy),
     ) {
         Ok(h) => h,
         Err(err) => {

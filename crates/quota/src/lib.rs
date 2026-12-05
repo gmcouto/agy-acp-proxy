@@ -22,8 +22,8 @@ pub use reactive::{
     DONE_STEP_STATUS, DetailedTurnOutcome, ERROR_STEP_TYPE, MAX_ERROR_PAYLOAD_BYTES,
     PLANNER_RESPONSE_STEP_TYPE, SessionFileIdentity, TurnStepBaseline, classify_rpc_auth_error,
     classify_step_and_stop_reason, inspect_turn_outcome, inspect_turn_outcome_detailed,
-    inspect_turn_outcome_resilient, is_valid_session_id, reset_at_from, snapshot_baseline,
-    snapshot_steered_baseline, verification_error_info,
+    inspect_turn_outcome_resilient, is_proxy_or_transport_error, is_valid_session_id,
+    reset_at_from, snapshot_baseline, snapshot_steered_baseline, verification_error_info,
 };
 pub use scheduler::{
     AccountProbeTracking, ProbeReason, ProbeTier, QuotaScheduler, RefreshTrigger, ScheduledProbe,

@@ -1108,3 +1108,90 @@ fn lifecycle_methods_file_scenarios_login_rejection_and_missing_token() {
     assert!(ver_out.status.success());
     assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "1.5.99");
 }
+
+#[test]
+fn trace_spawn_captures_exact_case_proxy_env() {
+    let dir = TempDir::new().expect("tempdir");
+    let trace_path = dir.path().join("proxy-trace.jsonl");
+
+    // Start from an env-cleared command and copy non-proxy/non-mock vars so Windows'
+    // case-insensitive `Command` env map preserves the exact casing of proxy keys set below.
+    let clean_cmd = || {
+        let mut cmd = Command::new(mock_agy_bin());
+        cmd.arg("--version").env_clear();
+        for (k, v) in std::env::vars_os() {
+            let key_upper = k.to_string_lossy().to_ascii_uppercase();
+            if matches!(
+                key_upper.as_str(),
+                "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "ALL_PROXY"
+                    | "NO_PROXY"
+                    | "AGY_CA_CERT"
+                    | "MOCK_AGY_SCENARIO"
+                    | "MOCK_AGY_VERSION"
+                    | "MOCK_AGY_TRACE_FILE"
+            ) {
+                continue;
+            }
+            cmd.env(k, v);
+        }
+        cmd.env("MOCK_AGY_TRACE_FILE", &trace_path);
+        cmd
+    };
+
+    // 1. Set uppercase HTTP_PROXY, NO_PROXY, and AGY_CA_CERT only; lowercase keys must be null
+    //    even on case-insensitive Windows environments.
+    let upper_out = clean_cmd()
+        .env("HTTP_PROXY", "http://testuser:testpass@127.0.0.1:8080")
+        .env("NO_PROXY", "localhost,127.0.0.1,::1")
+        .env("AGY_CA_CERT", "/mock/corp-ca.pem")
+        .output()
+        .expect("run --version with uppercase proxy env");
+    assert!(upper_out.status.success());
+
+    // 2. Set lowercase https_proxy only; uppercase HTTPS_PROXY must be null.
+    let lower_out = clean_cmd()
+        .env("https_proxy", "socks5://127.0.0.1:1080")
+        .output()
+        .expect("run --version with lowercase proxy env");
+    assert!(lower_out.status.success());
+
+    let trace_text = fs::read_to_string(&trace_path).expect("read proxy trace");
+    let spawn_events: Vec<Value> = trace_text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("valid trace json"))
+        .filter(|entry| entry["event"] == "spawn")
+        .collect();
+    assert_eq!(spawn_events.len(), 2);
+
+    let upper_proxy = &spawn_events[0]["proxy_env"];
+    assert_eq!(
+        upper_proxy["HTTP_PROXY"],
+        "http://testuser:testpass@127.0.0.1:8080"
+    );
+    assert_eq!(upper_proxy["NO_PROXY"], "localhost,127.0.0.1,::1");
+    assert_eq!(upper_proxy["AGY_CA_CERT"], "/mock/corp-ca.pem");
+    assert!(upper_proxy["HTTPS_PROXY"].is_null());
+    assert!(upper_proxy["ALL_PROXY"].is_null());
+    assert!(
+        upper_proxy["http_proxy"].is_null(),
+        "http_proxy must remain null when only uppercase HTTP_PROXY is set"
+    );
+    assert!(upper_proxy["https_proxy"].is_null());
+    assert!(upper_proxy["all_proxy"].is_null());
+    assert!(
+        upper_proxy["no_proxy"].is_null(),
+        "no_proxy must remain null when only uppercase NO_PROXY is set"
+    );
+
+    let lower_proxy = &spawn_events[1]["proxy_env"];
+    assert_eq!(lower_proxy["https_proxy"], "socks5://127.0.0.1:1080");
+    assert!(
+        lower_proxy["HTTPS_PROXY"].is_null(),
+        "HTTPS_PROXY must remain null when only lowercase https_proxy is set"
+    );
+    assert!(lower_proxy["HTTP_PROXY"].is_null());
+    assert!(lower_proxy["http_proxy"].is_null());
+    assert!(lower_proxy["AGY_CA_CERT"].is_null());
+}

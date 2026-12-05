@@ -160,9 +160,16 @@ where
         user_gemini_dir.as_deref(),
     )?;
 
+    let runtime_proxy = bridge.get_runtime_proxy_config().await?;
     let extra_args = args.forwarded_upstream_args();
     let proxy_tmp_root = tmp_root(bridge.data_dir());
-    let mut handle = spawn_login_process(&agy_bin.path, gemini_home, &proxy_tmp_root, &extra_args)?;
+    let mut handle = spawn_login_process(
+        &agy_bin.path,
+        gemini_home,
+        &proxy_tmp_root,
+        &extra_args,
+        Some(&runtime_proxy),
+    )?;
 
     let parsed_oauth = match stream_until_oauth_url(&mut handle, stdout).await {
         Ok(parsed) => parsed,

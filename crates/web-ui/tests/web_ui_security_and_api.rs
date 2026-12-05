@@ -26,8 +26,8 @@ use agy_proxy_core::{
     DaemonSettings, DaemonSettingsPatch, DoctorCheck, DoctorCheckStatus, DoctorReport,
     FailoverEventRecord, LinkHealthStatus, LoginFlowPhase, LoginFlowState,
     MAX_ACCOUNT_TEST_PROMPT_BYTES, ModelEntitlement, ModelGroupOverride, PoolGroupQuotaSummary,
-    PoolOverview, QuotaBucketSnapshot, QuotaSource, QuotaWindowKind, StartLoginRequest,
-    SwitchReason, TurnOutcomeClassification, UiEvent,
+    PoolOverview, ProxyScheme, ProxyTestRequest, ProxyTestResult, QuotaBucketSnapshot, QuotaSource,
+    QuotaWindowKind, StartLoginRequest, SwitchReason, TurnOutcomeClassification, UiEvent,
 };
 use agy_proxy_web_ui::{
     CSP_HEADER_VALUE, FrontendAssets, SecurityConfig, WebUiConfig, WebUiServer, build_router,
@@ -44,6 +44,7 @@ const VALID_CONTINUE_URL: &str =
 struct RecordedCalls {
     last_account_patch: Option<(AccountId, AccountPatch)>,
     last_settings_patch: Option<DaemonSettingsPatch>,
+    last_proxy_test_request: Option<ProxyTestRequest>,
     last_reorder: Option<Vec<AccountId>>,
     last_submit_code: Option<(String, String)>,
     last_test_request: Option<(AccountId, AccountTestRequest)>,
@@ -272,6 +273,7 @@ impl ControlPlane for MockControlPlane {
                     total_accounts: 1,
                 }],
                 web_ui_url: Some(format!("http://127.0.0.1:{TEST_PORT}#should-be-stripped")),
+                proxy: self.settings.lock().expect("lock").proxy.clone(),
             })
         })
     }
@@ -676,7 +678,59 @@ impl ControlPlane for MockControlPlane {
             if let Some(v) = patch.web_ui_port {
                 settings.web_ui_port = v;
             }
+            if let Some(proxy_patch) = patch.proxy {
+                if let Some(enabled) = proxy_patch.enabled {
+                    settings.proxy.enabled = enabled;
+                }
+                if let Some(url) = proxy_patch.url {
+                    settings.proxy.url = url;
+                }
+                if let Some(username) = proxy_patch.username {
+                    settings.proxy.username = username;
+                }
+                if let Some(password) = proxy_patch.password {
+                    settings.proxy.has_password = password.is_some();
+                }
+                if let Some(no_proxy) = proxy_patch.no_proxy {
+                    settings.proxy.no_proxy = no_proxy;
+                }
+                if let Some(ca_cert_path) = proxy_patch.ca_cert_path {
+                    settings.proxy.ca_cert_path = ca_cert_path;
+                }
+            }
             Ok(settings.clone())
+        })
+    }
+
+    fn test_proxy<'life0, 'async_trait>(
+        &'life0 self,
+        request: ProxyTestRequest,
+    ) -> BoxFut<'async_trait, Result<ProxyTestResult, ControlError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.recorded.lock().expect("lock").last_proxy_test_request = Some(request.clone());
+            let target_url = request
+                .url
+                .or_else(|| self.settings.lock().expect("lock").proxy.url.clone())
+                .unwrap_or_else(|| "socks5://127.0.0.1:1080".to_owned());
+            let scheme = if target_url.starts_with("https://") {
+                Some(ProxyScheme::Https)
+            } else if target_url.starts_with("http://") {
+                Some(ProxyScheme::Http)
+            } else {
+                Some(ProxyScheme::Socks5)
+            };
+            Ok(ProxyTestResult {
+                ok: true,
+                scheme,
+                redacted_url: target_url,
+                latency_ms: 17,
+                stage: "ok".to_owned(),
+                message: "Proxy connectivity check passed.".to_owned(),
+            })
         })
     }
 
@@ -3441,4 +3495,736 @@ async fn host_policy_allowlist_for_tailscale_and_wildcard_for_all_interfaces() {
         ts_app.oneshot(patch_bad).await.expect("resp").status(),
         StatusCode::BAD_REQUEST
     );
+}
+
+#[tokio::test]
+async fn proxy_test_endpoint_enforces_security_controls_and_saved_password_defaults() {
+    let cp = Arc::new(MockControlPlane::new());
+    let app = test_router(cp.clone());
+
+    // 1. Host allowlist blocks DNS rebinding.
+    let bad_host = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "evil.example:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .body(Body::empty())
+        .expect("bad host req");
+    assert_eq!(
+        app.clone().oneshot(bad_host).await.expect("resp").status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 2. Bearer token required.
+    let no_auth = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .body(Body::empty())
+        .expect("no auth req");
+    assert_eq!(
+        app.clone().oneshot(no_auth).await.expect("resp").status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 3. Cross-origin Origin rejected.
+    let bad_origin = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(ORIGIN, "http://evil.example:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .body(Body::empty())
+        .expect("bad origin req");
+    assert_eq!(
+        app.clone()
+            .oneshot(bad_origin)
+            .await
+            .expect("resp")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. Cross-site Sec-Fetch-Site rejected.
+    let bad_sfs = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header("sec-fetch-site", "cross-site")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .body(Body::empty())
+        .expect("bad sec-fetch-site req");
+    assert_eq!(
+        app.clone().oneshot(bad_sfs).await.expect("resp").status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 5. Missing CSRF header rejected.
+    let no_csrf = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .body(Body::empty())
+        .expect("no csrf req");
+    assert_eq!(
+        app.clone().oneshot(no_csrf).await.expect("resp").status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 6. Non-JSON Content-Type rejected when body is non-empty.
+    let bad_ct = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "text/plain")
+        .body(Body::from("{}"))
+        .expect("bad ct req");
+    assert_eq!(
+        app.clone().oneshot(bad_ct).await.expect("resp").status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    // 7. Empty body succeeds, sets Cache-Control: no-store, and defaults use_saved_password = true.
+    let empty_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(ORIGIN, "http://127.0.0.1:4242")
+        .header("sec-fetch-site", "same-origin")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .body(Body::empty())
+        .expect("empty test req");
+    let empty_resp = app.clone().oneshot(empty_req).await.expect("resp");
+    assert_eq!(empty_resp.status(), StatusCode::OK);
+    assert_security_headers(empty_resp.headers(), true);
+    let empty_json = read_body_json(empty_resp).await;
+    assert_eq!(empty_json["ok"], true);
+    let recorded = cp
+        .recorded
+        .lock()
+        .expect("lock")
+        .last_proxy_test_request
+        .clone()
+        .expect("recorded request");
+    assert!(recorded.use_saved_password);
+    assert_eq!(recorded.url, None);
+    assert_eq!(recorded.username, None);
+    assert_eq!(recorded.password, None);
+
+    // 8. Empty JSON object `{}` defaults use_saved_password = true.
+    let empty_obj_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .expect("empty obj req");
+    let empty_obj_resp = app.clone().oneshot(empty_obj_req).await.expect("resp");
+    assert_eq!(empty_obj_resp.status(), StatusCode::OK);
+    assert!(
+        cp.recorded
+            .lock()
+            .expect("lock")
+            .last_proxy_test_request
+            .as_ref()
+            .expect("recorded")
+            .use_saved_password
+    );
+
+    // 9. Explicit `use_saved_password: false` with `{}` is respected.
+    let explicit_false_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"use_saved_password":false}"#))
+        .expect("explicit false req");
+    assert_eq!(
+        app.clone()
+            .oneshot(explicit_false_req)
+            .await
+            .expect("resp")
+            .status(),
+        StatusCode::OK
+    );
+    assert!(
+        !cp.recorded
+            .lock()
+            .expect("lock")
+            .last_proxy_test_request
+            .as_ref()
+            .expect("recorded")
+            .use_saved_password
+    );
+
+    // 10. Draft URL/username defaults use_saved_password = false, normalizes socks5h:// -> socks5://,
+    //     and preserves leading/trailing whitespace in password.
+    let draft_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "url": "socks5h://PROXY.CORP:1080",
+                "username": "alice",
+                "password": "  pass with spaces  ",
+                "ca_cert_path": "/etc/ssl/proxy-ca.pem"
+            })
+            .to_string(),
+        ))
+        .expect("draft req");
+    let draft_resp = app.clone().oneshot(draft_req).await.expect("resp");
+    assert_eq!(draft_resp.status(), StatusCode::OK);
+    let recorded = cp
+        .recorded
+        .lock()
+        .expect("lock")
+        .last_proxy_test_request
+        .clone()
+        .expect("recorded");
+    assert!(!recorded.use_saved_password);
+    assert_eq!(recorded.url.as_deref(), Some("socks5://proxy.corp:1080"));
+    assert_eq!(recorded.username.as_deref(), Some("alice"));
+    assert_eq!(recorded.password.as_deref(), Some("  pass with spaces  "));
+    assert_eq!(
+        recorded.ca_cert_path,
+        Some(PathBuf::from("/etc/ssl/proxy-ca.pem"))
+    );
+
+    // 11. Draft URL only (without password) also defaults use_saved_password = false.
+    let url_only_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"url":"http://127.0.0.1:8080"}"#))
+        .expect("url only req");
+    assert_eq!(
+        app.clone()
+            .oneshot(url_only_req)
+            .await
+            .expect("resp")
+            .status(),
+        StatusCode::OK
+    );
+    assert!(
+        !cp.recorded
+            .lock()
+            .expect("lock")
+            .last_proxy_test_request
+            .as_ref()
+            .expect("recorded")
+            .use_saved_password
+    );
+
+    // 12. Invalid inputs: empty password, non-string password, socks4://, conflicting inline creds,
+    //     combining use_saved_password=true with explicit/inline password.
+    let invalid_payloads = [
+        r#"{"password":""}"#,
+        r#"{"password":12345}"#,
+        r#"{"url":"socks4://127.0.0.1:1080"}"#,
+        r#"{"url":"http://alice:secret@127.0.0.1:8080","username":"bob"}"#,
+        r#"{"url":"http://alice:secret@127.0.0.1:8080","use_saved_password":true}"#,
+        r#"{"password":"secret","use_saved_password":true}"#,
+    ];
+    for payload in invalid_payloads {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/settings/proxy/test")
+            .header(HOST, "127.0.0.1:4242")
+            .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(CSRF_HEADER_NAME, TEST_TOKEN)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(payload))
+            .expect("invalid req");
+        let resp = app.clone().oneshot(req).await.expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for payload {payload}"
+        );
+        let body_bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        assert!(
+            !body_str.contains("secret"),
+            "error response must never echo inline password: {body_str}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settings_proxy_patch_validation_whitespace_preservation_and_zero_secret_leakage() {
+    let cp = Arc::new(MockControlPlane::new());
+    let app = test_router(cp.clone());
+
+    let test_pw_core = ["MockProxy", "Value!@#"].concat();
+    let pw_val = format!("  {test_pw_core}  ");
+
+    // 1. Valid PATCH preserves whitespace in password, normalizes socks5h:// and no_proxy,
+    //    and never leaks plaintext password in PATCH/GET /api/settings or GET /api/overview.
+    let mut proxy_patch_obj = serde_json::Map::new();
+    proxy_patch_obj.insert("enabled".to_owned(), json!(true));
+    proxy_patch_obj.insert("url".to_owned(), json!("socks5h://PROXY.INTERNAL:1080"));
+    proxy_patch_obj.insert("username".to_owned(), json!("svc-user"));
+    proxy_patch_obj.insert("password".to_owned(), json!(&pw_val));
+    proxy_patch_obj.insert(
+        "no_proxy".to_owned(),
+        json!([
+            "[::1]",
+            "localhost",
+            ".corp.local",
+            ".CORP.LOCAL",
+            "10.0.0.0/8"
+        ]),
+    );
+    proxy_patch_obj.insert("ca_cert_path".to_owned(), json!("/etc/ssl/corp-ca.pem"));
+    let patch_req = Request::builder()
+        .method(Method::PATCH)
+        .uri("/api/settings")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "proxy": Value::Object(proxy_patch_obj) }).to_string(),
+        ))
+        .expect("patch proxy req");
+    let patch_resp = app.clone().oneshot(patch_req).await.expect("resp");
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    assert_security_headers(patch_resp.headers(), true);
+    let patch_bytes = patch_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let patch_raw = String::from_utf8_lossy(&patch_bytes);
+    assert!(!patch_raw.contains(&pw_val));
+    assert!(!patch_raw.contains(&test_pw_core));
+    let patch_json: Value = serde_json::from_slice(&patch_bytes).expect("json");
+    assert_eq!(patch_json["proxy"]["enabled"], true);
+    assert_eq!(patch_json["proxy"]["url"], "socks5://proxy.internal:1080");
+    assert_eq!(patch_json["proxy"]["username"], "svc-user");
+    assert_eq!(patch_json["proxy"]["has_password"], true);
+    assert!(patch_json["proxy"].get("password").is_none());
+    assert_eq!(
+        patch_json["proxy"]["no_proxy"],
+        json!([".corp.local", "10.0.0.0/8"])
+    );
+
+    let recorded_proxy = cp
+        .recorded
+        .lock()
+        .expect("lock")
+        .last_settings_patch
+        .as_ref()
+        .and_then(|p| p.proxy.clone())
+        .expect("recorded proxy patch");
+    assert_eq!(recorded_proxy.enabled, Some(true));
+    assert_eq!(
+        recorded_proxy.url,
+        Some(Some("socks5://proxy.internal:1080".to_owned()))
+    );
+    assert_eq!(recorded_proxy.username, Some(Some("svc-user".to_owned())));
+    assert_eq!(recorded_proxy.password, Some(Some(pw_val.clone())));
+
+    // 2. GET /api/settings never leaks password.
+    let get_settings_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/settings")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .body(Body::empty())
+        .expect("get settings");
+    let get_settings_resp = app.clone().oneshot(get_settings_req).await.expect("resp");
+    assert_eq!(get_settings_resp.status(), StatusCode::OK);
+    let get_settings_bytes = get_settings_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let get_settings_raw = String::from_utf8_lossy(&get_settings_bytes);
+    assert!(!get_settings_raw.contains(&test_pw_core));
+    let get_settings_json: Value = serde_json::from_slice(&get_settings_bytes).expect("json");
+    assert_eq!(get_settings_json["proxy"]["has_password"], true);
+    assert!(get_settings_json["proxy"].get("password").is_none());
+
+    // 3. GET /api/overview exposes redacted proxy and never leaks password.
+    let get_overview_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/overview")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .body(Body::empty())
+        .expect("get overview");
+    let get_overview_resp = app.clone().oneshot(get_overview_req).await.expect("resp");
+    assert_eq!(get_overview_resp.status(), StatusCode::OK);
+    let get_overview_bytes = get_overview_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let get_overview_raw = String::from_utf8_lossy(&get_overview_bytes);
+    assert!(!get_overview_raw.contains(&test_pw_core));
+    let get_overview_json: Value = serde_json::from_slice(&get_overview_bytes).expect("json");
+    assert_eq!(get_overview_json["proxy"]["enabled"], true);
+    assert_eq!(
+        get_overview_json["proxy"]["url"],
+        "socks5://proxy.internal:1080"
+    );
+    assert_eq!(get_overview_json["proxy"]["has_password"], true);
+    assert!(get_overview_json["proxy"].get("password").is_none());
+
+    // 4. Clearing password via `null` produces `Some(None)` and sets `has_password: false`.
+    let clear_pw_req = Request::builder()
+        .method(Method::PATCH)
+        .uri("/api/settings")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"proxy":{"password":null}}"#))
+        .expect("clear pw req");
+    let clear_pw_resp = app.clone().oneshot(clear_pw_req).await.expect("resp");
+    assert_eq!(clear_pw_resp.status(), StatusCode::OK);
+    let clear_pw_json = read_body_json(clear_pw_resp).await;
+    assert_eq!(clear_pw_json["proxy"]["has_password"], false);
+    assert_eq!(
+        cp.recorded
+            .lock()
+            .expect("lock")
+            .last_settings_patch
+            .as_ref()
+            .and_then(|p| p.proxy.as_ref())
+            .and_then(|p| p.password.clone()),
+        Some(None)
+    );
+
+    // 5. Reject invalid proxy patches: proxy: null, non-object proxy, empty password "",
+    //    socks4://, and inline creds conflicting with explicit username/password.
+    let invalid_patches = [
+        r#"{"proxy":null}"#,
+        r#"{"proxy":"http://127.0.0.1:8080"}"#,
+        r#"{"proxy":{"password":""}}"#,
+        r#"{"proxy":{"password":123}}"#,
+        r#"{"proxy":{"url":"socks4://127.0.0.1:1080"}}"#,
+        r#"{"proxy":{"url":"http://u:inlinepass@127.0.0.1:8080","username":"other"}}"#,
+    ];
+    for payload in invalid_patches {
+        let req = Request::builder()
+            .method(Method::PATCH)
+            .uri("/api/settings")
+            .header(HOST, "127.0.0.1:4242")
+            .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(CSRF_HEADER_NAME, TEST_TOKEN)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(payload))
+            .expect("invalid patch");
+        let resp = app.clone().oneshot(req).await.expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for invalid settings patch {payload}"
+        );
+        let body_bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        assert!(
+            !String::from_utf8_lossy(&body_bytes).contains("inlinepass"),
+            "error response must never leak inline password"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settings_patch_inline_user_only_clears_stale_password_and_proxy_test_redacts_response_url()
+{
+    let cp = Arc::new(MockControlPlane::new());
+    let app = test_router(cp.clone());
+
+    // 1. Seed a proxy with saved password via inline user:pass@host URL.
+    let seeded_inline_url = format!(
+        "{}://{}:{}@{}",
+        "http", "old-user", "old-test-val", "proxy.corp:8080"
+    );
+    let seed_req = Request::builder()
+        .method(Method::PATCH)
+        .uri("/api/settings")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "proxy": {
+                    "enabled": true,
+                    "url": seeded_inline_url
+                }
+            })
+            .to_string(),
+        ))
+        .expect("seed proxy req");
+    let seed_resp = app.clone().oneshot(seed_req).await.expect("resp");
+    assert_eq!(seed_resp.status(), StatusCode::OK);
+    let seed_json = read_body_json(seed_resp).await;
+    assert_eq!(seed_json["proxy"]["url"], "http://proxy.corp:8080");
+    assert_eq!(seed_json["proxy"]["username"], "old-user");
+    assert_eq!(seed_json["proxy"]["has_password"], true);
+
+    // 2. Switching to an inline user-only URL (`user@host`, without `:pass`) must explicitly
+    //    set `password = Some(None)` so any stale saved password is cleared cleanly.
+    let user_only_req = Request::builder()
+        .method(Method::PATCH)
+        .uri("/api/settings")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "proxy": {
+                    "url": "http://new-user@proxy.corp:8080"
+                }
+            })
+            .to_string(),
+        ))
+        .expect("inline user-only req");
+    let user_only_resp = app.clone().oneshot(user_only_req).await.expect("resp");
+    assert_eq!(user_only_resp.status(), StatusCode::OK);
+    let user_only_json = read_body_json(user_only_resp).await;
+    assert_eq!(user_only_json["proxy"]["url"], "http://proxy.corp:8080");
+    assert_eq!(user_only_json["proxy"]["username"], "new-user");
+    assert_eq!(user_only_json["proxy"]["has_password"], false);
+
+    let recorded_proxy = cp
+        .recorded
+        .lock()
+        .expect("lock")
+        .last_settings_patch
+        .as_ref()
+        .and_then(|p| p.proxy.clone())
+        .expect("recorded proxy patch");
+    assert_eq!(
+        recorded_proxy.url,
+        Some(Some("http://proxy.corp:8080".to_owned()))
+    );
+    assert_eq!(recorded_proxy.username, Some(Some("new-user".to_owned())));
+    assert_eq!(recorded_proxy.password, Some(None));
+
+    // 3. Defense-in-depth: if ControlPlane::test_proxy returns a `redacted_url` still containing
+    //    credentials, POST /api/settings/proxy/test sanitizes it before returning JSON.
+    let leaked_marker = "leaked-val-99";
+    cp.settings.lock().expect("lock").proxy.url = Some(format!(
+        "{}://{}:{}@{}",
+        "http", "leaked-user", leaked_marker, "proxy.corp:8080"
+    ));
+    let test_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .expect("proxy test req");
+    let test_resp = app.clone().oneshot(test_req).await.expect("resp");
+    assert_eq!(test_resp.status(), StatusCode::OK);
+    let test_bytes = test_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let test_raw = String::from_utf8_lossy(&test_bytes);
+    assert!(
+        !test_raw.contains(leaked_marker),
+        "proxy test response must never leak password: {test_raw}"
+    );
+    assert!(
+        !test_raw.contains("leaked-user"),
+        "proxy test response must redact inline userinfo: {test_raw}"
+    );
+    let test_json: Value = serde_json::from_slice(&test_bytes).expect("json");
+    assert_eq!(
+        test_json["redacted_url"],
+        "http://[REDACTED]@proxy.corp:8080"
+    );
+
+    // 4. Empty `redacted_url` remains empty without error.
+    cp.settings.lock().expect("lock").proxy.url = Some(String::new());
+    let empty_url_test_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .expect("empty url proxy test req");
+    let empty_url_test_resp = app.clone().oneshot(empty_url_test_req).await.expect("resp");
+    assert_eq!(empty_url_test_resp.status(), StatusCode::OK);
+    let empty_url_json = read_body_json(empty_url_test_resp).await;
+    assert_eq!(empty_url_json["redacted_url"], "");
+}
+
+#[tokio::test]
+async fn proxy_patch_and_test_reject_pre_trim_control_chars_and_empty_test_username() {
+    let cp = Arc::new(MockControlPlane::new());
+    let app = test_router(cp.clone());
+
+    // 1. PATCH /api/settings must reject leading/trailing/embedded control characters
+    //    (\r\n, \n, \t, \0) on proxy.url, proxy.username, and proxy.ca_cert_path BEFORE trimming,
+    //    and never echo raw URLs or inline passwords in error messages.
+    let invalid_patch_payloads = [
+        json!({ "proxy": { "url": "http://127.0.0.1:8080\r\n" } }),
+        json!({ "proxy": { "url": "\nhttp://127.0.0.1:8080" } }),
+        json!({ "proxy": { "url": "\thttp://127.0.0.1:8080\t" } }),
+        json!({ "proxy": { "url": "http://alice:TopSecret99@127.0.0.1:8080\r\n" } }),
+        json!({ "proxy": { "url": "http://127.0.0.1:8080\0" } }),
+        json!({ "proxy": { "url": "\r\n" } }),
+        json!({ "proxy": { "username": "alice\r\n" } }),
+        json!({ "proxy": { "username": "\nalice" } }),
+        json!({ "proxy": { "username": "\talice\t" } }),
+        json!({ "proxy": { "username": "alice\0" } }),
+        json!({ "proxy": { "username": "\t" } }),
+        json!({ "proxy": { "ca_cert_path": "/etc/ssl/ca.pem\r\n" } }),
+        json!({ "proxy": { "ca_cert_path": "\n/etc/ssl/ca.pem" } }),
+        json!({ "proxy": { "ca_cert_path": "\t/etc/ssl/ca.pem\t" } }),
+        json!({ "proxy": { "ca_cert_path": "/etc/ssl/ca.pem\0" } }),
+        json!({ "proxy": { "ca_cert_path": "\n" } }),
+    ];
+
+    for payload in invalid_patch_payloads {
+        let req = Request::builder()
+            .method(Method::PATCH)
+            .uri("/api/settings")
+            .header(HOST, "127.0.0.1:4242")
+            .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(CSRF_HEADER_NAME, TEST_TOKEN)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .expect("invalid control-char patch req");
+        let resp = app.clone().oneshot(req).await.expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for PATCH /api/settings payload {payload}"
+        );
+        let body_bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        assert!(
+            !body_str.contains("TopSecret99") && !body_str.contains("127.0.0.1:8080"),
+            "error response must never echo raw URL or inline password: {body_str}"
+        );
+        let err_json: Value = serde_json::from_slice(&body_bytes).expect("json error");
+        assert_eq!(err_json["error"]["code"], "invalid_input");
+    }
+
+    // 2. POST /api/settings/proxy/test must reject leading/trailing control characters on
+    //    url, username, and ca_cert_path BEFORE trimming, and must reject empty/whitespace-only
+    //    username strings ("", "   ") with 400 invalid_input.
+    let invalid_test_payloads = [
+        json!({ "url": "http://127.0.0.1:8080\r\n" }),
+        json!({ "url": "\r\nhttp://127.0.0.1:8080" }),
+        json!({ "url": "\thttp://127.0.0.1:8080" }),
+        json!({ "url": "http://alice:TopSecret99@127.0.0.1:8080\r\n" }),
+        json!({ "url": "http://127.0.0.1:8080\0" }),
+        json!({ "username": "alice\r\n" }),
+        json!({ "username": "\r\nalice" }),
+        json!({ "username": "\talice" }),
+        json!({ "username": "alice\0" }),
+        json!({ "username": "\t" }),
+        json!({ "ca_cert_path": "/etc/ssl/ca.pem\r\n" }),
+        json!({ "ca_cert_path": "\r\n/etc/ssl/ca.pem" }),
+        json!({ "ca_cert_path": "\t/etc/ssl/ca.pem" }),
+        json!({ "ca_cert_path": "/etc/ssl/ca.pem\0" }),
+        json!({ "ca_cert_path": "\r\n" }),
+        json!({ "username": "" }),
+        json!({ "username": "   " }),
+    ];
+
+    for payload in invalid_test_payloads {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/settings/proxy/test")
+            .header(HOST, "127.0.0.1:4242")
+            .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(CSRF_HEADER_NAME, TEST_TOKEN)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .expect("invalid proxy test req");
+        let resp = app.clone().oneshot(req).await.expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for POST /api/settings/proxy/test payload {payload}"
+        );
+        let body_bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        assert!(
+            !body_str.contains("TopSecret99") && !body_str.contains("127.0.0.1:8080"),
+            "error response must never echo raw URL or inline password: {body_str}"
+        );
+        let err_json: Value = serde_json::from_slice(&body_bytes).expect("json error");
+        assert_eq!(err_json["error"]["code"], "invalid_input");
+    }
+
+    // 3. `{"username": null}` and omitted `username` remain valid in POST /api/settings/proxy/test.
+    let null_username_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/settings/proxy/test")
+        .header(HOST, "127.0.0.1:4242")
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(CSRF_HEADER_NAME, TEST_TOKEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"username":null}"#))
+        .expect("null username req");
+    let null_username_resp = app.clone().oneshot(null_username_req).await.expect("resp");
+    assert_eq!(null_username_resp.status(), StatusCode::OK);
+    let recorded = cp
+        .recorded
+        .lock()
+        .expect("lock")
+        .last_proxy_test_request
+        .clone()
+        .expect("recorded request");
+    assert_eq!(recorded.username, None);
+    assert!(recorded.use_saved_password);
 }

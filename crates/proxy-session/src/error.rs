@@ -90,9 +90,10 @@ impl ProxySessionError {
                 | IpcErrorCode::SessionLocked => JsonRpcError::new(AUTH_REQUIRED, message.clone()),
                 IpcErrorCode::NotFound => JsonRpcError::new(RESOURCE_NOT_FOUND, message.clone()),
                 IpcErrorCode::InvalidRequest => JsonRpcError::new(INVALID_PARAMS, message.clone()),
-                IpcErrorCode::Unauthorized | IpcErrorCode::Conflict | IpcErrorCode::Internal => {
-                    JsonRpcError::new(INTERNAL_ERROR, message.clone())
-                }
+                IpcErrorCode::Unauthorized
+                | IpcErrorCode::Forbidden
+                | IpcErrorCode::Conflict
+                | IpcErrorCode::Internal => JsonRpcError::new(INTERNAL_ERROR, message.clone()),
             },
             Self::Codec(AcpCodecError::InvalidFrame(msg)) => {
                 JsonRpcError::new(INVALID_PARAMS, msg.clone())

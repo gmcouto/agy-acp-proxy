@@ -14,8 +14,8 @@ pub use agy_proxy_core::USAGE_SYNC_TEMP_PREFIX;
 use agy_proxy_core::{
     ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_USAGE_MIN_VERSION, AccountId, AccountRecord,
     CooldownRecord, CooldownScope, OAUTH_TOKEN_FILENAME, PoolGroupQuotaSummary, PoolUsageOutput,
-    QuotaBucketSnapshot, QuotaSource, QuotaWindowKind, USAGE_TEMP_PREFIX, UsageBucketOutput,
-    UsageCliOutput, UsageCommandOutput, UsageDataOutput, UsageGroupOutput,
+    ProxyRuntimeConfig, QuotaBucketSnapshot, QuotaSource, QuotaWindowKind, USAGE_TEMP_PREFIX,
+    UsageBucketOutput, UsageCliOutput, UsageCommandOutput, UsageDataOutput, UsageGroupOutput,
     normalize_path_best_effort,
 };
 use agy_proxy_runtime::{
@@ -390,8 +390,9 @@ fn usage_cli_dir(account_home: &Path) -> PathBuf {
 }
 
 /// Runs `<agy_bin> usage --json` in an isolated `usage-home` and isolated temp directory,
-/// enforcing version checks, pre-spawn token checks, bounded stdout/stderr caps, and process-tree
-/// cleanup on timeout.
+/// enforcing version checks, pre-spawn token checks, proxy environment configuration, bounded
+/// stdout/stderr caps, and process-tree cleanup on timeout.
+#[allow(clippy::too_many_arguments)]
 pub async fn probe_account_usage(
     agy_bin: &Path,
     agy_version: Option<&str>,
@@ -399,6 +400,7 @@ pub async fn probe_account_usage(
     account_home: &Path,
     tmp_root: &Path,
     base_env: &[(String, String)],
+    proxy: Option<&ProxyRuntimeConfig>,
     timeout: Duration,
 ) -> Result<AccountUsageProbeResult, QuotaError> {
     if let Some(raw_ver) = agy_version
@@ -429,6 +431,7 @@ pub async fn probe_account_usage(
             usage_home: token_guard.usage_home(),
             temp_dir: isolated_temp.path(),
         },
+        proxy,
         cfg!(target_os = "linux"),
         cfg!(windows),
         |p| p.exists(),
@@ -1674,6 +1677,7 @@ mod tests {
             &acct_missing,
             &tmp_root,
             &[],
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -1691,6 +1695,7 @@ mod tests {
             &acct_ok,
             &tmp_root,
             &[],
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -1709,6 +1714,7 @@ mod tests {
             &acct_ok,
             &tmp_root,
             &base_env_1516,
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -1731,6 +1737,7 @@ mod tests {
             &acct_ok,
             &tmp_root,
             &base_env_sign_in,
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -1750,6 +1757,7 @@ mod tests {
             &acct_ok,
             &tmp_root,
             &base_env_fail,
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -1768,6 +1776,7 @@ mod tests {
             &acct_ok,
             &tmp_root,
             &base_env_ok,
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -1792,6 +1801,7 @@ mod tests {
             &acct_ok,
             &tmp_root,
             &base_env_ok,
+            None,
             Duration::from_nanos(1),
         )
         .await
@@ -2000,6 +2010,7 @@ mod tests {
             &acct_home,
             &tmp_root,
             &env_stdout,
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -2045,6 +2056,7 @@ mod tests {
             &acct_home,
             &tmp_root,
             &env_stderr,
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -2255,6 +2267,7 @@ mod tests {
             &acct_missing,
             &tmp_root,
             &[],
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -2291,6 +2304,7 @@ mod tests {
             &acct_empty,
             &tmp_root,
             &[],
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -2329,6 +2343,7 @@ mod tests {
             &acct_present,
             &tmp_root,
             &env_sign_in,
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -2368,6 +2383,7 @@ mod tests {
             &acct_present,
             &tmp_root,
             &env_refresh,
+            None,
             Duration::from_secs(10),
         )
         .await
@@ -2382,6 +2398,214 @@ mod tests {
                 .join(OAUTH_TOKEN_FILENAME)
                 .exists(),
             "staged usage token must be removed after sync-back"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_account_usage_injects_active_proxy_env_into_mock_agy_trace() {
+        let mock_agy = resolve_mock_agy_bin().expect("resolve mock-agy");
+        let tmp = TempDir::new().expect("tempdir");
+        let tmp_root = tmp.path().join("tmp");
+        let acct_id = AccountId::from("acct-proxy-usage");
+        let acct_home = tmp.path().join("acct-proxy-usage");
+        write_account_token(&acct_home, "valid-tok");
+
+        let corp_ca = tmp.path().join("corp-ca.pem");
+        fs::write(
+            &corp_ca,
+            "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write ca");
+
+        let trace_enabled = tmp.path().join("trace-enabled.ndjson");
+        let base_env_enabled = vec![
+            (
+                "MOCK_AGY_SCENARIO".to_owned(),
+                r#"{"version":"1.5.22"}"#.to_owned(),
+            ),
+            (
+                "MOCK_AGY_TRACE_FILE".to_owned(),
+                trace_enabled.to_string_lossy().into_owned(),
+            ),
+            ("Http_Proxy".to_owned(), "http://stale:1111".to_owned()),
+            ("no_proxy".to_owned(), "stale.local".to_owned()),
+        ];
+
+        let active_proxy = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some("socks5h://PROXY.CORP:1080".to_owned()),
+            username: Some("alice".to_owned()),
+            password: Some("p@ss:word".to_owned()),
+            no_proxy: vec![".internal.corp".to_owned(), "[::1]".to_owned()],
+            ca_cert_path: Some(corp_ca.clone()),
+        };
+
+        let ok = probe_account_usage(
+            &mock_agy,
+            Some("1.5.22"),
+            &acct_id,
+            &acct_home,
+            &tmp_root,
+            &base_env_enabled,
+            Some(&active_proxy),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("usage probe with active proxy should succeed");
+        assert!(!ok.buckets.is_empty());
+
+        let trace_raw = fs::read_to_string(&trace_enabled).expect("read enabled trace");
+        let spawn_entry: serde_json::Value = trace_raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|v| v.get("event").and_then(|e| e.as_str()) == Some("spawn"))
+            .expect("spawn trace entry");
+        assert_eq!(
+            spawn_entry.get("mode").and_then(|m| m.as_str()),
+            Some("usage")
+        );
+
+        let proxy_env = spawn_entry
+            .get("proxy_env")
+            .and_then(|v| v.as_object())
+            .expect("proxy_env object");
+        let expected_url = "socks5://alice:p%40ss%3Aword@proxy.corp:1080";
+        let expected_no_proxy = "localhost,127.0.0.1,::1,.internal.corp";
+        let expected_ca = dunce::simplified(
+            &normalize_path_best_effort(&corp_ca).unwrap_or_else(|_| corp_ca.clone()),
+        )
+        .to_string_lossy()
+        .into_owned();
+
+        assert_eq!(
+            proxy_env.get("HTTP_PROXY").and_then(|v| v.as_str()),
+            Some(expected_url)
+        );
+        assert_eq!(
+            proxy_env.get("HTTPS_PROXY").and_then(|v| v.as_str()),
+            Some(expected_url)
+        );
+        assert_eq!(
+            proxy_env.get("ALL_PROXY").and_then(|v| v.as_str()),
+            Some(expected_url)
+        );
+        assert_eq!(
+            proxy_env.get("NO_PROXY").and_then(|v| v.as_str()),
+            Some(expected_no_proxy)
+        );
+        assert_eq!(
+            proxy_env.get("AGY_CA_CERT").and_then(|v| v.as_str()),
+            Some(expected_ca.as_str())
+        );
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                proxy_env.get("http_proxy").and_then(|v| v.as_str()),
+                Some(expected_url)
+            );
+            assert_eq!(
+                proxy_env.get("https_proxy").and_then(|v| v.as_str()),
+                Some(expected_url)
+            );
+            assert_eq!(
+                proxy_env.get("all_proxy").and_then(|v| v.as_str()),
+                Some(expected_url)
+            );
+            assert_eq!(
+                proxy_env.get("no_proxy").and_then(|v| v.as_str()),
+                Some(expected_no_proxy)
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            assert!(
+                proxy_env
+                    .get("http_proxy")
+                    .is_some_and(serde_json::Value::is_null),
+                "Windows usage env must not inject lowercase http_proxy"
+            );
+            assert!(
+                proxy_env
+                    .get("https_proxy")
+                    .is_some_and(serde_json::Value::is_null),
+                "Windows usage env must not inject lowercase https_proxy"
+            );
+            assert!(
+                proxy_env
+                    .get("all_proxy")
+                    .is_some_and(serde_json::Value::is_null),
+                "Windows usage env must not inject lowercase all_proxy"
+            );
+            assert!(
+                proxy_env
+                    .get("no_proxy")
+                    .is_some_and(serde_json::Value::is_null),
+                "Windows usage env must not inject lowercase no_proxy"
+            );
+        }
+
+        // Disabled proxy config must NOT inject configured URL and preserves ambient env.
+        let trace_disabled = tmp.path().join("trace-disabled.ndjson");
+        let base_env_disabled = vec![
+            (
+                "MOCK_AGY_SCENARIO".to_owned(),
+                r#"{"version":"1.5.22"}"#.to_owned(),
+            ),
+            (
+                "MOCK_AGY_TRACE_FILE".to_owned(),
+                trace_disabled.to_string_lossy().into_owned(),
+            ),
+            ("HTTP_PROXY".to_owned(), "http://ambient:8080".to_owned()),
+        ];
+        let disabled_proxy = ProxyRuntimeConfig {
+            enabled: false,
+            url: Some("http://ignored:9999".to_owned()),
+            username: Some("bob".to_owned()),
+            password: Some("secret".to_owned()),
+            no_proxy: vec![".ignored.local".to_owned()],
+            ca_cert_path: Some(corp_ca),
+        };
+        let ok_disabled = probe_account_usage(
+            &mock_agy,
+            Some("1.5.22"),
+            &acct_id,
+            &acct_home,
+            &tmp_root,
+            &base_env_disabled,
+            Some(&disabled_proxy),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("usage probe with disabled proxy should succeed");
+        assert!(!ok_disabled.buckets.is_empty());
+
+        let disabled_raw = fs::read_to_string(&trace_disabled).expect("read disabled trace");
+        let disabled_spawn: serde_json::Value = disabled_raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|v| v.get("event").and_then(|e| e.as_str()) == Some("spawn"))
+            .expect("disabled spawn trace entry");
+        let disabled_proxy_env = disabled_spawn
+            .get("proxy_env")
+            .and_then(|v| v.as_object())
+            .expect("disabled proxy_env object");
+        assert_eq!(
+            disabled_proxy_env
+                .get("HTTP_PROXY")
+                .and_then(|v| v.as_str()),
+            Some("http://ambient:8080")
+        );
+        assert!(
+            disabled_proxy_env
+                .get("ALL_PROXY")
+                .is_some_and(serde_json::Value::is_null)
+        );
+        assert!(
+            disabled_proxy_env
+                .get("AGY_CA_CERT")
+                .is_some_and(serde_json::Value::is_null)
         );
     }
 }

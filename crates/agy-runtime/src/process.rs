@@ -49,7 +49,9 @@ impl TokioCommandWrapper for WindowsNoWindowCreationFlags {
 }
 
 /// Configuration for spawning a supervised upstream `agy` child process.
-#[derive(Debug)]
+///
+/// Custom `Debug` redacts proxy credentials in `env` (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+/// case-insensitively) so secrets never leak into logs or panic output.
 pub struct SpawnProcessConfig<'a> {
     /// Path to the verified upstream `agy` / `antigravity` binary.
     pub executable: &'a Path,
@@ -67,6 +69,44 @@ pub struct SpawnProcessConfig<'a> {
     pub stdout: Stdio,
     /// Standard error mode.
     pub stderr: Stdio,
+}
+
+fn is_sensitive_proxy_env_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("HTTP_PROXY")
+        || key.eq_ignore_ascii_case("HTTPS_PROXY")
+        || key.eq_ignore_ascii_case("ALL_PROXY")
+}
+
+struct RedactedEnvMapDebug<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedEnvMapDebug<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (key, value) in self.0 {
+            if is_sensitive_proxy_env_key(key) {
+                let redacted = agy_proxy_core::redact_proxy_url_for_display(value);
+                map.entry(key, &redacted);
+            } else {
+                map.entry(key, value);
+            }
+        }
+        map.finish()
+    }
+}
+
+impl std::fmt::Debug for SpawnProcessConfig<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpawnProcessConfig")
+            .field("executable", &self.executable)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env", &RedactedEnvMapDebug(&self.env))
+            .field("isolated_temp", &self.isolated_temp)
+            .field("stdin", &self.stdin)
+            .field("stdout", &self.stdout)
+            .field("stderr", &self.stderr)
+            .finish()
+    }
 }
 
 /// Supervised upstream child process bound to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
@@ -503,6 +543,7 @@ mod tests {
                 gemini_home: &work_dir,
                 temp_dir: &iso_path,
             },
+            None,
         );
 
         #[cfg(windows)]
@@ -580,6 +621,7 @@ mod tests {
                 gemini_home: root.path(),
                 temp_dir: &iso_path,
             },
+            None,
         );
 
         #[cfg(windows)]
@@ -648,6 +690,7 @@ mod tests {
             EnvMode::VersionProbe {
                 temp_dir: &iso_path,
             },
+            None,
         );
 
         #[cfg(windows)]
@@ -696,6 +739,7 @@ mod tests {
                 gemini_home: root.path(),
                 temp_dir: &iso_path,
             },
+            None,
         );
 
         #[cfg(windows)]
@@ -777,6 +821,7 @@ mod tests {
                 gemini_home: root.path(),
                 temp_dir: &iso_path,
             },
+            None,
         );
 
         #[cfg(windows)]
@@ -817,5 +862,52 @@ mod tests {
             old_entries.is_empty(),
             "expected zero .old-* entries in tmp_root, got {old_entries:?}"
         );
+    }
+
+    #[test]
+    fn spawn_process_config_debug_redacts_proxy_credentials() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let tmp_root = root.path().join("tmp");
+        let iso =
+            IsolatedTempDir::create_with_policy(&tmp_root, RetryPolicy::fast_for_tests()).unwrap();
+
+        let secret_http = "super-secret-http-pass-111";
+        let secret_https = "super-secret-https-pass-222";
+        let secret_socks = "super-secret-socks-pass-333";
+        let mut env = BTreeMap::new();
+        env.insert(
+            "HTTP_PROXY".to_owned(),
+            format!("http://alice:{secret_http}@proxy.corp:8080"),
+        );
+        env.insert(
+            "https_proxy".to_owned(),
+            format!("https://bob:{secret_https}@proxy.corp:8443"),
+        );
+        env.insert(
+            "All_Proxy".to_owned(),
+            format!("socks5://carol:{secret_socks}@proxy.corp:1080"),
+        );
+        env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1,::1".to_owned());
+        env.insert("PATH".to_owned(), "/usr/bin".to_owned());
+
+        let cfg = SpawnProcessConfig {
+            executable: Path::new("agy"),
+            args: vec![OsString::from("acp")],
+            cwd: root.path(),
+            env,
+            isolated_temp: iso,
+            stdin: Stdio::piped(),
+            stdout: Stdio::piped(),
+            stderr: Stdio::piped(),
+        };
+
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains(secret_http));
+        assert!(!rendered.contains(secret_https));
+        assert!(!rendered.contains(secret_socks));
+        assert!(rendered.contains("http://[REDACTED]@proxy.corp:8080"));
+        assert!(rendered.contains("https://[REDACTED]@proxy.corp:8443"));
+        assert!(rendered.contains("socks5://[REDACTED]@proxy.corp:1080"));
+        assert!(rendered.contains("localhost,127.0.0.1,::1"));
     }
 }

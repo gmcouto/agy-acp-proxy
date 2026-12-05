@@ -259,13 +259,116 @@ pub enum ConfigCommand {
     Set {
         /// Setting key (`shared-dir`, `t3-profile`, `agy-bin`, `probe-concurrency`,
         /// `max-concurrent-sessions`, `proactive-switch-threshold`, `idle-evict-secs`,
-        /// `max-failovers`, `hot-tier-size`, `web-ui-host`, `web-ui-port`, `custom-models`).
+        /// `max-failovers`, `hot-tier-size`, `web-ui-host`, `web-ui-port`, `custom-models`,
+        /// `proxy-enabled`, `proxy-url`, `proxy-username`, `proxy-password`, `proxy-no-proxy`,
+        /// `proxy-ca-cert`).
         key: String,
 
         /// Setting value.
+        #[arg(allow_hyphen_values = true)]
         value: String,
 
         /// Emit updated settings as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage application-wide network proxy settings for all `agy` instances.
+    Proxy(ConfigProxyArgs),
+}
+
+/// Arguments accepted by `agy-acp-proxy config proxy <action>`.
+#[derive(Debug, Args)]
+pub struct ConfigProxyArgs {
+    /// Proxy configuration action.
+    #[command(subcommand)]
+    pub command: ConfigProxyCommand,
+}
+
+/// Actions under `agy-acp-proxy config proxy`.
+#[derive(Debug, Subcommand)]
+pub enum ConfigProxyCommand {
+    /// Print current redacted application-wide proxy settings (offline-safe).
+    Show {
+        /// Emit redacted `ProxySettings` JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set and enable (by default) the application-wide proxy endpoint.
+    Set {
+        /// Proxy URL (`http://host:port`, `https://host:port`, or `socks5://host:port`;
+        /// `socks5h://` is normalized to `socks5://`).
+        url: String,
+
+        /// Enable the proxy (default behavior; accepted as an explicit synonym).
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+
+        /// Save the proxy configuration in disabled state.
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+
+        /// Optional proxy authentication username.
+        #[arg(long)]
+        username: Option<String>,
+
+        /// Read proxy authentication password from stdin.
+        #[arg(long = "password-stdin")]
+        password_stdin: bool,
+
+        /// Clear saved proxy authentication username and password.
+        #[arg(long = "clear-auth", conflicts_with_all = ["username", "password_stdin"])]
+        clear_auth: bool,
+
+        /// Comma-separated additional `NO_PROXY` bypass entries (`.example.com,10.0.0.0/8`),
+        /// or `none` to clear user extras.
+        #[arg(long = "no-proxy")]
+        no_proxy: Option<String>,
+
+        /// Path to custom PEM CA certificate bundle (`AGY_CA_CERT`), or `none` to clear.
+        #[arg(long = "ca-cert")]
+        ca_cert: Option<String>,
+
+        /// Emit updated redacted `ProxySettings` as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable the configured application-wide proxy.
+    Enable {
+        /// Emit updated redacted `ProxySettings` as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable the application-wide proxy without clearing saved settings.
+    Disable {
+        /// Emit updated redacted `ProxySettings` as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable and clear all saved application-wide proxy settings and credentials.
+    Clear {
+        /// Emit updated redacted `ProxySettings` as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Test connectivity against the saved proxy or an unsaved draft configuration.
+    Test {
+        /// Optional draft proxy URL override.
+        #[arg(long)]
+        url: Option<String>,
+
+        /// Optional draft proxy username override.
+        #[arg(long)]
+        username: Option<String>,
+
+        /// Read draft proxy password from stdin.
+        #[arg(long = "password-stdin")]
+        password_stdin: bool,
+
+        /// Optional draft custom PEM CA certificate path (`AGY_CA_CERT`).
+        #[arg(long = "ca-cert")]
+        ca_cert: Option<String>,
+
+        /// Emit `ProxyTestResult` as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -579,6 +682,57 @@ mod tests {
             vec!["agy-acp-proxy", "config", "set", "probe-concurrency", "2"],
             vec![
                 "agy-acp-proxy",
+                "config",
+                "set",
+                "proxy-password",
+                "-leading-hyphen-secret",
+                "--json",
+            ],
+            vec!["agy-acp-proxy", "config", "proxy", "show", "--json"],
+            vec![
+                "agy-acp-proxy",
+                "config",
+                "proxy",
+                "set",
+                "socks5://127.0.0.1:1080",
+                "--enable",
+                "--username",
+                "alice",
+                "--password-stdin",
+                "--no-proxy",
+                ".internal.corp,10.0.0.0/8",
+                "--ca-cert",
+                "/etc/ssl/corp.pem",
+                "--json",
+            ],
+            vec![
+                "agy-acp-proxy",
+                "config",
+                "proxy",
+                "set",
+                "http://127.0.0.1:8080",
+                "--disable",
+                "--clear-auth",
+            ],
+            vec!["agy-acp-proxy", "config", "proxy", "enable", "--json"],
+            vec!["agy-acp-proxy", "config", "proxy", "disable", "--json"],
+            vec!["agy-acp-proxy", "config", "proxy", "clear", "--json"],
+            vec![
+                "agy-acp-proxy",
+                "config",
+                "proxy",
+                "test",
+                "--url",
+                "http://127.0.0.1:8080",
+                "--username",
+                "alice",
+                "--password-stdin",
+                "--ca-cert",
+                "/etc/ssl/corp.pem",
+                "--json",
+            ],
+            vec![
+                "agy-acp-proxy",
                 "install-shim",
                 "--t3-profile",
                 "auto",
@@ -589,6 +743,43 @@ mod tests {
             assert!(
                 Cli::try_parse_from(&args).is_ok(),
                 "expected CLI parse success for {args:?}"
+            );
+        }
+
+        // Verify clap conflicts on `config proxy set`.
+        for conflicting in [
+            vec![
+                "agy-acp-proxy",
+                "config",
+                "proxy",
+                "set",
+                "http://127.0.0.1:8080",
+                "--enable",
+                "--disable",
+            ],
+            vec![
+                "agy-acp-proxy",
+                "config",
+                "proxy",
+                "set",
+                "http://127.0.0.1:8080",
+                "--clear-auth",
+                "--username",
+                "alice",
+            ],
+            vec![
+                "agy-acp-proxy",
+                "config",
+                "proxy",
+                "set",
+                "http://127.0.0.1:8080",
+                "--clear-auth",
+                "--password-stdin",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&conflicting).is_err(),
+                "expected CLI conflict rejection for {conflicting:?}"
             );
         }
     }

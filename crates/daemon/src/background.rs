@@ -132,6 +132,7 @@ async fn probe_initialize_response(
     state: &DaemonState,
     discovered: &DiscoveredAgyBinary,
 ) -> DaemonResult<Value> {
+    let runtime_proxy = state.storage.get_proxy_runtime_config().await?;
     let tmp_base = tmp_root(&state.data_dir);
     let probe_home = IsolatedTempDir::create(&tmp_base)?;
     prepare_probe_home(probe_home.path())?;
@@ -143,6 +144,7 @@ async fn probe_initialize_response(
             gemini_home: probe_home.path(),
             temp_dir: proc_temp.path(),
         },
+        Some(&runtime_proxy),
         cfg!(target_os = "linux"),
         cfg!(windows),
         |p| p.exists(),
@@ -254,6 +256,7 @@ pub async fn refresh_models_for_account(
         )));
     }
 
+    let runtime_proxy = state.storage.get_proxy_runtime_config().await?;
     let tmp_base = tmp_root(&state.data_dir);
     let proc_temp = IsolatedTempDir::create(&tmp_base)?;
     let env = build_spawn_env_for_platform(
@@ -262,6 +265,7 @@ pub async fn refresh_models_for_account(
             gemini_home: &account.gemini_home,
             temp_dir: proc_temp.path(),
         },
+        Some(&runtime_proxy),
         cfg!(target_os = "linux"),
         cfg!(windows),
         |p| p.exists(),
@@ -771,6 +775,7 @@ pub async fn test_account_prompt(
         )));
     }
 
+    let runtime_proxy = state.storage.get_proxy_runtime_config().await?;
     let tmp_base = tmp_root(&state.data_dir);
     let proc_temp = IsolatedTempDir::create(&tmp_base)?;
     let raw_cwd = proc_temp.path().join("test-cwd");
@@ -787,6 +792,7 @@ pub async fn test_account_prompt(
             gemini_home: &account.gemini_home,
             temp_dir: proc_temp.path(),
         },
+        Some(&runtime_proxy),
         cfg!(target_os = "linux"),
         cfg!(windows),
         |p| p.exists(),
@@ -1771,6 +1777,7 @@ pub async fn get_pool_usage(
                         && !probe_token.is_cancelled()
                         && !state.leases.is_draining(&primary.id)
                     {
+                        let runtime_proxy = state.storage.get_proxy_runtime_config().await?;
                         let tmp_base = tmp_root(&state.data_dir);
                         let probe_fut = probe_account_usage(
                             &bin.path,
@@ -1779,6 +1786,7 @@ pub async fn get_pool_usage(
                             &primary.gemini_home,
                             &tmp_base,
                             &state.base_env,
+                            Some(&runtime_proxy),
                             remaining,
                         );
 
@@ -2198,6 +2206,10 @@ async fn execute_probe_batch(
                 return None;
             }
 
+            let runtime_proxy = match state_clone.storage.get_proxy_runtime_config().await {
+                Ok(cfg) => cfg,
+                Err(err) => return Some((account_id, DaemonError::Storage(err))),
+            };
             let tmp_base = tmp_root(&state_clone.data_dir);
             let probe_fut = probe_account_usage(
                 &agy_path,
@@ -2206,6 +2218,7 @@ async fn execute_probe_batch(
                 &account_home,
                 &tmp_base,
                 &state_clone.base_env,
+                Some(&runtime_proxy),
                 DEFAULT_USAGE_PROBE_TIMEOUT,
             );
 
@@ -2658,6 +2671,14 @@ async fn probe_account_tier_via_acp_held_permit(
         return None;
     }
 
+    let Ok(runtime_proxy) = state.storage.get_proxy_runtime_config().await else {
+        tracing::warn!(
+            account_id = %account.id,
+            "skipping ACP tier probe because proxy runtime config could not be loaded"
+        );
+        return None;
+    };
+
     let tmp_base = tmp_root(&state.data_dir);
     let Ok(proc_temp) = IsolatedTempDir::create(&tmp_base) else {
         return None;
@@ -2680,6 +2701,7 @@ async fn probe_account_tier_via_acp_held_permit(
             gemini_home: &account.gemini_home,
             temp_dir: proc_temp.path(),
         },
+        Some(&runtime_proxy),
         cfg!(target_os = "linux"),
         cfg!(windows),
         |p| p.exists(),

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use agy_proxy_core::{
     AccountId, AccountPatch, AccountRecord, AuthStatus, CachedBinaryKey, CooldownRecord,
     CooldownScope, DaemonSettings, DaemonSettingsPatch, FailoverEventRecord, ModelEntitlement,
-    ModelGroupOverride, PersistedSessionState, QuotaBucketSnapshot, QuotaWindowKind, SwitchReason,
+    ModelGroupOverride, PersistedSessionState, ProxyRuntimeConfig, QuotaBucketSnapshot,
+    QuotaWindowKind, SwitchReason,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
@@ -14,9 +15,11 @@ use serde_json::{Map, Value};
 use rusqlite::{Connection, Row, TransactionBehavior, params};
 
 use crate::codec::{
-    SETTING_CACHED_INITIALIZE_JSON, SETTING_CACHED_INITIALIZE_KEY, apply_patch_to_settings,
-    auth_status_to_db, cooldown_reason_from_db, cooldown_reason_to_db, decode_model_options,
-    encode_model_options, format_opt_utc, format_utc, hydrate_daemon_settings,
+    SETTING_CACHED_INITIALIZE_JSON, SETTING_CACHED_INITIALIZE_KEY, SETTING_PROXY_CA_CERT_PATH,
+    SETTING_PROXY_ENABLED, SETTING_PROXY_NO_PROXY, SETTING_PROXY_PASSWORD, SETTING_PROXY_URL,
+    SETTING_PROXY_USERNAME, apply_patch_to_settings, auth_status_to_db, cooldown_reason_from_db,
+    cooldown_reason_to_db, decode_model_options, encode_model_options, format_opt_utc, format_utc,
+    hydrate_daemon_settings, hydrate_proxy_runtime_config, merge_proxy_settings_patch,
     normalize_cached_binary_key, normalize_daemon_settings, parse_opt_utc, parse_utc,
     path_to_db_string, quota_source_from_db, quota_source_to_db, serialize_daemon_settings_entries,
     switch_reason_from_db, switch_reason_to_db,
@@ -1083,7 +1086,32 @@ fn read_all_settings_rows(conn: &Connection) -> StorageResult<Vec<(String, Strin
 
 pub(crate) fn get_settings(conn: &Connection, data_dir: &Path) -> StorageResult<DaemonSettings> {
     let rows = read_all_settings_rows(conn)?;
-    hydrate_daemon_settings(data_dir, rows)
+    hydrate_daemon_settings(data_dir, &rows)
+}
+
+pub(crate) fn get_proxy_runtime_config(conn: &Connection) -> StorageResult<ProxyRuntimeConfig> {
+    let mut stmt = conn.prepare(
+        "SELECT key, value_json FROM daemon_settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut rows = stmt.query(params![
+        SETTING_PROXY_ENABLED,
+        SETTING_PROXY_URL,
+        SETTING_PROXY_USERNAME,
+        SETTING_PROXY_PASSWORD,
+        SETTING_PROXY_NO_PROXY,
+        SETTING_PROXY_CA_CERT_PATH,
+    ])?;
+    let mut pairs = Vec::new();
+    while let Some(row) = rows.next()? {
+        pairs.push((row.get(0)?, row.get(1)?));
+    }
+    let cfg = hydrate_proxy_runtime_config(&pairs)?;
+    if cfg.is_active() && cfg.parse_endpoint().is_err() {
+        return Err(StorageError::InvalidInput(
+            "stored proxy_url is invalid".to_owned(),
+        ));
+    }
+    Ok(cfg)
 }
 
 fn write_daemon_settings_tx(
@@ -1110,6 +1138,15 @@ pub(crate) fn save_settings(conn: &mut Connection, settings: DaemonSettings) -> 
     let normalized = normalize_daemon_settings(settings)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     write_daemon_settings_tx(&tx, &normalized)?;
+    if !normalized.proxy.has_password
+        || normalized.proxy.url.is_none()
+        || normalized.proxy.username.is_none()
+    {
+        tx.execute(
+            "DELETE FROM daemon_settings WHERE key = ?1",
+            [SETTING_PROXY_PASSWORD],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -1117,13 +1154,43 @@ pub(crate) fn save_settings(conn: &mut Connection, settings: DaemonSettings) -> 
 pub(crate) fn apply_settings_patch(
     conn: &mut Connection,
     data_dir: &Path,
-    patch: DaemonSettingsPatch,
+    mut patch: DaemonSettingsPatch,
 ) -> StorageResult<DaemonSettings> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut settings = get_settings(&tx, data_dir)?;
+    let rows = read_all_settings_rows(&tx)?;
+    let mut settings = hydrate_daemon_settings(data_dir, &rows)?;
+    let proxy_patch = patch.proxy.take();
     apply_patch_to_settings(&mut settings, patch)?;
+
+    let updated_password: Option<Option<String>> = if let Some(proxy_patch) = proxy_patch {
+        let existing_proxy = hydrate_proxy_runtime_config(&rows)?;
+        let effective_proxy = merge_proxy_settings_patch(existing_proxy, proxy_patch)?;
+        settings.proxy = effective_proxy.to_redacted_settings();
+        Some(effective_proxy.password)
+    } else {
+        None
+    };
+
     let normalized = normalize_daemon_settings(settings)?;
     write_daemon_settings_tx(&tx, &normalized)?;
+
+    if let Some(password) = updated_password {
+        if let Some(secret) = password.as_deref() {
+            let encoded = serde_json::to_string(secret)?;
+            tx.execute(
+                "INSERT INTO daemon_settings (key, value_json)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                params![SETTING_PROXY_PASSWORD, encoded],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM daemon_settings WHERE key = ?1",
+                [SETTING_PROXY_PASSWORD],
+            )?;
+        }
+    }
+
     tx.commit()?;
     Ok(normalized)
 }

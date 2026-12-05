@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agy_proxy_acp_protocol::{AcpReader, AcpWriter, JsonRpcId, JsonRpcMessage, JsonRpcRequest};
@@ -10,9 +10,9 @@ use agy_proxy_core::test_support::resolve_mock_agy_bin;
 use agy_proxy_core::{
     AccountId, AccountRecord, AuthStatus, CooldownReason, CooldownRecord, DaemonDiscoveryInfo,
     DaemonSettings, DaemonSettingsPatch, IPC_PROTOCOL_VERSION, IpcClientRole, IpcErrorCode,
-    IpcPushEvent, IpcRequest, IpcResponse, ModelEntitlement, PROXY_BINARY_VERSION, RoutingError,
-    TurnOutcomeClassification, account_home_dir, data_dir_hash, default_shared_root,
-    normalize_path_best_effort,
+    IpcPushEvent, IpcRequest, IpcResponse, ModelEntitlement, PROXY_BINARY_VERSION,
+    ProxyRuntimeConfig, ProxySettingsPatch, RoutingError, TurnOutcomeClassification,
+    account_home_dir, data_dir_hash, default_shared_root, normalize_path_best_effort,
 };
 use agy_proxy_ipc::{
     ConnectionId, DaemonLockGuard, IpcClient, IpcClientConfig, IpcConnectionSender, IpcServer,
@@ -51,7 +51,10 @@ pub struct TestDaemonState {
     pub storage: StorageHandle,
     pub router: DefaultAccountRouter,
     pub web_ui_url: String,
-    pub connections: RwLock<HashMap<ConnectionId, IpcConnectionSender>>,
+    pub connections: RwLock<HashMap<ConnectionId, (IpcClientRole, IpcConnectionSender)>>,
+    pub runtime_proxy: RwLock<ProxyRuntimeConfig>,
+    pub fail_runtime_proxy_config: AtomicBool,
+    pub staged_login_scenario: RwLock<Option<Value>>,
     pub session_locks: RwLock<HashMap<String, (ConnectionId, u32)>>,
     pub upstream_pids: RwLock<HashMap<String, Option<u32>>>,
     pub active_leases: RwLock<HashMap<(ConnectionId, String), AccountId>>,
@@ -123,6 +126,9 @@ impl TestDaemon {
             router: router.clone(),
             web_ui_url: web_ui_url.clone(),
             connections: RwLock::new(HashMap::new()),
+            runtime_proxy: RwLock::new(ProxyRuntimeConfig::default()),
+            fail_runtime_proxy_config: AtomicBool::new(false),
+            staged_login_scenario: RwLock::new(None),
             session_locks: RwLock::new(HashMap::new()),
             upstream_pids: RwLock::new(HashMap::new()),
             active_leases: RwLock::new(HashMap::new()),
@@ -193,11 +199,37 @@ impl TestDaemon {
     }
 
     pub async fn update_settings_patch(&self, patch: DaemonSettingsPatch) {
+        let old_fp = self
+            .storage
+            .get_proxy_runtime_config()
+            .await
+            .expect("read old proxy config")
+            .fingerprint();
         self.storage
             .apply_settings_patch(&self.data_dir, patch)
             .await
             .expect("apply settings patch");
+        let new_proxy = self
+            .storage
+            .get_proxy_runtime_config()
+            .await
+            .expect("read new proxy config");
+        let new_fp = new_proxy.fingerprint();
+        *self.state.runtime_proxy.write().await = new_proxy;
         self.push_catalog_or_settings_updated().await;
+        if old_fp != new_fp {
+            self.push_recycle_upstreams("proxy_settings_changed", new_fp)
+                .await;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn update_proxy_patch(&self, patch: ProxySettingsPatch) {
+        self.update_settings_patch(DaemonSettingsPatch {
+            proxy: Some(patch),
+            ..DaemonSettingsPatch::default()
+        })
+        .await;
     }
 
     pub async fn add_account(
@@ -260,7 +292,14 @@ impl TestDaemon {
     }
 
     pub async fn connect_bridge(&self) -> (DaemonBridge, mpsc::Receiver<IpcPushEvent>) {
-        let cfg = IpcClientConfig::new(IpcClientRole::AcpProxy);
+        self.connect_bridge_with_role(IpcClientRole::AcpProxy).await
+    }
+
+    pub async fn connect_bridge_with_role(
+        &self,
+        role: IpcClientRole,
+    ) -> (DaemonBridge, mpsc::Receiver<IpcPushEvent>) {
+        let cfg = IpcClientConfig::new(role);
         let (client, push_rx) = IpcClient::connect_duplex(&self.discovery, cfg)
             .await
             .expect("connect_duplex");
@@ -281,7 +320,7 @@ impl TestDaemon {
                 .read()
                 .await
                 .values()
-                .cloned()
+                .map(|(_, s)| s.clone())
                 .collect()
         };
         for sender in senders {
@@ -301,12 +340,34 @@ impl TestDaemon {
                 .read()
                 .await
                 .values()
-                .cloned()
+                .map(|(_, s)| s.clone())
                 .collect()
         };
         for sender in senders {
             let _ = sender
                 .send_push(IpcPushEvent::CatalogOrSettingsUpdated)
+                .await;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn push_recycle_upstreams(&self, reason: &str, proxy_fingerprint: String) {
+        let senders: Vec<IpcConnectionSender> = {
+            self.state
+                .connections
+                .read()
+                .await
+                .values()
+                .filter(|(role, _)| *role == IpcClientRole::AcpProxy)
+                .map(|(_, s)| s.clone())
+                .collect()
+        };
+        for sender in senders {
+            let _ = sender
+                .send_push(IpcPushEvent::RecycleUpstreams {
+                    reason: reason.to_owned(),
+                    proxy_fingerprint: proxy_fingerprint.clone(),
+                })
                 .await;
         }
     }
@@ -401,7 +462,7 @@ impl IpcServerHandler for TestDaemonState {
         self.connections
             .write()
             .await
-            .insert(client.conn_id, sender);
+            .insert(client.conn_id, (client.client_role, sender));
     }
 
     async fn on_disconnect(&self, conn_id: ConnectionId) {
@@ -427,6 +488,27 @@ impl IpcServerHandler for TestDaemonState {
                 Ok(settings) => IpcResponse::Settings(settings),
                 Err(err) => err_resp(IpcErrorCode::Internal, err.to_string()),
             },
+            IpcRequest::GetRuntimeProxyConfig => {
+                if client.client_role != IpcClientRole::AcpProxy {
+                    return err_resp(
+                        IpcErrorCode::Forbidden,
+                        "GetRuntimeProxyConfig is restricted to AcpProxy clients".to_owned(),
+                    );
+                }
+                if self.fail_runtime_proxy_config.load(Ordering::Relaxed) {
+                    return err_resp(
+                        IpcErrorCode::Internal,
+                        "simulated runtime proxy config fetch failure".to_owned(),
+                    );
+                }
+                match self.storage.get_proxy_runtime_config().await {
+                    Ok(cfg) => {
+                        *self.runtime_proxy.write().await = cfg.clone();
+                        IpcResponse::RuntimeProxyConfig(cfg)
+                    }
+                    Err(err) => err_resp(IpcErrorCode::Internal, err.to_string()),
+                }
+            }
             IpcRequest::GetCachedInitialize { .. } => {
                 let settings = match self.storage.get_settings(&self.data_dir).await {
                     Ok(s) => s,
@@ -717,6 +799,11 @@ impl IpcServerHandler for TestDaemonState {
                     .join("staged-logins")
                     .join(&staged_id);
                 let _ = fs::create_dir_all(&staged_dir);
+                if let Some(scenario) = self.staged_login_scenario.read().await.as_ref()
+                    && let Ok(bytes) = serde_json::to_vec_pretty(scenario)
+                {
+                    let _ = fs::write(staged_dir.join("mock-scenario.json"), bytes);
+                }
                 let canon = normalize_path_best_effort(&staged_dir).unwrap_or(staged_dir);
                 self.staged_logins.lock().await.insert(
                     staged_id.clone(),

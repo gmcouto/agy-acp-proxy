@@ -19,6 +19,11 @@ use crate::constants::{
     DEFAULT_WEB_UI_PORT, default_max_concurrent_probes,
 };
 use crate::paths::default_shared_root;
+pub use crate::proxy::{
+    ParsedProxyEndpoint, ProxyRuntimeConfig, ProxyScheme, ProxySettings, ProxySettingsPatch,
+    ProxyTestRequest, ProxyTestResult, normalize_no_proxy_entries, redact_proxy_url_for_display,
+    validate_and_normalize_proxy_url, validate_proxy_credentials,
+};
 
 /// Stable identifier for a managed Antigravity account (`<short_id>`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -787,6 +792,9 @@ pub struct DaemonSettings {
     /// Optional custom model slugs preserved across catalog merges.
     #[serde(default)]
     pub custom_models: Vec<String>,
+    /// Redacted application-wide network proxy settings (never contains plaintext password).
+    #[serde(default)]
+    pub proxy: ProxySettings,
 }
 
 impl DaemonSettings {
@@ -807,6 +815,7 @@ impl DaemonSettings {
             cached_initialize_json: None,
             cached_initialize_key: None,
             custom_models: Vec::new(),
+            proxy: ProxySettings::default(),
         }
     }
 }
@@ -839,6 +848,9 @@ pub struct DaemonSettingsPatch {
     pub hot_tier_size: Option<usize>,
     /// Update custom model slugs.
     pub custom_models: Option<Vec<String>>,
+    /// Partial update to application-wide network proxy settings.
+    #[serde(default)]
+    pub proxy: Option<ProxySettingsPatch>,
 }
 
 /// Lifecycle phase of an interactive Web UI / daemon `--login` OAuth flow.
@@ -1107,6 +1119,9 @@ pub struct PoolOverview {
     pub group_summaries: Vec<PoolGroupQuotaSummary>,
     /// Loopback base URL of the embedded Web UI (without `#token=`).
     pub web_ui_url: Option<String>,
+    /// Redacted application-wide network proxy settings.
+    #[serde(default)]
+    pub proxy: ProxySettings,
 }
 
 /// Non-secret events streamed over `GET /api/events` (SSE).

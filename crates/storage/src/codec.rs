@@ -4,9 +4,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use agy_proxy_core::{
-    AuthStatus, CachedBinaryKey, CooldownReason, DaemonSettings, DaemonSettingsPatch, QuotaSource,
-    SwitchReason, ThoughtLevelOption, WebUiBindMode, normalize_path_best_effort,
-    validate_google_https_url,
+    AuthStatus, CachedBinaryKey, CooldownReason, DaemonSettings, DaemonSettingsPatch,
+    ParsedProxyEndpoint, ProxyRuntimeConfig, ProxySettingsPatch, QuotaSource, SwitchReason,
+    ThoughtLevelOption, WebUiBindMode, normalize_no_proxy_entries, normalize_path_best_effort,
+    redact_proxy_url_for_display, validate_and_normalize_proxy_url, validate_google_https_url,
+    validate_proxy_credentials,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,12 @@ pub(crate) const SETTING_HOT_TIER_SIZE: &str = "hot_tier_size";
 pub(crate) const SETTING_CACHED_INITIALIZE_JSON: &str = "cached_initialize_json";
 pub(crate) const SETTING_CACHED_INITIALIZE_KEY: &str = "cached_initialize_key";
 pub(crate) const SETTING_CUSTOM_MODELS: &str = "custom_models";
+pub(crate) const SETTING_PROXY_ENABLED: &str = "proxy_enabled";
+pub(crate) const SETTING_PROXY_URL: &str = "proxy_url";
+pub(crate) const SETTING_PROXY_USERNAME: &str = "proxy_username";
+pub(crate) const SETTING_PROXY_PASSWORD: &str = "proxy_password";
+pub(crate) const SETTING_PROXY_NO_PROXY: &str = "proxy_no_proxy";
+pub(crate) const SETTING_PROXY_CA_CERT_PATH: &str = "proxy_ca_cert_path";
 const SETTING_LEGACY_BLOB: &str = "daemon_settings";
 
 /// Fixed-width UTC RFC3339 format so SQLite lexical comparisons match chronological order
@@ -204,6 +212,21 @@ pub(crate) fn validate_proactive_switch_threshold(value: f64) -> StorageResult<(
     Ok(())
 }
 
+pub(crate) fn normalize_ca_cert_path(path: &Path) -> StorageResult<PathBuf> {
+    let raw = path.to_string_lossy();
+    if raw.chars().any(char::is_control) {
+        return Err(StorageError::InvalidInput(
+            "proxy.ca_cert_path must not contain control characters".to_owned(),
+        ));
+    }
+    if raw.trim().is_empty() {
+        return Err(StorageError::InvalidInput(
+            "proxy.ca_cert_path cannot be empty".to_owned(),
+        ));
+    }
+    normalize_path(path)
+}
+
 pub(crate) fn normalize_daemon_settings(
     mut settings: DaemonSettings,
 ) -> StorageResult<DaemonSettings> {
@@ -225,6 +248,46 @@ pub(crate) fn normalize_daemon_settings(
     if let Some(key) = settings.cached_initialize_key.as_mut() {
         key.path = normalize_path(&key.path)?;
     }
+
+    let proxy_scheme = match settings.proxy.url.as_deref() {
+        Some(raw) => {
+            let parsed =
+                validate_and_normalize_proxy_url(raw).map_err(StorageError::InvalidInput)?;
+            if parsed.extracted_username.is_some() || parsed.extracted_password.is_some() {
+                return Err(StorageError::InvalidInput(
+                    "proxy.url must not contain inline credentials in DaemonSettings".to_owned(),
+                ));
+            }
+            settings.proxy.url = Some(parsed.canonical_url);
+            Some(parsed.scheme)
+        }
+        None => None,
+    };
+    if settings.proxy.enabled && settings.proxy.url.is_none() {
+        return Err(StorageError::InvalidInput(
+            "proxy.url must be set before enabling the proxy".to_owned(),
+        ));
+    }
+    if settings.proxy.url.is_none() || settings.proxy.username.is_none() {
+        settings.proxy.has_password = false;
+    }
+    let password_sentinel = settings.proxy.has_password.then_some("x");
+    validate_proxy_credentials(
+        proxy_scheme,
+        settings.proxy.username.as_deref(),
+        password_sentinel,
+        settings.proxy.enabled,
+    )
+    .map_err(StorageError::InvalidInput)?;
+    settings.proxy.no_proxy =
+        normalize_no_proxy_entries(&settings.proxy.no_proxy).map_err(StorageError::InvalidInput)?;
+    settings.proxy.ca_cert_path = settings
+        .proxy
+        .ca_cert_path
+        .as_deref()
+        .map(normalize_ca_cert_path)
+        .transpose()?;
+
     Ok(settings)
 }
 
@@ -288,6 +351,26 @@ pub(crate) fn serialize_daemon_settings_entries(
             SETTING_CUSTOM_MODELS,
             serde_json::to_string(&settings.custom_models)?,
         ),
+        (
+            SETTING_PROXY_ENABLED,
+            serde_json::to_string(&settings.proxy.enabled)?,
+        ),
+        (
+            SETTING_PROXY_URL,
+            serde_json::to_string(&settings.proxy.url)?,
+        ),
+        (
+            SETTING_PROXY_USERNAME,
+            serde_json::to_string(&settings.proxy.username)?,
+        ),
+        (
+            SETTING_PROXY_NO_PROXY,
+            serde_json::to_string(&settings.proxy.no_proxy)?,
+        ),
+        (
+            SETTING_PROXY_CA_CERT_PATH,
+            serde_json::to_string(&settings.proxy.ca_cert_path)?,
+        ),
     ])
 }
 
@@ -340,35 +423,274 @@ fn apply_setting_key(settings: &mut DaemonSettings, key: &str, value: Value) -> 
         SETTING_CUSTOM_MODELS => {
             settings.custom_models = serde_json::from_value::<Vec<String>>(value)?;
         }
+        SETTING_PROXY_ENABLED => {
+            settings.proxy.enabled = serde_json::from_value::<bool>(value)?;
+        }
+        SETTING_PROXY_URL => {
+            settings.proxy.url = serde_json::from_value::<Option<String>>(value)?.map(|raw| {
+                validate_and_normalize_proxy_url(&raw)
+                    .map(|ep| ep.canonical_url)
+                    .unwrap_or_else(|_| redact_proxy_url_for_display(&raw))
+            });
+        }
+        SETTING_PROXY_USERNAME => {
+            settings.proxy.username = serde_json::from_value::<Option<String>>(value)?;
+        }
+        SETTING_PROXY_PASSWORD => {
+            // Secret key: strictly convert to boolean presence flag and drop immediately.
+            settings.proxy.has_password = matches!(&value, Value::String(s) if !s.is_empty());
+            drop(value);
+        }
+        SETTING_PROXY_NO_PROXY => {
+            settings.proxy.no_proxy = serde_json::from_value::<Vec<String>>(value)?;
+        }
+        SETTING_PROXY_CA_CERT_PATH => {
+            settings.proxy.ca_cert_path = serde_json::from_value::<Option<PathBuf>>(value)?;
+        }
         _ => {}
     }
     Ok(())
 }
 
+fn is_proxy_setting_key(key: &str) -> bool {
+    matches!(
+        key,
+        SETTING_PROXY_ENABLED
+            | SETTING_PROXY_URL
+            | SETTING_PROXY_USERNAME
+            | SETTING_PROXY_PASSWORD
+            | SETTING_PROXY_NO_PROXY
+            | SETTING_PROXY_CA_CERT_PATH
+    )
+}
+
 pub(crate) fn hydrate_daemon_settings(
     data_dir: &Path,
-    rows: Vec<(String, String)>,
+    rows: &[(String, String)],
 ) -> StorageResult<DaemonSettings> {
     let normalized_data_dir = normalize_path(data_dir)?;
     let mut settings = DaemonSettings::with_defaults(&normalized_data_dir);
 
-    let mut parsed_map: HashMap<String, Value> = HashMap::with_capacity(rows.len());
+    let mut parsed_map: HashMap<&str, Value> = HashMap::with_capacity(rows.len());
     for (key, value_json) in rows {
-        let value: Value = serde_json::from_str(&value_json)?;
-        parsed_map.insert(key, value);
+        let value: Value = serde_json::from_str(value_json)?;
+        parsed_map.insert(key.as_str(), value);
     }
 
     if let Some(Value::Object(obj)) = parsed_map.remove(SETTING_LEGACY_BLOB) {
         for (key, value) in obj {
+            if is_proxy_setting_key(&key) {
+                continue;
+            }
             apply_setting_key(&mut settings, &key, value)?;
         }
     }
 
     for (key, value) in parsed_map {
-        apply_setting_key(&mut settings, &key, value)?;
+        apply_setting_key(&mut settings, key, value)?;
     }
 
     Ok(settings)
+}
+
+pub(crate) fn hydrate_proxy_runtime_config(
+    rows: &[(String, String)],
+) -> StorageResult<ProxyRuntimeConfig> {
+    let mut cfg = ProxyRuntimeConfig::default();
+    for (key, value_json) in rows {
+        match key.as_str() {
+            SETTING_PROXY_ENABLED => {
+                cfg.enabled = serde_json::from_str::<bool>(value_json)?;
+            }
+            SETTING_PROXY_URL => {
+                cfg.url = serde_json::from_str::<Option<String>>(value_json)?;
+            }
+            SETTING_PROXY_USERNAME => {
+                cfg.username = serde_json::from_str::<Option<String>>(value_json)?;
+            }
+            SETTING_PROXY_PASSWORD => {
+                cfg.password =
+                    serde_json::from_str::<Option<String>>(value_json)?.filter(|s| !s.is_empty());
+            }
+            SETTING_PROXY_NO_PROXY => {
+                cfg.no_proxy = serde_json::from_str::<Vec<String>>(value_json)?;
+            }
+            SETTING_PROXY_CA_CERT_PATH => {
+                cfg.ca_cert_path = serde_json::from_str::<Option<PathBuf>>(value_json)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(cfg)
+}
+
+pub(crate) fn merge_proxy_settings_patch(
+    existing: ProxyRuntimeConfig,
+    patch: ProxySettingsPatch,
+) -> StorageResult<ProxyRuntimeConfig> {
+    // 1. Parse & normalize patch.url (if Some(Some(raw))) and reject conflicting inline creds.
+    let parsed_patch_url: Option<ParsedProxyEndpoint> = match &patch.url {
+        Some(Some(raw)) => {
+            let parsed =
+                validate_and_normalize_proxy_url(raw).map_err(StorageError::InvalidInput)?;
+            let has_inline_creds =
+                parsed.extracted_username.is_some() || parsed.extracted_password.is_some();
+            if has_inline_creds && (patch.username.is_some() || patch.password.is_some()) {
+                return Err(StorageError::InvalidInput(
+                    "proxy URL inline credentials cannot be combined with explicit username or password fields in the same update".to_owned(),
+                ));
+            }
+            Some(parsed)
+        }
+        Some(None) | None => None,
+    };
+
+    let inline_username = parsed_patch_url
+        .as_ref()
+        .and_then(|ep| ep.extracted_username.as_deref());
+    let inline_password = parsed_patch_url
+        .as_ref()
+        .and_then(|ep| ep.extracted_password.as_deref());
+
+    // 2. Auto-clear first (before anti-exfiltration pivot guard).
+    //    An inline user-only URL (`http://user@host:port`, with no inline password and no explicit
+    //    `patch.password`) replaces credentials with username-only and clears any previously saved
+    //    password (matching CLI `config set proxy-url`/`config proxy set` and Web UI `PATCH /api/settings`).
+    let inline_user_only = inline_username.is_some() && inline_password.is_none();
+    let auto_clear_password =
+        matches!(patch.url, Some(None)) || matches!(patch.username, Some(None)) || inline_user_only;
+
+    // 3. Anti-exfiltration pivot guard: runs only when an existing saved password would
+    //    otherwise be retained.
+    let would_retain_existing_password = existing.password.is_some()
+        && patch.password.is_none()
+        && inline_password.is_none()
+        && !auto_clear_password;
+
+    if would_retain_existing_password {
+        let existing_canonical_url = existing.url.as_deref().map(|raw| {
+            validate_and_normalize_proxy_url(raw)
+                .map(|ep| ep.canonical_url)
+                .unwrap_or_else(|_| raw.to_owned())
+        });
+        let url_changed = parsed_patch_url.as_ref().is_some_and(|parsed| {
+            existing_canonical_url.as_deref() != Some(parsed.canonical_url.as_str())
+        });
+        let username_changed = match &patch.username {
+            Some(Some(new_user)) => {
+                !new_user.is_empty() && existing.username.as_deref() != Some(new_user.as_str())
+            }
+            Some(None) => false,
+            None => inline_username
+                .is_some_and(|user| !user.is_empty() && existing.username.as_deref() != Some(user)),
+        };
+
+        if url_changed || username_changed {
+            return Err(StorageError::InvalidInput(
+                "Changing proxy URL or username while a password is saved requires supplying a new password or explicitly clearing saved credentials.".to_owned(),
+            ));
+        }
+    }
+
+    // 4. Apply merged fields.
+    let mut effective = existing;
+
+    if let Some(parsed) = parsed_patch_url {
+        effective.url = Some(parsed.canonical_url);
+        if let Some(user) = parsed.extracted_username {
+            effective.username = Some(user);
+            if parsed.extracted_password.is_none() {
+                effective.password = None;
+            }
+        }
+        if let Some(pass) = parsed.extracted_password {
+            effective.password = Some(pass);
+        }
+    } else if matches!(patch.url, Some(None)) {
+        effective.url = None;
+        effective.username = None;
+        effective.password = None;
+    }
+
+    match patch.username {
+        Some(Some(user)) => {
+            effective.username = Some(user);
+        }
+        Some(None) => {
+            effective.username = None;
+            effective.password = None;
+        }
+        None => {}
+    }
+
+    match patch.password {
+        Some(Some(pass)) => {
+            effective.password = Some(pass);
+        }
+        Some(None) => {
+            effective.password = None;
+        }
+        None => {}
+    }
+
+    if let Some(enabled) = patch.enabled {
+        effective.enabled = enabled;
+    }
+
+    if let Some(no_proxy) = patch.no_proxy {
+        effective.no_proxy =
+            normalize_no_proxy_entries(&no_proxy).map_err(StorageError::InvalidInput)?;
+    } else {
+        effective.no_proxy =
+            normalize_no_proxy_entries(&effective.no_proxy).map_err(StorageError::InvalidInput)?;
+    }
+
+    match patch.ca_cert_path {
+        Some(Some(path)) => {
+            effective.ca_cert_path = Some(normalize_ca_cert_path(&path)?);
+        }
+        Some(None) => {
+            effective.ca_cert_path = None;
+        }
+        None => {
+            if let Some(path) = effective.ca_cert_path.as_deref() {
+                effective.ca_cert_path = Some(normalize_ca_cert_path(path)?);
+            }
+        }
+    }
+
+    // 5. Validate merged post-patch state.
+    let effective_scheme = match effective.url.as_deref() {
+        Some(raw) => {
+            let parsed =
+                validate_and_normalize_proxy_url(raw).map_err(StorageError::InvalidInput)?;
+            effective.url = Some(parsed.canonical_url);
+            Some(parsed.scheme)
+        }
+        None => None,
+    };
+
+    if effective.enabled && effective.url.is_none() {
+        return Err(StorageError::InvalidInput(
+            "proxy.url must be set before enabling the proxy".to_owned(),
+        ));
+    }
+
+    if effective.password.is_some() && effective.url.is_none() {
+        return Err(StorageError::InvalidInput(
+            "proxy.url must be set before saving proxy.password".to_owned(),
+        ));
+    }
+
+    validate_proxy_credentials(
+        effective_scheme,
+        effective.username.as_deref(),
+        effective.password.as_deref(),
+        effective.enabled,
+    )
+    .map_err(StorageError::InvalidInput)?;
+
+    Ok(effective)
 }
 
 pub(crate) fn apply_patch_to_settings(

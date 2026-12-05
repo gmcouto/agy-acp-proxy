@@ -21,8 +21,8 @@ use agy_proxy_acp_protocol::{
 };
 use agy_proxy_core::{
     AccountId, AccountRecord, AuthStatus, CooldownReason, CooldownScope, DaemonSettings,
-    PersistedSessionState, SwitchReason, TurnOutcomeClassification, normalize_path_best_effort,
-    tmp_root,
+    PersistedSessionState, ProxyRuntimeConfig, SwitchReason, TurnOutcomeClassification,
+    normalize_path_best_effort, tmp_root,
 };
 use agy_proxy_quota::{
     TurnStepBaseline, classify_rpc_auth_error, inspect_turn_outcome_resilient, snapshot_baseline,
@@ -455,6 +455,8 @@ pub struct LiveUpstream {
     pub version_caps: Option<AgyVersionCapabilities>,
     /// Timestamp captured immediately prior to spawn (used for `mcp/` mtime comparison).
     pub spawned_at: SystemTime,
+    /// Effective runtime proxy fingerprint injected when this child was spawned.
+    pub(crate) spawned_proxy_fingerprint: String,
     /// Initial `configOptions` reported by upstream on `session/new` / `session/resume`.
     pub base_options: Vec<SessionConfigOption>,
     /// Model slug currently active on this live upstream child.
@@ -477,6 +479,7 @@ impl std::fmt::Debug for LiveUpstream {
             .field("pid", &self.process.pid())
             .field("account_id", &self.account.id)
             .field("generation", &self.generation)
+            .field("spawned_proxy_fingerprint", &self.spawned_proxy_fingerprint)
             .finish()
     }
 }
@@ -489,6 +492,7 @@ impl LiveUpstream {
         agy_bin: &DiscoveredAgyBinary,
         launch_args: &AcpProxyLaunchArgs,
         settings: &DaemonSettings,
+        runtime_proxy: &ProxyRuntimeConfig,
         data_dir: &Path,
         account: &AccountRecord,
         cwd: &Path,
@@ -499,6 +503,7 @@ impl LiveUpstream {
             agy_bin,
             launch_args,
             settings,
+            runtime_proxy,
             data_dir,
             account,
             cwd,
@@ -517,6 +522,7 @@ impl LiveUpstream {
         agy_bin: &DiscoveredAgyBinary,
         launch_args: &AcpProxyLaunchArgs,
         settings: &DaemonSettings,
+        runtime_proxy: &ProxyRuntimeConfig,
         data_dir: &Path,
         account: &AccountRecord,
         cwd: &Path,
@@ -528,6 +534,7 @@ impl LiveUpstream {
             agy_bin,
             launch_args,
             settings,
+            runtime_proxy,
             data_dir,
             account,
             cwd,
@@ -545,6 +552,7 @@ impl LiveUpstream {
         agy_bin: &DiscoveredAgyBinary,
         launch_args: &AcpProxyLaunchArgs,
         settings: &DaemonSettings,
+        runtime_proxy: &ProxyRuntimeConfig,
         data_dir: &Path,
         account: &AccountRecord,
         cwd: &Path,
@@ -556,6 +564,7 @@ impl LiveUpstream {
             agy_bin,
             launch_args,
             settings,
+            runtime_proxy,
             data_dir,
             account,
             cwd,
@@ -573,6 +582,7 @@ impl LiveUpstream {
         agy_bin: &DiscoveredAgyBinary,
         launch_args: &AcpProxyLaunchArgs,
         settings: &DaemonSettings,
+        runtime_proxy: &ProxyRuntimeConfig,
         data_dir: &Path,
         account: &AccountRecord,
         cwd: &Path,
@@ -585,6 +595,7 @@ impl LiveUpstream {
             agy_bin,
             launch_args,
             settings,
+            runtime_proxy,
             data_dir,
             account,
             cwd,
@@ -601,6 +612,7 @@ impl LiveUpstream {
         agy_bin: &DiscoveredAgyBinary,
         launch_args: &AcpProxyLaunchArgs,
         settings: &DaemonSettings,
+        runtime_proxy: &ProxyRuntimeConfig,
         data_dir: &Path,
         account: &AccountRecord,
         cwd: &Path,
@@ -621,10 +633,14 @@ impl LiveUpstream {
 
         let proxy_tmp = tmp_root(data_dir);
         let isolated_temp = IsolatedTempDir::create(&proxy_tmp).map_err(ProxySessionError::from)?;
-        let env = build_spawn_env_from_process(EnvMode::Acp {
-            gemini_home: &account.gemini_home,
-            temp_dir: isolated_temp.path(),
-        });
+        let spawned_proxy_fingerprint = runtime_proxy.fingerprint();
+        let env = build_spawn_env_from_process(
+            EnvMode::Acp {
+                gemini_home: &account.gemini_home,
+                temp_dir: isolated_temp.path(),
+            },
+            Some(runtime_proxy),
+        );
         let acp_args = launch_args.build_upstream_acp_args(&account.gemini_home);
         let canonical_cwd = normalize_path_best_effort(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let spawned_at = SystemTime::now();
@@ -663,6 +679,7 @@ impl LiveUpstream {
             },
             version_caps: agy_bin.capabilities.clone(),
             spawned_at,
+            spawned_proxy_fingerprint,
             base_options: Vec::new(),
             applied_model: None,
             applied_thought_level: None,
@@ -1136,6 +1153,12 @@ pub enum SessionCommand {
         /// Configured idle timeout in seconds (`0` disables eviction).
         idle_evict_secs: u64,
     },
+    /// Requests recycling the live upstream child if its `spawned_proxy_fingerprint` differs from
+    /// the current cached runtime proxy configuration (immediate if idle, deferred if busy).
+    RecycleIfStaleProxy {
+        /// Human-readable reason (e.g. `"proxy_settings_changed"`).
+        reason: String,
+    },
     /// Client `session/close`.
     Close {
         /// Reply channel returning `{}`.
@@ -1269,6 +1292,7 @@ pub fn spawn_session_actor_with_generation(
         pending_internal_replies: HashMap::new(),
         in_progress_tools: HashMap::new(),
         queued_commands: VecDeque::new(),
+        pending_proxy_recycle: false,
         last_activity: Instant::now(),
         session_tx: tx.clone(),
     };
@@ -1339,6 +1363,7 @@ struct SessionActor {
     pending_internal_replies: HashMap<i32, oneshot::Sender<Result<Value, ProxySessionError>>>,
     in_progress_tools: HashMap<String, ToolTrackState>,
     queued_commands: VecDeque<SessionCommand>,
+    pending_proxy_recycle: bool,
     last_activity: Instant,
     session_tx: mpsc::Sender<SessionCommand>,
 }
@@ -1355,7 +1380,61 @@ impl SessionActor {
         self.in_progress_tools.values().any(|t| t.outlives_prompt)
     }
 
+    fn is_safe_to_recycle_upstream(&self) -> bool {
+        self.active_turns.is_empty()
+            && self.pending_callbacks.is_empty()
+            && self.pending_internal_replies.is_empty()
+            && !self.has_outliving_tools()
+    }
+
+    /// Compares the live upstream child's `spawned_proxy_fingerprint` against the authoritative
+    /// current `ctx.config.proxy_fingerprint`. If stale and idle, stops the child cleanly
+    /// (flushing SQLite WAL and clearing PID) and releases the account lease while keeping
+    /// `self.lock_held = true`. If stale and busy, marks `pending_proxy_recycle = true`.
+    async fn maybe_recycle_stale_proxy_if_idle(&mut self, reason: &str) {
+        if self.upstream.is_none() {
+            self.pending_proxy_recycle = false;
+            return;
+        }
+
+        let current_fp = self.ctx.config.read().await.proxy_fingerprint.clone();
+        let stale_account = match &self.upstream {
+            Some(up) if up.spawned_proxy_fingerprint != current_fp => Some(up.account.id.clone()),
+            _ => {
+                self.pending_proxy_recycle = false;
+                return;
+            }
+        };
+
+        if !self.is_safe_to_recycle_upstream() {
+            self.pending_proxy_recycle = true;
+            return;
+        }
+
+        if let Some(acc_id) = stale_account {
+            tracing::info!(
+                session_id = %self.meta.session_id,
+                account_id = %acc_id,
+                reason = %reason,
+                deferred = self.pending_proxy_recycle,
+                "recycling idle upstream agy child due to updated proxy configuration"
+            );
+            self.stop_upstream_and_clear_pid().await;
+            if self.lease_held {
+                let _ = self
+                    .ctx
+                    .bridge
+                    .release_account_lease(&self.meta.session_id, &acc_id)
+                    .await;
+                self.lease_held = false;
+            }
+            self.pending_proxy_recycle = false;
+        }
+    }
+
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<SessionCommand>) {
+        self.maybe_recycle_stale_proxy_if_idle("bootstrap_proxy_check")
+            .await;
         let mut closed = false;
         while !closed && !self.should_exit {
             if let Some(cmd) = self.queued_commands.pop_front() {
@@ -1486,6 +1565,10 @@ impl SessionActor {
                 idle_evict_secs,
             } => {
                 self.on_idle_tick(now, idle_evict_secs).await;
+                false
+            }
+            SessionCommand::RecycleIfStaleProxy { reason } => {
+                self.maybe_recycle_stale_proxy_if_idle(&reason).await;
                 false
             }
             SessionCommand::Close { reply } => {
@@ -1999,6 +2082,14 @@ impl SessionActor {
         }
 
         let allow_pre_turn_switch = !self.has_outliving_tools();
+        let current_fp = self.ctx.config.read().await.proxy_fingerprint.clone();
+        let stale_proxy = self
+            .upstream
+            .as_ref()
+            .is_some_and(|up| up.spawned_proxy_fingerprint != current_fp);
+        if stale_proxy && !allow_pre_turn_switch {
+            self.pending_proxy_recycle = true;
+        }
         if self.upstream.is_none() || !self.lease_held || allow_pre_turn_switch {
             let decision = self
                 .ctx
@@ -2013,10 +2104,11 @@ impl SessionActor {
                 .await?;
 
             self.lease_held = true;
-            let must_switch = self
-                .upstream
-                .as_ref()
-                .is_some_and(|up| up.account.id != decision.account.id);
+            let current_fp = self.ctx.config.read().await.proxy_fingerprint.clone();
+            let must_switch = self.upstream.as_ref().is_some_and(|up| {
+                up.account.id != decision.account.id
+                    || (allow_pre_turn_switch && up.spawned_proxy_fingerprint != current_fp)
+            });
 
             if must_switch {
                 self.stop_upstream_and_clear_pid().await;
@@ -2167,6 +2259,10 @@ impl SessionActor {
         cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     ) -> Result<Option<InterruptAction>, ProxySessionError> {
         if self.upstream.is_some() {
+            self.maybe_recycle_stale_proxy_if_idle("pre_operation_proxy_check")
+                .await;
+        }
+        if self.upstream.is_some() {
             return Ok(None);
         }
         if !self.lock_held {
@@ -2226,7 +2322,10 @@ impl SessionActor {
                 Ok(b) => b,
                 Err(err) => return HandoffOutcome::Failed(err),
             };
-            let settings = self.ctx.config.read().await.settings.clone();
+            let (settings, runtime_proxy) = {
+                let cfg = self.ctx.config.read().await;
+                (cfg.settings.clone(), cfg.runtime_proxy.clone())
+            };
             let launch_args = self.ctx.launch_args.clone();
             let data_dir = self.ctx.bridge.data_dir().to_path_buf();
             let acc_clone = current_account.clone();
@@ -2242,6 +2341,7 @@ impl SessionActor {
                         &agy_bin,
                         &launch_args,
                         &settings,
+                        &runtime_proxy,
                         &data_dir,
                         &acc_clone,
                         &cwd_clone,
@@ -2610,9 +2710,11 @@ impl SessionActor {
         };
 
         // Track `toolOutlivesPrompt` & tool statuses regardless of turn state.
+        let mut tool_updated = false;
         match &envelope.update {
             SessionUpdate::ToolCall(tc) | SessionUpdate::ToolCallUpdate(tc) => {
                 self.update_tool_tracking(tc);
+                tool_updated = true;
             }
             _ => {}
         }
@@ -2711,6 +2813,10 @@ impl SessionActor {
             .downstream
             .send_message(JsonRpcMessage::Notification(notif))
             .await;
+        if tool_updated {
+            self.maybe_recycle_stale_proxy_if_idle("outliving_tool_completed")
+                .await;
+        }
     }
 
     async fn handle_upstream_callback_request(&mut self, req: JsonRpcRequest) {
@@ -2772,6 +2878,8 @@ impl SessionActor {
                 );
             }
         }
+        self.maybe_recycle_stale_proxy_if_idle("callback_response_settled")
+            .await;
     }
 
     async fn handle_upstream_response(
@@ -2794,6 +2902,8 @@ impl SessionActor {
                 let outcome = resp.into_result().map_err(ProxySessionError::UpstreamRpc);
                 let _ = tx.send(outcome);
             }
+            self.maybe_recycle_stale_proxy_if_idle("internal_reply_settled")
+                .await;
             return;
         }
 
@@ -2830,10 +2940,12 @@ impl SessionActor {
         let parsed: PromptResponse = match serde_json::from_value(result_val) {
             Ok(r) => r,
             Err(err) => {
-                if let Some(mut turn) = self.active_turns.remove(turn_idx)
-                    && let Some(tx) = turn.reply.take()
-                {
-                    let _ = tx.send(Err(err.into()));
+                if let Some(mut turn) = self.active_turns.remove(turn_idx) {
+                    self.maybe_recycle_stale_proxy_if_idle("prompt_parse_error_settled")
+                        .await;
+                    if let Some(tx) = turn.reply.take() {
+                        let _ = tx.send(Err(err.into()));
+                    }
                 }
                 return;
             }
@@ -2870,14 +2982,20 @@ impl SessionActor {
         };
 
         if turn.cancel_requested {
-            if let Some(mut done) = self.active_turns.pop_front() {
+            let popped = self.active_turns.pop_front();
+            self.in_progress_tools
+                .retain(|_, state| state.outlives_prompt);
+            if let Some(mut done) = popped {
                 Self::flush_turn_buffer(&self.ctx.downstream, &mut done).await;
+                self.maybe_recycle_stale_proxy_if_idle("turn_cancelled_gen1")
+                    .await;
                 if let Some(tx) = done.reply.take() {
                     let _ = tx.send(Ok(resp));
                 }
+            } else {
+                self.maybe_recycle_stale_proxy_if_idle("turn_cancelled_gen1")
+                    .await;
             }
-            self.in_progress_tools
-                .retain(|_, state| state.outlives_prompt);
             return;
         }
 
@@ -2919,16 +3037,22 @@ impl SessionActor {
         };
 
         if turn.cancel_requested {
-            if let Some(mut done) = self.active_turns.pop_front() {
+            let popped = self.active_turns.pop_front();
+            self.in_progress_tools
+                .retain(|_, state| state.outlives_prompt);
+            if let Some(mut done) = popped {
                 Self::flush_turn_buffer(&self.ctx.downstream, &mut done).await;
+                self.maybe_recycle_stale_proxy_if_idle("turn_cancelled_gen2")
+                    .await;
                 let _ = self
                     .ctx
                     .downstream
                     .send_message(JsonRpcMessage::Notification(idle_notif))
                     .await;
+            } else {
+                self.maybe_recycle_stale_proxy_if_idle("turn_cancelled_gen2")
+                    .await;
             }
-            self.in_progress_tools
-                .retain(|_, state| state.outlives_prompt);
             return;
         }
 
@@ -2989,7 +3113,12 @@ impl SessionActor {
             .await;
 
         if let Some(tx) = done.reply.take() {
+            self.maybe_recycle_stale_proxy_if_idle("turn_completed_gen1")
+                .await;
             let _ = tx.send(Ok(resp));
+        } else {
+            self.maybe_recycle_stale_proxy_if_idle("turn_completed_gen1")
+                .await;
         }
     }
 
@@ -3015,6 +3144,8 @@ impl SessionActor {
             .save_session_state(self.meta.to_persisted_state())
             .await;
 
+        self.maybe_recycle_stale_proxy_if_idle("turn_completed_gen2")
+            .await;
         let _ = self
             .ctx
             .downstream
@@ -3040,11 +3171,16 @@ impl SessionActor {
         self.release_lease_if_no_upstream().await;
         if let Some(mut turn) = self.active_turns.pop_front() {
             Self::flush_turn_buffer(&self.ctx.downstream, &mut turn).await;
+            self.maybe_recycle_stale_proxy_if_idle("prompt_error_settled")
+                .await;
             if let Some(tx) = turn.reply.take() {
                 let _ = tx.send(Err(err));
             } else if turn.gen2_prompt_acked {
                 self.emit_gen2_terminal_error(&err.to_string()).await;
             }
+        } else {
+            self.maybe_recycle_stale_proxy_if_idle("prompt_error_settled")
+                .await;
         }
     }
 
@@ -3435,12 +3571,7 @@ impl SessionActor {
     }
 
     async fn on_idle_tick(&mut self, now: Instant, idle_evict_secs: u64) {
-        if idle_evict_secs == 0
-            || self.upstream.is_none()
-            || !self.active_turns.is_empty()
-            || !self.pending_callbacks.is_empty()
-            || self.has_outliving_tools()
-        {
+        if idle_evict_secs == 0 || self.upstream.is_none() || !self.is_safe_to_recycle_upstream() {
             return;
         }
         if now.duration_since(self.last_activity) < Duration::from_secs(idle_evict_secs) {
@@ -3550,6 +3681,8 @@ impl SessionActor {
         }
         self.in_progress_tools
             .retain(|_, state| state.outlives_prompt);
+        self.maybe_recycle_stale_proxy_if_idle("turns_drained_with_error")
+            .await;
     }
 
     async fn stop_upstream_and_clear_pid(&mut self) {
@@ -3562,6 +3695,7 @@ impl SessionActor {
             up.shutdown().await;
         }
         self.in_progress_tools.clear();
+        self.pending_proxy_recycle = false;
         if self.lock_held {
             let _ = self
                 .ctx
@@ -3802,6 +3936,10 @@ fn triage_handoff_cmd(
         }
         SessionCommand::Close { reply } => Some(InterruptAction::Close(reply)),
         SessionCommand::ShutdownAndRelease { reply } => Some(InterruptAction::Shutdown(reply)),
+        SessionCommand::RecycleIfStaleProxy { reason } => {
+            queued_commands.push_back(SessionCommand::RecycleIfStaleProxy { reason });
+            None
+        }
         other => {
             queued_commands.push_back(other);
             None

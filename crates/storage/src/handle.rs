@@ -7,13 +7,15 @@ use std::time::Duration;
 use agy_proxy_core::{
     AccountId, AccountPatch, AccountRecord, AuthStatus, CachedBinaryKey, CooldownRecord,
     CooldownScope, DaemonSettings, DaemonSettingsPatch, FailoverEventRecord, ModelEntitlement,
-    ModelGroupOverride, PersistedSessionState, QuotaBucketSnapshot, normalize_path_best_effort,
+    ModelGroupOverride, PersistedSessionState, ProxyRuntimeConfig, QuotaBucketSnapshot,
+    normalize_path_best_effort,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::codec::SETTING_PROXY_PASSWORD;
 use crate::error::{StorageError, StorageResult};
 use crate::migrations::{apply_migrations, read_schema_version};
 use crate::queries::{self, NewFailoverEvent};
@@ -172,6 +174,9 @@ enum DbCommand {
         data_dir: PathBuf,
         reply: ReplyTx<DaemonSettings>,
     },
+    GetProxyRuntimeConfig {
+        reply: ReplyTx<ProxyRuntimeConfig>,
+    },
     SaveSettings {
         settings: DaemonSettings,
         reply: ReplyTx<()>,
@@ -248,10 +253,10 @@ impl StorageHandle {
         let worker = std::thread::Builder::new()
             .name("agy-sqlite-writer".to_owned())
             .spawn(move || {
-                let mut conn = match open_writer_connection(&requested_path) {
+                let (mut conn, canonical_path) = match open_writer_connection(&requested_path) {
                     Ok((conn, canonical_path)) => {
-                        let _ = init_tx.send(Ok(canonical_path));
-                        conn
+                        let _ = init_tx.send(Ok(canonical_path.clone()));
+                        (conn, canonical_path)
                     }
                     Err(err) => {
                         let _ = init_tx.send(Err(err));
@@ -260,7 +265,7 @@ impl StorageHandle {
                 };
 
                 while let Some(cmd) = rx.blocking_recv() {
-                    dispatch_command(&mut conn, cmd);
+                    dispatch_command(&mut conn, &canonical_path, cmd);
                 }
             })?;
 
@@ -667,6 +672,12 @@ impl StorageHandle {
             .await
     }
 
+    /// Loads full runtime proxy configuration (including any stored password) for daemon use.
+    pub async fn get_proxy_runtime_config(&self) -> StorageResult<ProxyRuntimeConfig> {
+        self.call(|reply| DbCommand::GetProxyRuntimeConfig { reply })
+            .await
+    }
+
     /// Persists full [`DaemonSettings`] atomically after normalizing configured paths.
     pub async fn save_settings(&self, settings: DaemonSettings) -> StorageResult<()> {
         self.call(|reply| DbCommand::SaveSettings { settings, reply })
@@ -725,6 +736,47 @@ impl StorageHandle {
     }
 }
 
+#[cfg(unix)]
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Enforces `0o600` file permissions on `db_path`, `<db_path>-wal`, and `<db_path>-shm` on Unix.
+///
+/// Missing files and symlinks are skipped safely. On non-Unix platforms this is a no-op.
+pub fn enforce_db_file_permissions_unix(db_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let targets = [
+            db_path.to_path_buf(),
+            sqlite_sidecar_path(db_path, "-wal"),
+            sqlite_sidecar_path(db_path, "-shm"),
+        ];
+        for path in targets {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if !meta.file_type().is_symlink() {
+                        let perms = std::fs::Permissions::from_mode(0o600);
+                        std::fs::set_permissions(&path, perms)?;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+        Ok(())
+    }
+}
+
 fn open_writer_connection(requested_path: &Path) -> StorageResult<(Connection, PathBuf)> {
     if let Some(parent) = requested_path
         .parent()
@@ -734,6 +786,25 @@ fn open_writer_connection(requested_path: &Path) -> StorageResult<(Connection, P
     }
 
     let canonical_path = normalize_path_best_effort(requested_path)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        if !canonical_path.exists() {
+            match std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&canonical_path)
+            {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(StorageError::Io(err)),
+            }
+        }
+    }
+
     let mut conn = Connection::open(&canonical_path)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
 
@@ -744,12 +815,14 @@ fn open_writer_connection(requested_path: &Path) -> StorageResult<(Connection, P
     }
 
     conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    enforce_db_file_permissions_unix(&canonical_path)?;
     apply_migrations(&mut conn)?;
+    enforce_db_file_permissions_unix(&canonical_path)?;
 
     Ok((conn, canonical_path))
 }
 
-fn dispatch_command(conn: &mut Connection, cmd: DbCommand) {
+fn dispatch_command(conn: &mut Connection, db_path: &Path, cmd: DbCommand) {
     match cmd {
         DbCommand::Flush { reply } => {
             let _ = reply.send(Ok(()));
@@ -926,6 +999,9 @@ fn dispatch_command(conn: &mut Connection, cmd: DbCommand) {
         DbCommand::GetSettings { data_dir, reply } => {
             let _ = reply.send(queries::get_settings(conn, &data_dir));
         }
+        DbCommand::GetProxyRuntimeConfig { reply } => {
+            let _ = reply.send(queries::get_proxy_runtime_config(conn));
+        }
         DbCommand::SaveSettings { settings, reply } => {
             let _ = reply.send(queries::save_settings(conn, settings));
         }
@@ -934,7 +1010,15 @@ fn dispatch_command(conn: &mut Connection, cmd: DbCommand) {
             patch,
             reply,
         } => {
-            let _ = reply.send(queries::apply_settings_patch(conn, &data_dir, patch));
+            let touches_proxy = patch.proxy.is_some();
+            let result =
+                queries::apply_settings_patch(conn, &data_dir, patch).and_then(|settings| {
+                    if touches_proxy {
+                        enforce_db_file_permissions_unix(db_path)?;
+                    }
+                    Ok(settings)
+                });
+            let _ = reply.send(result);
         }
         DbCommand::SaveCachedInitialize {
             initialize_json,
@@ -1076,7 +1160,14 @@ impl ReadOnlyStorage {
     }
 
     /// Fetches a raw JSON setting value by key.
+    ///
+    /// Refuses restricted secret keys (such as `proxy_password`) for defense-in-depth.
     pub fn get_setting_json(&self, key: &str) -> StorageResult<Option<Value>> {
+        if key == SETTING_PROXY_PASSWORD {
+            return Err(StorageError::InvalidInput(
+                "restricted setting key".to_owned(),
+            ));
+        }
         queries::get_setting_json(&self.conn, key)
     }
 }
