@@ -82,14 +82,25 @@ pub struct ReconnectConfig {
 impl ReconnectConfig {
     /// Builds default same-binary reconnect configuration anchored at `runtime_paths`.
     pub fn new(runtime_paths: RuntimePaths, role: IpcClientRole) -> Self {
+        let retry_window = std::env::var("AGY_ACP_PROXY_RECONNECT_WINDOW_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|ms| Duration::from_millis(ms.clamp(100, 120_000)))
+            .unwrap_or_else(|| Duration::from_secs(6));
+        let startup_identity = current_executable_identity().cloned();
+        if startup_identity.is_none() {
+            tracing::warn!(
+                "unable to capture startup executable identity; daemon reconnect will rely on binary version check only"
+            );
+        }
         Self {
             runtime_paths,
             role,
-            retry_window: Duration::from_secs(6),
+            retry_window,
             initial_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(250),
             expected_binary_version: PROXY_BINARY_VERSION.to_owned(),
-            startup_identity: current_executable_identity().cloned(),
+            startup_identity,
         }
     }
 }

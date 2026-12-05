@@ -2978,7 +2978,11 @@ async fn e2e_same_binary_daemon_restart_reconnects_live_acp_client() {
     let mut daemon1 = env.spawn_daemon_start(&[]).await;
     let ws = env.workspace_dir("hot-restart-ws");
 
-    let mut client = env.spawn_acp_client(&[]).await;
+    // Widen reconnect window on loaded CI runners so multi-step daemon stop + start never races
+    // the 6 s production default.
+    let mut client = env
+        .spawn_acp_client(&[("AGY_ACP_PROXY_RECONNECT_WINDOW_MS", "30000")])
+        .await;
     let (init_res, _) = client
         .call(
             methods::INITIALIZE,

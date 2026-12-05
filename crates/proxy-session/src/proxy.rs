@@ -118,7 +118,6 @@ enum DaemonLinkState {
     DrainingForExit {
         reason: String,
         deadline: tokio::time::Instant,
-        #[allow(dead_code)]
         grace_ms: u64,
     },
     DisconnectedWaitingForWork {
@@ -200,7 +199,7 @@ where
     let mut recovering_task: Option<JoinHandle<ReconnectOutcome>> = None;
     let mut deferred_requests: VecDeque<JsonRpcRequest> = VecDeque::new();
     let mut work_rx = state.ctx.active_work.subscribe();
-    let mut exit_teardown_budget: Option<Duration> = None;
+    let mut exit_teardown_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         let wait_deadline = match &link_state {
@@ -223,7 +222,7 @@ where
                             &mut push_rx,
                             &mut push_closed,
                             &mut deferred_requests,
-                            &mut exit_teardown_budget,
+                            &mut exit_teardown_deadline,
                             &options,
                         ).await;
                         if should_break {
@@ -256,11 +255,12 @@ where
                             &state,
                             reason,
                             grace_ms,
+                            &mut response_tasks,
                             &mut link_state,
                             &mut deferred_requests,
-                            &mut exit_teardown_budget,
+                            &mut exit_teardown_deadline,
                             &options,
-                        ).await {
+                        ) {
                             break;
                         }
                     }
@@ -294,9 +294,9 @@ where
                     &mut response_tasks,
                     &mut link_state,
                     &mut deferred_requests,
-                    &mut exit_teardown_budget,
+                    &mut exit_teardown_deadline,
                     &options,
-                ).await {
+                ) {
                     BufferedPushDrainResult::Drained { should_break } => {
                         push_closed = true;
                         if should_break {
@@ -343,9 +343,12 @@ where
                 }
             }, if wait_deadline.is_some() => {
                 match &link_state {
-                    DaemonLinkState::DrainingForExit { reason, .. } => {
+                    DaemonLinkState::DrainingForExit {
+                        reason, grace_ms, ..
+                    } => {
                         tracing::info!(
                             reason = %reason,
+                            grace_ms,
                             remaining_active_work = state.ctx.active_work.count(),
                             "drain grace deadline elapsed; retiring agy-acp-proxy acp process"
                         );
@@ -404,11 +407,12 @@ where
                                 &state,
                                 reason,
                                 grace_ms,
+                                &mut response_tasks,
                                 &mut link_state,
                                 &mut deferred_requests,
-                                &mut exit_teardown_budget,
+                                &mut exit_teardown_deadline,
                                 &options,
-                            ).await {
+                            ) {
                                 break;
                             }
                         } else {
@@ -431,11 +435,23 @@ where
                     }
                     Ok(ReconnectOutcome::Retire { reason }) => {
                         tracing::info!(reason = %reason, "retiring agy-acp-proxy acp process");
+                        reject_deferred_requests(
+                            &state,
+                            &mut response_tasks,
+                            &mut deferred_requests,
+                            DRAINING_REJECT_MSG,
+                        );
                         state.ctx.bridge.mark_retired();
                         break;
                     }
                     Err(join_err) => {
                         tracing::warn!(error = %join_err, "daemon reconnect task failed; retiring");
+                        reject_deferred_requests(
+                            &state,
+                            &mut response_tasks,
+                            &mut deferred_requests,
+                            DRAINING_REJECT_MSG,
+                        );
                         state.ctx.bridge.mark_retired();
                         break;
                     }
@@ -461,6 +477,10 @@ where
         }
     }
 
+    // Mark bridge retired on every loop exit path (including stdin EOF and reader I/O errors)
+    // before draining background tasks and sessions.
+    state.ctx.bridge.mark_retired();
+
     // Abort any active reconnect task and background push refresh tasks BEFORE dropping `state`
     // so all `Arc<ProxyState>` (and `downstream_tx` handles) are released immediately.
     push_tasks.abort_all();
@@ -472,8 +492,10 @@ where
     // Shared-deadline post-loop teardown: drain every active/idle session actor, flush in-flight
     // response tasks within the shared deadline (with a 250ms floor), re-drain any actors spawned
     // concurrently just before exit, and close stdout cleanly.
-    let total_budget = exit_teardown_budget.unwrap_or(options.shutdown_drain_timeout);
-    let teardown_deadline = tokio::time::Instant::now() + total_budget;
+    let now = tokio::time::Instant::now();
+    let teardown_deadline = exit_teardown_deadline
+        .map(|d| d.max(now + Duration::from_millis(250)))
+        .unwrap_or_else(|| now + options.shutdown_drain_timeout);
     shutdown_all_sessions(&state, teardown_deadline).await;
 
     let tasks_deadline =
@@ -490,9 +512,17 @@ where
     }
     while push_tasks.join_next().await.is_some() {}
 
-    shutdown_all_sessions(&state, tokio::time::Instant::now() + Duration::from_secs(1)).await;
+    let final_drain_deadline = exit_teardown_deadline
+        .map(|d| d.max(tokio::time::Instant::now() + Duration::from_millis(250)))
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1));
+    shutdown_all_sessions(&state, final_drain_deadline).await;
     drop(state);
-    let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
+    // Bound final stdout flush so a stalled host reader cannot prevent drain exit (pairs with
+    // `rt.shutdown_timeout(50ms)` in `crates/cli/src/main.rs`).
+    let writer_deadline = exit_teardown_deadline
+        .map(|d| d.max(tokio::time::Instant::now() + Duration::from_millis(250)))
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1));
+    let _ = tokio::time::timeout_at(writer_deadline, writer_task).await;
     Ok(())
 }
 
@@ -520,34 +550,64 @@ fn enter_disconnected_state(
     }
 }
 
-async fn apply_drain_and_exit(
+fn spawn_rpc_error(
+    state: &Arc<ProxyState>,
+    tasks: &mut JoinSet<()>,
+    id: JsonRpcId,
+    error: JsonRpcError,
+) {
+    let state = Arc::clone(state);
+    tasks.spawn(async move {
+        send_rpc_error(&state, id, error).await;
+    });
+}
+
+fn reject_deferred_requests(
+    state: &Arc<ProxyState>,
+    tasks: &mut JoinSet<()>,
+    deferred_requests: &mut VecDeque<JsonRpcRequest>,
+    message: &str,
+) {
+    while let Some(req) = deferred_requests.pop_front() {
+        spawn_rpc_error(
+            state,
+            tasks,
+            req.id,
+            JsonRpcError::new(REQUEST_CANCELLED, message),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_drain_and_exit(
     state: &Arc<ProxyState>,
     reason: String,
     grace_ms: u64,
+    response_tasks: &mut JoinSet<()>,
     link_state: &mut DaemonLinkState,
     deferred_requests: &mut VecDeque<JsonRpcRequest>,
-    exit_teardown_budget: &mut Option<Duration>,
+    exit_teardown_deadline: &mut Option<tokio::time::Instant>,
     options: &ProxyRuntimeOptions,
 ) -> bool {
+    let now = tokio::time::Instant::now();
     let turn_wait_ms = grace_ms.saturating_sub(DRAIN_TEARDOWN_RESERVE_MS);
-    let budget = options.shutdown_drain_timeout.min(Duration::from_millis(
+    let total_drain_budget = options.shutdown_drain_timeout.min(Duration::from_millis(
         grace_ms.max(DRAIN_TEARDOWN_RESERVE_MS),
     ));
-    *exit_teardown_budget = Some(match *exit_teardown_budget {
-        Some(existing) => existing.min(budget),
-        None => budget,
+    let total_deadline = now + total_drain_budget;
+    *exit_teardown_deadline = Some(match *exit_teardown_deadline {
+        Some(existing) => existing.min(total_deadline),
+        None => total_deadline,
     });
 
-    while let Some(req) = deferred_requests.pop_front() {
-        send_rpc_error(
-            state,
-            req.id,
-            JsonRpcError::new(REQUEST_CANCELLED, DRAINING_REJECT_MSG),
-        )
-        .await;
-    }
+    reject_deferred_requests(
+        state,
+        response_tasks,
+        deferred_requests,
+        DRAINING_REJECT_MSG,
+    );
 
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(turn_wait_ms);
+    let deadline = now + Duration::from_millis(turn_wait_ms);
     if state.ctx.active_work.count() == 0 || turn_wait_ms == 0 {
         tracing::info!(
             reason = %reason,
@@ -559,10 +619,13 @@ async fn apply_drain_and_exit(
     }
 
     if let DaemonLinkState::DrainingForExit {
-        deadline: existing, ..
+        deadline: existing,
+        grace_ms: existing_grace,
+        ..
     } = link_state
     {
         *existing = (*existing).min(deadline);
+        *existing_grace = (*existing_grace).min(grace_ms);
     } else {
         tracing::info!(
             reason = %reason,
@@ -579,13 +642,13 @@ async fn apply_drain_and_exit(
     false
 }
 
-async fn drain_buffered_pushes_before_disconnect(
+fn drain_buffered_pushes_before_disconnect(
     state: &Arc<ProxyState>,
     push_rx: &mut mpsc::Receiver<IpcPushEvent>,
     response_tasks: &mut JoinSet<()>,
     link_state: &mut DaemonLinkState,
     deferred_requests: &mut VecDeque<JsonRpcRequest>,
-    exit_teardown_budget: &mut Option<Duration>,
+    exit_teardown_deadline: &mut Option<tokio::time::Instant>,
     options: &ProxyRuntimeOptions,
 ) -> BufferedPushDrainResult {
     let mut found_drain: Option<(String, u64)> = None;
@@ -609,12 +672,12 @@ async fn drain_buffered_pushes_before_disconnect(
             state,
             reason,
             grace_ms,
+            response_tasks,
             link_state,
             deferred_requests,
-            exit_teardown_budget,
+            exit_teardown_deadline,
             options,
-        )
-        .await;
+        );
         return BufferedPushDrainResult::Drained { should_break };
     }
 
@@ -637,7 +700,7 @@ async fn handle_incoming_client_message(
     push_rx: &mut mpsc::Receiver<IpcPushEvent>,
     push_closed: &mut bool,
     deferred_requests: &mut VecDeque<JsonRpcRequest>,
-    exit_teardown_budget: &mut Option<Duration>,
+    exit_teardown_deadline: &mut Option<tokio::time::Instant>,
     options: &ProxyRuntimeOptions,
 ) -> bool {
     match msg {
@@ -651,15 +714,15 @@ async fn handle_incoming_client_message(
         }
         JsonRpcMessage::Request(req) => {
             if matches!(req.method.as_str(), methods::LOGOUT | methods::AUTH_LOGOUT) {
-                send_rpc_error(
+                spawn_rpc_error(
                     &state,
+                    tasks,
                     req.id,
                     JsonRpcError::new(
                         METHOD_NOT_FOUND,
                         "Method not found: logout is managed via agy-acp-proxy UI or CLI",
                     ),
-                )
-                .await;
+                );
                 return false;
             }
             if matches!(
@@ -679,19 +742,17 @@ async fn handle_incoming_client_message(
                             tasks,
                             link_state,
                             deferred_requests,
-                            exit_teardown_budget,
+                            exit_teardown_deadline,
                             options,
-                        )
-                        .await
-                        {
+                        ) {
                             BufferedPushDrainResult::Drained { should_break } => {
                                 *push_closed = true;
-                                send_rpc_error(
+                                spawn_rpc_error(
                                     &state,
+                                    tasks,
                                     req.id,
                                     JsonRpcError::new(REQUEST_CANCELLED, DRAINING_REJECT_MSG),
-                                )
-                                .await;
+                                );
                                 return should_break;
                             }
                             BufferedPushDrainResult::NoDrain => {
@@ -702,7 +763,7 @@ async fn handle_incoming_client_message(
                                     recovering_task,
                                     options,
                                 );
-                                queue_or_reject_deferred(&state, req, deferred_requests).await;
+                                queue_or_reject_deferred(&state, tasks, req, deferred_requests);
                                 return false;
                             }
                         }
@@ -711,17 +772,17 @@ async fn handle_incoming_client_message(
                     false
                 }
                 DaemonLinkState::DrainingForExit { .. } => {
-                    send_rpc_error(
+                    spawn_rpc_error(
                         &state,
+                        tasks,
                         req.id,
                         JsonRpcError::new(REQUEST_CANCELLED, DRAINING_REJECT_MSG),
-                    )
-                    .await;
+                    );
                     false
                 }
                 DaemonLinkState::DisconnectedWaitingForWork { .. }
                 | DaemonLinkState::Recovering => {
-                    queue_or_reject_deferred(&state, req, deferred_requests).await;
+                    queue_or_reject_deferred(&state, tasks, req, deferred_requests);
                     false
                 }
             }
@@ -729,20 +790,21 @@ async fn handle_incoming_client_message(
     }
 }
 
-async fn queue_or_reject_deferred(
+fn queue_or_reject_deferred(
     state: &Arc<ProxyState>,
+    tasks: &mut JoinSet<()>,
     req: JsonRpcRequest,
     deferred_requests: &mut VecDeque<JsonRpcRequest>,
 ) {
     if deferred_requests.len() < MAX_DEFERRED_REQUESTS {
         deferred_requests.push_back(req);
     } else {
-        send_rpc_error(
+        spawn_rpc_error(
             state,
+            tasks,
             req.id,
             JsonRpcError::new(REQUEST_CANCELLED, RECONNECT_QUEUE_FULL_MSG),
-        )
-        .await;
+        );
     }
 }
 
@@ -823,7 +885,14 @@ async fn attempt_daemon_reconnect(
             };
         }
 
-        if let Ok(Some(info)) = read_daemon_info(&cfg.runtime_paths) {
+        let runtime_paths_for_read = cfg.runtime_paths.clone();
+        let read_res =
+            tokio::task::spawn_blocking(move || read_daemon_info(&runtime_paths_for_read))
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten();
+        if let Some(info) = read_res {
             let is_stale_same_daemon = prev_endpoint.as_deref() == Some(info.ipc_endpoint.as_str())
                 && prev_token.as_deref() == Some(info.auth_token.as_str());
             if !is_stale_same_daemon {
@@ -1066,12 +1135,16 @@ async fn shutdown_all_sessions(state: &Arc<ProxyState>, deadline: tokio::time::I
     let mut waiters = Vec::with_capacity(drained.len());
     for handle in drained {
         let (ack_tx, ack_rx) = oneshot::channel();
-        if handle
-            .tx
-            .send(SessionCommand::ShutdownAndRelease { reply: ack_tx })
-            .await
-            .is_ok()
-        {
+        if matches!(
+            tokio::time::timeout_at(
+                deadline,
+                handle
+                    .tx
+                    .send(SessionCommand::ShutdownAndRelease { reply: ack_tx }),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
             waiters.push(ack_rx);
         }
     }

@@ -219,28 +219,56 @@ function Stop-RunningProxy {
         $stopExit = 0
         $ranStop = $false
 
-        $helpOutput = (& $CandidateBin daemon stop --help 2>$helpErrPath | Out-String)
-        $helpExit = $LASTEXITCODE
+        $helpExit = 1
+        $helpOutput = ''
+        try {
+            $global:LASTEXITCODE = 0
+            $helpOutput = (& $CandidateBin daemon stop --help 2>$helpErrPath | Out-String)
+            $helpExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+        } catch {
+            $helpExit = 1
+        }
         $global:LASTEXITCODE = 0
 
+        $usedCandidateDrain = $false
         if ($helpExit -eq 0 -and $helpOutput -match '--drain-clients') {
-            $stopOut = (& $CandidateBin daemon stop --drain-clients --force 2>$stopErrPath | Out-String).Trim()
-            $stopExit = $LASTEXITCODE
-            $ranStop = $true
-        } elseif (Test-Path -LiteralPath $ExistingBin) {
-            $oldHelpOutput = (& $ExistingBin daemon stop --help 2>$helpErrPath | Out-String)
-            $oldHelpExit = $LASTEXITCODE
+            try {
+                $global:LASTEXITCODE = 0
+                $stopOut = (& $CandidateBin daemon stop --drain-clients --force 2>$stopErrPath | Out-String).Trim()
+                $stopExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+                $ranStop = $true
+                $usedCandidateDrain = $true
+            } catch {
+                $stopExit = 1
+                $ranStop = $true
+                $usedCandidateDrain = $true
+            }
+            $global:LASTEXITCODE = 0
+        }
+
+        if ((-not $ranStop -or ($usedCandidateDrain -and $stopExit -ne 0)) -and (Test-Path -LiteralPath $ExistingBin)) {
+            $oldHelpExit = 1
+            $oldHelpOutput = ''
+            try {
+                $global:LASTEXITCODE = 0
+                $oldHelpOutput = (& $ExistingBin daemon stop --help 2>$helpErrPath | Out-String)
+                $oldHelpExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+            } catch {
+                $oldHelpExit = 1
+            }
             $global:LASTEXITCODE = 0
 
-            if ($oldHelpExit -eq 0 -and $oldHelpOutput -match '--drain-clients') {
+            $global:LASTEXITCODE = 0
+            if (-not $usedCandidateDrain -and $oldHelpExit -eq 0 -and $oldHelpOutput -match '--drain-clients') {
                 $stopOut = (& $ExistingBin daemon stop --drain-clients --force 2>$stopErrPath | Out-String).Trim()
-                $stopExit = $LASTEXITCODE
+                $stopExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
                 $ranStop = $true
             } else {
                 $stopOut = (& $ExistingBin daemon stop 2>$stopErrPath | Out-String).Trim()
-                $stopExit = $LASTEXITCODE
+                $stopExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
                 $ranStop = $true
             }
+            $global:LASTEXITCODE = 0
         }
 
         if ($ranStop) {

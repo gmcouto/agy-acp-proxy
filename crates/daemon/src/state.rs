@@ -612,6 +612,8 @@ impl DaemonState {
             };
         }
 
+        let daemon_pid = std::process::id();
+        let deadline = tokio::time::Instant::now() + timeout;
         let grace_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
         let drain_event = IpcPushEvent::DrainAndExit {
             reason: reason.to_owned(),
@@ -620,15 +622,17 @@ impl DaemonState {
         let initial_senders: Vec<IpcConnectionSender> =
             tracked.values().map(|t| t.sender.clone()).collect();
         for sender in initial_senders {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(200),
-                sender.send_push(drain_event.clone()),
-            )
-            .await;
+            let send_budget = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_millis(200));
+            if send_budget.is_zero() {
+                let _ = sender.try_send_push(drain_event.clone());
+            } else {
+                let _ =
+                    tokio::time::timeout(send_budget, sender.send_push(drain_event.clone())).await;
+            }
         }
 
-        let daemon_pid = std::process::id();
-        let deadline = tokio::time::Instant::now() + timeout;
         let mut drained: HashSet<ConnectionId> = HashSet::new();
 
         loop {
@@ -657,18 +661,19 @@ impl DaemonState {
             };
 
             for latecomer in latecomers {
-                let remaining_ms = deadline
-                    .saturating_duration_since(tokio::time::Instant::now())
-                    .as_millis()
-                    .min(u64::MAX as u128) as u64;
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(200),
-                    latecomer.sender.send_push(IpcPushEvent::DrainAndExit {
-                        reason: reason.to_owned(),
-                        grace_ms: remaining_ms,
-                    }),
-                )
-                .await;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let remaining_ms = remaining.as_millis().min(u64::MAX as u128) as u64;
+                let event = IpcPushEvent::DrainAndExit {
+                    reason: reason.to_owned(),
+                    grace_ms: remaining_ms,
+                };
+                let send_budget = remaining.min(Duration::from_millis(200));
+                if send_budget.is_zero() {
+                    let _ = latecomer.sender.try_send_push(event);
+                } else {
+                    let _ =
+                        tokio::time::timeout(send_budget, latecomer.sender.send_push(event)).await;
+                }
                 tracked.insert(latecomer.conn_id, latecomer);
             }
 
@@ -713,6 +718,10 @@ impl DaemonState {
             }
         }
 
+        let connected_at_end: HashSet<ConnectionId> = {
+            let guard = self.ipc_connections.read().await;
+            guard.keys().copied().collect()
+        };
         let mut remaining: Vec<ForceKillCandidate> = tracked
             .values()
             .filter(|t| !drained.contains(&t.conn_id))
@@ -720,6 +729,7 @@ impl DaemonState {
                 conn_id: t.conn_id,
                 pid: t.pid,
                 start_time_secs: t.start_time_secs,
+                still_connected: connected_at_end.contains(&t.conn_id),
             })
             .collect();
         remaining.sort_by_key(|t| t.conn_id);
@@ -1349,6 +1359,7 @@ struct ForceKillCandidate {
     conn_id: ConnectionId,
     pid: u32,
     start_time_secs: Option<u64>,
+    still_connected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1508,7 +1519,12 @@ fn force_terminate_verified_targets_with<B: ProcessControlBackend>(
         }
 
         let Some(snap) = backend.probe(target.pid) else {
-            // Process already exited cleanly right at deadline.
+            if target.still_connected {
+                // Active IPC connection whose PID cannot be probed (e.g., cross-namespace or
+                // mismatched PID): never count it as cleanly drained.
+                still_remaining.push(target);
+            }
+            // Otherwise the disconnected process already exited cleanly right at deadline.
             continue;
         };
         if !is_process_status_alive(snap.status) {
@@ -1555,19 +1571,49 @@ fn force_terminate_verified_targets_with<B: ProcessControlBackend>(
     let mut terminated_pids = Vec::new();
     let mut terminated_conns = 0usize;
 
-    // Phase A: Batch terminate all verified unique PIDs.
+    // Phase A: Re-verify identity immediately before sending each termination signal in a batch.
     let mut signaled_pids: HashSet<u32> = HashSet::new();
-    for target in &verified {
-        if signaled_pids.insert(target.pid) {
-            let _ = backend.send_term(target.pid);
+    let mut active_verified: Vec<ForceKillCandidate> = Vec::with_capacity(verified.len());
+    for target in verified {
+        if signaled_pids.contains(&target.pid) {
+            active_verified.push(target);
+            continue;
         }
+        backend.refresh(&[target.pid], true);
+        let Some(snap) = backend.probe(target.pid) else {
+            if target.still_connected {
+                still_remaining.push(target);
+            }
+            continue;
+        };
+        if !is_process_status_alive(snap.status) {
+            continue;
+        }
+        let identity_ok = Some(snap.start_time) == target.start_time_secs
+            && snap.exe.as_deref().is_some_and(is_allowed_proxy_exe_path);
+        if !identity_ok {
+            still_remaining.push(target);
+            continue;
+        }
+        signaled_pids.insert(target.pid);
+        let _ = backend.send_term(target.pid);
+        active_verified.push(target);
+    }
+
+    if active_verified.is_empty() {
+        still_remaining.sort_by_key(|t| t.conn_id);
+        return ForceTerminateOutcome {
+            force_terminated_pids: Vec::new(),
+            force_terminated_conns: 0,
+            still_remaining,
+        };
     }
 
     // Phase B: Collective exit poll.
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut survivors = poll_verified_targets_for_exit(
         backend,
-        verified,
+        active_verified,
         phase_timeout,
         poll_interval,
         &mut terminated_pids_set,
@@ -1730,6 +1776,20 @@ mod tests {
             conn_id: ConnectionId(conn_id),
             pid,
             start_time_secs,
+            still_connected: false,
+        }
+    }
+
+    fn connected_candidate(
+        conn_id: u64,
+        pid: u32,
+        start_time_secs: Option<u64>,
+    ) -> ForceKillCandidate {
+        ForceKillCandidate {
+            conn_id: ConnectionId(conn_id),
+            pid,
+            start_time_secs,
+            still_connected: true,
         }
     }
 
@@ -1837,13 +1897,23 @@ mod tests {
                 kill_count: 0,
             },
         );
-        // 8 & 9. Two verified targets (one regular exe, one Windows rename-aside shim) -> batched kill.
+        // 8 & 9. Two verified targets (one regular exe, one rename-aside shim) -> batched kill.
+        #[cfg(windows)]
+        let (verified_exe_1, verified_exe_2) = (
+            PathBuf::from(r"C:\Tools\agy-acp-proxy.exe"),
+            PathBuf::from(r"C:\data\bin\.agy.exe.old-deadbeef"),
+        );
+        #[cfg(not(windows))]
+        let (verified_exe_1, verified_exe_2) = (
+            PathBuf::from("/tools/agy-acp-proxy.exe"),
+            PathBuf::from("/data/bin/.agy.exe.old-deadbeef"),
+        );
         backend.insert(
             3001,
             FakeProc {
                 status: sysinfo::ProcessStatus::Sleep,
                 start_time: 600,
-                exe: Some(PathBuf::from(r"C:\Tools\agy-acp-proxy.exe")),
+                exe: Some(verified_exe_1),
                 die_on_term: true,
                 #[cfg(unix)]
                 die_on_kill: true,
@@ -1856,7 +1926,7 @@ mod tests {
             FakeProc {
                 status: sysinfo::ProcessStatus::Run,
                 start_time: 601,
-                exe: Some(PathBuf::from(r"C:\data\bin\.agy.exe.old-deadbeef")),
+                exe: Some(verified_exe_2),
                 die_on_term: true,
                 #[cfg(unix)]
                 die_on_kill: true,
@@ -1980,5 +2050,126 @@ mod tests {
         assert_eq!(outcome.force_terminated_conns, 0);
         assert!(outcome.still_remaining.is_empty());
         assert_eq!(backend.procs[&4001].term_count, 0);
+    }
+
+    #[test]
+    fn force_terminate_preserves_still_connected_unprobeable_pid() {
+        let mut backend = FakeBackend::new();
+        let outcome = force_terminate_verified_targets_with(
+            &mut backend,
+            vec![
+                connected_candidate(1, 5555, Some(100)),
+                candidate(2, 5556, Some(100)),
+            ],
+            1000,
+            1001,
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        );
+        assert!(outcome.force_terminated_pids.is_empty());
+        assert_eq!(outcome.force_terminated_conns, 0);
+        assert_eq!(
+            outcome.still_remaining,
+            vec![connected_candidate(1, 5555, Some(100))]
+        );
+    }
+
+    #[test]
+    fn force_terminate_deduplicates_signals_for_multiple_connections_on_same_pid() {
+        let mut backend = FakeBackend::new();
+        backend.insert(
+            6001,
+            FakeProc {
+                status: sysinfo::ProcessStatus::Sleep,
+                start_time: 900,
+                exe: Some(PathBuf::from("/usr/local/bin/agy-acp-proxy")),
+                die_on_term: true,
+                #[cfg(unix)]
+                die_on_kill: true,
+                term_count: 0,
+                kill_count: 0,
+            },
+        );
+        let outcome = force_terminate_verified_targets_with(
+            &mut backend,
+            vec![
+                connected_candidate(10, 6001, Some(900)),
+                connected_candidate(11, 6001, Some(900)),
+            ],
+            1000,
+            1001,
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        );
+        assert_eq!(outcome.force_terminated_pids, vec![6001]);
+        assert_eq!(outcome.force_terminated_conns, 2);
+        assert!(outcome.still_remaining.is_empty());
+        assert_eq!(backend.procs[&6001].term_count, 1);
+    }
+
+    #[test]
+    fn force_terminate_handles_stubborn_survivors_and_unix_sigkill_escalation() {
+        let mut backend = FakeBackend::new();
+        // Stubborn survivor that ignores both TERM and (on Unix) KILL.
+        backend.insert(
+            7001,
+            FakeProc {
+                status: sysinfo::ProcessStatus::Run,
+                start_time: 1000,
+                exe: Some(PathBuf::from("/usr/local/bin/agy")),
+                die_on_term: false,
+                #[cfg(unix)]
+                die_on_kill: false,
+                term_count: 0,
+                kill_count: 0,
+            },
+        );
+        // Target that ignores TERM and dies on Unix SIGKILL.
+        #[cfg(unix)]
+        backend.insert(
+            7002,
+            FakeProc {
+                status: sysinfo::ProcessStatus::Run,
+                start_time: 1001,
+                exe: Some(PathBuf::from("/usr/local/bin/agy-acp-proxy")),
+                die_on_term: false,
+                die_on_kill: true,
+                term_count: 0,
+                kill_count: 0,
+            },
+        );
+
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut candidates = vec![connected_candidate(1, 7001, Some(1000))];
+        #[cfg(unix)]
+        candidates.push(connected_candidate(2, 7002, Some(1001)));
+
+        let outcome = force_terminate_verified_targets_with(
+            &mut backend,
+            candidates,
+            1000,
+            1001,
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+        );
+
+        assert_eq!(backend.procs[&7001].term_count, 1);
+        assert_eq!(
+            outcome.still_remaining,
+            vec![connected_candidate(1, 7001, Some(1000))]
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(backend.procs[&7001].kill_count, 1);
+            assert_eq!(backend.procs[&7002].term_count, 1);
+            assert_eq!(backend.procs[&7002].kill_count, 1);
+            assert_eq!(outcome.force_terminated_pids, vec![7002]);
+            assert_eq!(outcome.force_terminated_conns, 1);
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(outcome.force_terminated_pids.is_empty());
+            assert_eq!(outcome.force_terminated_conns, 0);
+        }
     }
 }

@@ -1434,14 +1434,14 @@ mod tests {
 
         for allowed in [
             "/usr/local/bin/agy-acp-proxy",
-            r"C:\Users\Alice\bin\agy-acp-proxy.exe",
+            "/tools/agy-acp-proxy.exe",
             "/home/alice/.local/share/agy-acp-proxy/bin/agy",
-            r"C:\Users\Alice\AppData\Local\agy-acp-proxy\bin\agy.exe",
+            "/data/bin/agy.exe",
             "/opt/antigravity/antigravity",
-            r"C:\Tools\ANTIGRAVITY.EXE",
-            r"C:\Users\Alice\AppData\Local\agy-acp-proxy\bin\.agy.exe.old-1234abcd",
+            "/tools/ANTIGRAVITY.EXE",
+            "/data/bin/.agy.exe.old-1234abcd",
             "/tmp/bin/.agy.old-1234",
-            r"C:\Users\Alice\.local\bin\.agy-acp-proxy.exe.old-abcd",
+            "/local/bin/.agy-acp-proxy.exe.old-abcd",
             "/usr/local/bin/.agy-acp-proxy.old-9999",
             "/usr/local/bin/agy-acp-proxy (deleted)",
             "/home/alice/.local/share/agy-acp-proxy/bin/agy (deleted)",
@@ -1452,13 +1452,27 @@ mod tests {
             );
         }
 
+        #[cfg(windows)]
+        for allowed_win in [
+            r"C:\Users\Alice\bin\agy-acp-proxy.exe",
+            r"C:\Users\Alice\AppData\Local\agy-acp-proxy\bin\agy.exe",
+            r"C:\Tools\ANTIGRAVITY.EXE",
+            r"C:\Users\Alice\AppData\Local\agy-acp-proxy\bin\.agy.exe.old-1234abcd",
+            r"C:\Users\Alice\.local\bin\.agy-acp-proxy.exe.old-abcd",
+        ] {
+            assert!(
+                is_allowed_proxy_exe_path(Path::new(allowed_win)),
+                "expected allowed Windows proxy exe path: {allowed_win}"
+            );
+        }
+
         for rejected in [
             "",
-            r"C:\Windows\System32\notepad.exe",
+            "/windows/system32/notepad.exe",
             "/usr/bin/python",
             "/bin/bash",
-            r"C:\Tools\agy-other.exe",
-            r"C:\target\debug\deps\e2e-abc123.exe",
+            "/tools/agy-other.exe",
+            "/target/debug/deps/e2e-abc123.exe",
             "/tmp/target/debug/deps/cli_smoke-deadbeef",
         ] {
             assert!(
@@ -1466,6 +1480,22 @@ mod tests {
                 "expected rejected exe path: {rejected}"
             );
         }
+
+        #[cfg(windows)]
+        for rejected_win in [
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Tools\agy-other.exe",
+            r"C:\target\debug\deps\e2e-abc123.exe",
+        ] {
+            assert!(
+                !is_allowed_proxy_exe_path(Path::new(rejected_win)),
+                "expected rejected Windows exe path: {rejected_win}"
+            );
+        }
+
+        // On Unix, a backslash is a literal filename byte, never a directory separator.
+        #[cfg(not(windows))]
+        assert!(!is_allowed_proxy_exe_path(Path::new(r"/tmp/evil\agy")));
 
         // The cargo test runner executable is never an allowed proxy exe.
         assert_eq!(process_identity_if_allowed_proxy(std::process::id()), None);
