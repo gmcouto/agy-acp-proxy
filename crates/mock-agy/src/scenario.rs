@@ -498,6 +498,9 @@ pub struct MockScenario {
     pub emit_replay_on_resume: bool,
     /// Emit `config_option_update` during `session/resume` (for proxy config rewrite tests).
     pub emit_config_option_update_on_resume: bool,
+    /// When `true`, `session/set_config_option("model", ...)` returns `Ok` with the unchanged
+    /// `configOptions` snapshot without actually switching models (for silent-mismatch tests).
+    pub ignore_model_switch: bool,
     /// `<profile>/mcp/<server>` names whose mtime should be updated on session start/resume/prompt.
     pub mcp_servers_to_touch: Vec<String>,
     /// Pre-seeded sessions written into `conversations/<id>.db` on startup.

@@ -172,8 +172,7 @@ impl DaemonError {
             Self::PreconditionFailed(_) => IpcErrorCode::InvalidRequest,
             Self::Timeout(_) => IpcErrorCode::Internal,
             Self::Routing(r) => match r {
-                RoutingError::NoAccountsConfigured => IpcErrorCode::NoEligibleAccount,
-                RoutingError::AllAccountsUnauthenticated => {
+                RoutingError::NoAccountsConfigured | RoutingError::AllAccountsUnauthenticated => {
                     IpcErrorCode::AllAccountsUnauthenticated
                 }
                 RoutingError::AllAccountsCooledDown { .. } => IpcErrorCode::AllAccountsCooledDown,
@@ -238,5 +237,48 @@ pub fn control_error_to_ipc_response(err: ControlError) -> IpcResponse {
             code: IpcErrorCode::Internal,
             message,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routing_errors_map_to_expected_ipc_error_codes() {
+        let cases = [
+            (
+                RoutingError::NoAccountsConfigured,
+                IpcErrorCode::AllAccountsUnauthenticated,
+            ),
+            (
+                RoutingError::AllAccountsUnauthenticated,
+                IpcErrorCode::AllAccountsUnauthenticated,
+            ),
+            (
+                RoutingError::AllAccountsCooledDown {
+                    earliest_reset_at: None,
+                },
+                IpcErrorCode::AllAccountsCooledDown,
+            ),
+            (
+                RoutingError::NoEntitledAccount {
+                    model_id: "gemini-pro-orchestrator-neon".to_owned(),
+                },
+                IpcErrorCode::NoEntitledAccount,
+            ),
+            (
+                RoutingError::Internal("boom".to_owned()),
+                IpcErrorCode::Internal,
+            ),
+        ];
+
+        for (routing_err, expected_code) in cases {
+            let resp = DaemonError::Routing(routing_err).into_ipc_response();
+            match resp {
+                IpcResponse::Error { code, .. } => assert_eq!(code, expected_code),
+                other => panic!("expected IpcResponse::Error, got {other:?}"),
+            }
+        }
     }
 }

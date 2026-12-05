@@ -84,13 +84,13 @@ impl ProxySessionError {
             Self::UpstreamRpc(err) => err.clone(),
             Self::DaemonRejected { code, message } => match code {
                 IpcErrorCode::AllAccountsUnauthenticated => auth_required_rpc_error(web_ui_url),
+                IpcErrorCode::NotFound => JsonRpcError::new(RESOURCE_NOT_FOUND, message.clone()),
+                IpcErrorCode::InvalidRequest => JsonRpcError::new(INVALID_PARAMS, message.clone()),
                 IpcErrorCode::AllAccountsCooledDown
                 | IpcErrorCode::NoEntitledAccount
                 | IpcErrorCode::NoEligibleAccount
-                | IpcErrorCode::SessionLocked => JsonRpcError::new(AUTH_REQUIRED, message.clone()),
-                IpcErrorCode::NotFound => JsonRpcError::new(RESOURCE_NOT_FOUND, message.clone()),
-                IpcErrorCode::InvalidRequest => JsonRpcError::new(INVALID_PARAMS, message.clone()),
-                IpcErrorCode::Unauthorized
+                | IpcErrorCode::SessionLocked
+                | IpcErrorCode::Unauthorized
                 | IpcErrorCode::Forbidden
                 | IpcErrorCode::Conflict
                 | IpcErrorCode::Internal => JsonRpcError::new(INTERNAL_ERROR, message.clone()),
@@ -136,4 +136,48 @@ pub fn auth_required_rpc_error(web_ui_url: Option<&str>) -> JsonRpcError {
         message,
         serde_json::json!({ "reason": "AUTH_REQUIRED" }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_rejected_only_maps_all_accounts_unauthenticated_to_auth_required() {
+        let auth_err = ProxySessionError::DaemonRejected {
+            code: IpcErrorCode::AllAccountsUnauthenticated,
+            message: "no authenticated accounts".to_owned(),
+        }
+        .to_json_rpc_error(Some("http://127.0.0.1:4242/#token=secret"));
+        assert_eq!(auth_err.code, AUTH_REQUIRED);
+        assert!(auth_err.message.contains("http://127.0.0.1:4242/"));
+        assert!(!auth_err.message.contains("secret"));
+
+        for (code, msg) in [
+            (
+                IpcErrorCode::NoEntitledAccount,
+                "no eligible account supports model 'gemini-pro-orchestrator-neon'",
+            ),
+            (
+                IpcErrorCode::AllAccountsCooledDown,
+                "all eligible accounts are currently cooled down",
+            ),
+            (IpcErrorCode::NoEligibleAccount, "no eligible account"),
+            (
+                IpcErrorCode::SessionLocked,
+                "session locked by another process",
+            ),
+        ] {
+            let rpc = ProxySessionError::DaemonRejected {
+                code,
+                message: msg.to_owned(),
+            }
+            .to_json_rpc_error(Some("http://127.0.0.1:4242"));
+            assert_eq!(
+                rpc.code, INTERNAL_ERROR,
+                "{code:?} must map to INTERNAL_ERROR (-32603), never AUTH_REQUIRED (-32000)"
+            );
+            assert_eq!(rpc.message, msg);
+        }
+    }
 }

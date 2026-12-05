@@ -618,7 +618,9 @@ impl AcpServer {
                 let requested = value
                     .as_str()
                     .ok_or_else(|| (-32602, "'model' value must be a string".to_owned(), None))?;
-                self.apply_model_selection(&session_id, requested)?;
+                if !self.scenario.ignore_model_switch {
+                    self.apply_model_selection(&session_id, requested)?;
+                }
             }
             "thought_level" => {
                 let requested = value.as_str().ok_or_else(|| {

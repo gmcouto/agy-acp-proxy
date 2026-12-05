@@ -274,13 +274,10 @@ impl CachedRuntimeConfig {
         selected_model: &str,
         fallback_options: &[SessionConfigOption],
     ) -> Option<ThoughtLevelOption> {
-        self.resolve_model_selection(selected_model, fallback_options)
-            .ok()
-            .and_then(|res| res.thought_level_descriptor)
-            .or_else(|| {
-                find_thought_level_config_option(fallback_options)
-                    .and_then(|opt| opt.to_core_thought_level())
-            })
+        match self.resolve_model_selection(selected_model, fallback_options) {
+            Ok(res) => res.thought_level_descriptor,
+            Err(_) => fallback_thought_level_if_model_matches(fallback_options, selected_model),
+        }
     }
 
     /// Rewrites an upstream or synthesized `configOptions` list with the merged union model
@@ -557,10 +554,13 @@ fn fallback_thought_level_if_model_matches(
     fallback_options: &[SessionConfigOption],
     model_id: &str,
 ) -> Option<ThoughtLevelOption> {
+    if model_id.is_empty() {
+        return None;
+    }
     let current = find_model_config_option(fallback_options)
         .and_then(|m| m.current_value_str())
         .unwrap_or_default();
-    if current == model_id || current.is_empty() {
+    if current == model_id {
         find_thought_level_config_option(fallback_options).and_then(|o| o.to_core_thought_level())
     } else {
         None
@@ -976,6 +976,128 @@ mod tests {
                 .unwrap()
                 .current_value_str(),
             Some("my-custom-preview")
+        );
+    }
+
+    #[test]
+    fn thought_level_for_model_does_not_leak_default_models_thought_level_onto_models_without_it() {
+        let cfg = sample_runtime_config(None);
+        // Realistic session `base_options` where the default model (`gemini-3.8-flash`) exposes
+        // `thought_level`, while `claude-opus-4-6-thinking` in the catalog has `thought_level: None`.
+        let base_options = vec![
+            SessionConfigOption {
+                id: Some("model".to_owned()),
+                config_id: None,
+                name: "Model".to_owned(),
+                description: None,
+                category: Some("model".to_owned()),
+                option_type: "select".to_owned(),
+                current_value: Some(Value::String("gemini-3.8-flash".to_owned())),
+                options: Some(SelectOptions::Flat(vec![SelectOptionItem {
+                    value: "gemini-3.8-flash".to_owned(),
+                    name: "Gemini 3.8 Flash".to_owned(),
+                    description: None,
+                    meta: None,
+                    extra: Map::new(),
+                }])),
+                meta: None,
+                extra: Map::new(),
+            },
+            SessionConfigOption {
+                id: Some("thought_level".to_owned()),
+                config_id: None,
+                name: "Thinking Level".to_owned(),
+                description: None,
+                category: Some("thought_level".to_owned()),
+                option_type: "select".to_owned(),
+                current_value: Some(Value::String("medium".to_owned())),
+                options: Some(SelectOptions::Flat(vec![
+                    SelectOptionItem {
+                        value: "low".to_owned(),
+                        name: "Low".to_owned(),
+                        description: None,
+                        meta: None,
+                        extra: Map::new(),
+                    },
+                    SelectOptionItem {
+                        value: "medium".to_owned(),
+                        name: "Medium".to_owned(),
+                        description: None,
+                        meta: None,
+                        extra: Map::new(),
+                    },
+                ])),
+                meta: None,
+                extra: Map::new(),
+            },
+        ];
+
+        assert!(
+            cfg.thought_level_for_model("claude-opus-4-6-thinking", &base_options)
+                .is_none(),
+            "model with thought_level=None in catalog must not inherit default model's thought_level"
+        );
+
+        let mut model = Some("gemini-3.8-flash".to_owned());
+        let mut routing = Some("gemini-3.8-flash".to_owned());
+        let mut thought = Some("medium".to_owned());
+        let mut mode = None;
+        let mut extra = Map::new();
+
+        let switch_req = SetConfigOptionRequest::select(
+            AcpGeneration::Gen1,
+            "00000000-0000-4000-8000-000000000002",
+            "model",
+            "claude-opus-4-6-thinking",
+        );
+        let switch_resp = cfg
+            .apply_deferred_set_config_option(
+                &switch_req,
+                &base_options,
+                &mut model,
+                &mut routing,
+                &mut thought,
+                &mut mode,
+                &mut extra,
+                AcpGeneration::Gen1,
+            )
+            .expect("model switch must succeed");
+        assert!(thought.is_none());
+        assert!(
+            find_thought_level_config_option(&switch_resp.config_options).is_none(),
+            "rewritten configOptions must strip stale thought_level when active model has none"
+        );
+
+        // A follow-up `thought_level` mutation against this model must be rejected instead of
+        // being accepted via `base_options` fallback.
+        let tl_req = SetConfigOptionRequest::select(
+            AcpGeneration::Gen1,
+            "00000000-0000-4000-8000-000000000002",
+            "thought_level",
+            "low",
+        );
+        let tl_err = cfg
+            .apply_deferred_set_config_option(
+                &tl_req,
+                &base_options,
+                &mut model,
+                &mut routing,
+                &mut thought,
+                &mut mode,
+                &mut extra,
+                AcpGeneration::Gen1,
+            )
+            .expect_err("thought_level must be rejected for models without thought_level");
+        assert!(tl_err.contains("does not support 'thought_level'"));
+        assert!(thought.is_none());
+
+        // Partial model-less `fallback_options` carrying only `thought_level` must also never leak
+        // onto a catalog model whose `thought_level` is `None`.
+        let modelless_fallback = vec![base_options[1].clone()];
+        assert!(
+            cfg.thought_level_for_model("claude-opus-4-6-thinking", &modelless_fallback)
+                .is_none(),
+            "model-less fallback_options must not leak thought_level onto models without it"
         );
     }
 }

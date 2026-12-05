@@ -8,9 +8,9 @@ use std::time::Duration;
 use agy_proxy_acp_protocol::{AcpReader, AcpWriter, JsonRpcId, JsonRpcMessage, JsonRpcRequest};
 use agy_proxy_core::test_support::resolve_mock_agy_bin;
 use agy_proxy_core::{
-    AccountId, AccountRecord, AuthStatus, CooldownReason, CooldownRecord, DaemonDiscoveryInfo,
-    DaemonSettings, DaemonSettingsPatch, IPC_PROTOCOL_VERSION, IpcClientRole, IpcErrorCode,
-    IpcPushEvent, IpcRequest, IpcResponse, ModelEntitlement, PROXY_BINARY_VERSION,
+    AccountId, AccountRecord, AuthStatus, CooldownReason, CooldownRecord, CooldownScope,
+    DaemonDiscoveryInfo, DaemonSettings, DaemonSettingsPatch, IPC_PROTOCOL_VERSION, IpcClientRole,
+    IpcErrorCode, IpcPushEvent, IpcRequest, IpcResponse, ModelEntitlement, PROXY_BINARY_VERSION,
     ProxyRuntimeConfig, ProxySettingsPatch, RoutingError, TurnOutcomeClassification,
     account_home_dir, data_dir_hash, default_shared_root, normalize_path_best_effort,
 };
@@ -931,6 +931,7 @@ impl IpcServerHandler for TestDaemonState {
             }
             IpcRequest::RecordTurnOutcome {
                 account_id,
+                model_id,
                 classification,
                 ..
             } => {
@@ -967,7 +968,20 @@ impl IpcServerHandler for TestDaemonState {
                             )
                             .await;
                     }
-                    TurnOutcomeClassification::UnentitledModel404 => {}
+                    TurnOutcomeClassification::UnentitledModel404 => {
+                        if let Some(model) = model_id {
+                            let _ = self
+                                .storage
+                                .upsert_cooldown(CooldownRecord {
+                                    account_id,
+                                    scope: CooldownScope::Model(model),
+                                    reason: CooldownReason::UnentitledModel404,
+                                    reset_at: None,
+                                    created_at: Utc::now(),
+                                })
+                                .await;
+                        }
+                    }
                     TurnOutcomeClassification::AccountAuthFailed {
                         subscription_required,
                     } => {
