@@ -2810,3 +2810,363 @@ async fn e2e_cli_proxy_set_env_injection_and_live_child_recycle_on_disable() {
         "daemon exited cleanly (status={daemon_status:?}): {daemon_err}"
     );
 }
+
+#[tokio::test]
+async fn e2e_daemon_stop_drains_live_acp_client_and_releases_child() {
+    let env = E2eEnv::new();
+    let trace_file = env.root.join("drain-trace.ndjson");
+
+    env.seed_accounts(
+        vec![SeedAccountSpec::healthy(
+            "acct-1",
+            0,
+            Some(json!({
+                "version": "1.5.22",
+                "trace_file": trace_file,
+                "turns": [{
+                    "action": "success",
+                    "reply": "Warm reply before drain"
+                }]
+            })),
+        )],
+        |_| {},
+    )
+    .await;
+
+    let mut daemon_guard = env.spawn_daemon_start(&[]).await;
+    let ws = env.workspace_dir("drain-ws");
+
+    let mut client = env.spawn_acp_client(&[]).await;
+    let (init_res, _) = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    assert!(init_res.is_ok(), "initialize failed: {init_res:?}");
+
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.expect("session/new")["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    let (turn_res, side) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "hello before drain" }]
+            })),
+        )
+        .await;
+    assert_eq!(turn_res.expect("turn 1")["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&side).contains("Warm reply before drain"));
+
+    // Extract the live session's upstream `mock-agy` PID (the latest `acp` spawn in the trace,
+    // skipping any earlier transient metadata-discovery probe spawn).
+    let trace_raw = fs::read_to_string(&trace_file).expect("read trace_file");
+    let mock_pid = trace_raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| {
+            (v.get("event").and_then(Value::as_str) == Some("spawn")
+                && v.get("mode").and_then(Value::as_str) == Some("acp"))
+            .then(|| v.get("pid").and_then(Value::as_u64))
+            .flatten()
+        })
+        .next_back()
+        .expect("spawned mock-agy acp pid") as u32;
+    assert!(
+        agy_proxy_ipc::is_pid_alive(mock_pid),
+        "mock-agy child pid {mock_pid} should be alive before drain"
+    );
+
+    // Run `agy-acp-proxy daemon stop --drain-clients` BEFORE reaping `client.child`!
+    // On Linux/macOS this leaves the exited `acp` child as a zombie until `wait()` below,
+    // directly exercising zombie-safe OS exit detection.
+    let stop_data_dir = env.data_dir.clone();
+    let stop_home = env.isolated_home.clone();
+    let stop_local = env.isolated_local_appdata.clone();
+    let stop_xdg = env.isolated_xdg_data.clone();
+    let stop_t3 = env.isolated_t3_state.clone();
+    let stop_mock_bin = env.mock_bin_dir.clone();
+    let stop_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(proxy_bin());
+        cmd.args(["daemon", "stop", "--drain-clients"])
+            .env_remove(AGY_ACP_PROXY_ACTIVE_ENV)
+            .env(AGY_ACP_PROXY_DATA_DIR_ENV, &stop_data_dir)
+            .env("HOME", &stop_home)
+            .env("USERPROFILE", &stop_home)
+            .env("LOCALAPPDATA", &stop_local)
+            .env("APPDATA", &stop_local)
+            .env("XDG_DATA_HOME", &stop_xdg)
+            .env("T3CODE_STATE_DIR", &stop_t3)
+            .env("T3CODE_HOME", &stop_t3)
+            .env("PATH", join_path_dirs(&[&stop_mock_bin]));
+        cmd.output().expect("run daemon stop --drain-clients")
+    })
+    .await
+    .expect("join stop task");
+
+    let stop_stdout = String::from_utf8_lossy(&stop_out.stdout);
+    let stop_stderr = String::from_utf8_lossy(&stop_out.stderr);
+    assert!(
+        stop_out.status.success(),
+        "daemon stop --drain-clients failed: stdout={stop_stdout} stderr={stop_stderr}"
+    );
+    assert!(
+        stop_stdout.contains("Drained 1/1 active ACP client(s)."),
+        "expected Drained 1/1 in stdout, got: {stop_stdout} (stderr={stop_stderr})"
+    );
+    assert!(
+        stop_stdout.contains("Daemon stopped."),
+        "expected Daemon stopped. in stdout, got: {stop_stdout}"
+    );
+
+    // Verify `acp` stdout stayed strictly valid JSON-RPC until clean EOF, then reap `acp` child.
+    let eof = tokio::time::timeout(Duration::from_secs(5), client.reader.read_message())
+        .await
+        .expect("read acp stdout eof timeout")
+        .expect("acp stdout remained valid JSON-RPC until EOF");
+    assert!(eof.is_none());
+
+    let mut acp_child = client.child.take().expect("acp child");
+    let acp_status = tokio::time::timeout(Duration::from_secs(5), acp_child.wait())
+        .await
+        .expect("wait acp exit")
+        .expect("acp wait ok");
+    assert!(acp_status.success(), "acp must exit 0, got {acp_status:?}");
+
+    let daemon_status = daemon_guard.wait_exit().await;
+    assert!(daemon_status.success());
+
+    assert!(
+        !agy_proxy_ipc::is_pid_alive(mock_pid),
+        "upstream mock-agy child pid {mock_pid} must be dead after drain"
+    );
+    let runtime_paths = RuntimePaths::resolve(&env.data_dir).expect("runtime paths");
+    assert!(!is_daemon_lock_held(&runtime_paths).expect("lock check"));
+}
+
+#[tokio::test]
+async fn e2e_same_binary_daemon_restart_reconnects_live_acp_client() {
+    let env = E2eEnv::new();
+
+    env.seed_accounts(
+        vec![SeedAccountSpec::healthy(
+            "acct-1",
+            0,
+            Some(json!({
+                "version": "1.5.22",
+                "repeat_last_turn": true,
+                "turns": [
+                    { "action": "success", "reply": "Turn 1 on daemon #1" },
+                    { "action": "success", "reply": "Turn 2 after hot daemon restart!" }
+                ]
+            })),
+        )],
+        |_| {},
+    )
+    .await;
+
+    let mut daemon1 = env.spawn_daemon_start(&[]).await;
+    let ws = env.workspace_dir("hot-restart-ws");
+
+    // Widen reconnect window on loaded CI runners so multi-step daemon stop + start never races
+    // the 6 s production default.
+    let mut client = env
+        .spawn_acp_client(&[("AGY_ACP_PROXY_RECONNECT_WINDOW_MS", "30000")])
+        .await;
+    let (init_res, _) = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    assert!(init_res.is_ok());
+
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.expect("session/new")["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    let (t1, s1) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "turn 1" }]
+            })),
+        )
+        .await;
+    assert_eq!(t1.expect("turn 1")["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&s1).contains("Turn 1 on daemon #1"));
+
+    // Stop daemon 1 WITHOUT draining ACP clients, then immediately start daemon 2.
+    let stop_out = env.run_cli_ok(&["daemon", "stop", "--no-drain-clients"]);
+    assert!(
+        String::from_utf8_lossy(&stop_out.stdout).contains("Daemon stopped."),
+        "expected Daemon stopped."
+    );
+    let d1_status = daemon1.wait_exit().await;
+    assert!(d1_status.success());
+
+    let mut daemon2 = env.spawn_daemon_start(&[]).await;
+
+    // Send turn 2 on the EXISTING `acp` process -> seamlessly reconnects and succeeds!
+    let (t2, s2) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "turn 2" }]
+            })),
+        )
+        .await;
+    assert_eq!(
+        t2.expect("turn 2 must succeed without -32603")["stopReason"],
+        json!("end_turn")
+    );
+    assert!(collect_streamed_text(&s2).contains("Turn 2 after hot daemon restart!"));
+
+    // Verify daemon 2's `daemon status --json` shows the re-registered live session lock!
+    let status_out = env.run_cli_ok(&["daemon", "status", "--json"]);
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).expect("status JSON");
+    let sessions = status_json["sessions"].as_array().expect("sessions array");
+    let live_sess = sessions
+        .iter()
+        .find(|s| s["session_id"].as_str() == Some(sid.as_str()))
+        .expect("re-registered session present in daemon 2");
+    assert_eq!(live_sess["has_live_lock"], json!(true));
+
+    let (acp_exit, acp_err) = client.close_and_wait().await;
+    assert!(acp_exit.success(), "acp clean exit: {acp_err}");
+    env.stop_daemon().await;
+    let d2_status = daemon2.wait_exit().await;
+    assert!(d2_status.success());
+}
+
+#[tokio::test]
+async fn e2e_daemon_stop_legacy_daemon_without_drain_capability() {
+    use agy_proxy_core::{IPC_PROTOCOL_VERSION, IpcErrorCode, IpcRequest, IpcResponse};
+    use agy_proxy_ipc::{
+        DaemonLockGuard, IpcClientInfo, IpcServer, IpcServerConfig, IpcServerHandler,
+        generate_auth_token, write_daemon_info_atomic,
+    };
+
+    struct LegacyDaemonHandler {
+        shutdown: Arc<tokio::sync::Notify>,
+    }
+
+    impl IpcServerHandler for LegacyDaemonHandler {
+        async fn handle_request(
+            &self,
+            _client: &IpcClientInfo,
+            request: IpcRequest,
+        ) -> IpcResponse {
+            match request {
+                IpcRequest::Shutdown => {
+                    self.shutdown.notify_waiters();
+                    IpcResponse::Ok
+                }
+                IpcRequest::Ping => IpcResponse::Ok,
+                other => IpcResponse::Error {
+                    code: IpcErrorCode::InvalidRequest,
+                    message: format!("legacy v0.3.0 daemon does not support {other:?}"),
+                },
+            }
+        }
+    }
+
+    let env = E2eEnv::new();
+    let runtime_paths = RuntimePaths::resolve(&env.data_dir).expect("runtime paths");
+    let lock = DaemonLockGuard::acquire(&runtime_paths).expect("acquire lock");
+    let token = generate_auth_token().expect("token");
+    let legacy_cfg = IpcServerConfig {
+        binary_version: "0.3.0".to_owned(),
+        binary_fingerprint: None,
+        capabilities: Vec::new(),
+        ..IpcServerConfig::default()
+    };
+    let server = IpcServer::bind_with_config(&runtime_paths, &lock, token.clone(), legacy_cfg)
+        .expect("bind");
+    let info = DaemonDiscoveryInfo {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        binary_version: "0.3.0".to_owned(),
+        binary_fingerprint: None,
+        pid: std::process::id(),
+        data_dir: runtime_paths.data_dir.clone(),
+        data_dir_hash: runtime_paths.data_dir_hash.clone(),
+        ipc_endpoint: server.endpoint().to_owned(),
+        auth_token: token,
+        web_ui_url: String::new(),
+        started_at: Utc::now(),
+    };
+    write_daemon_info_atomic(&runtime_paths, &info).expect("write legacy daemon.json");
+
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let handler = Arc::new(LegacyDaemonHandler {
+        shutdown: Arc::clone(&shutdown),
+    });
+    let server_paths = runtime_paths.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server
+            .serve_with_shutdown(handler, async move { shutdown.notified().await })
+            .await;
+        let _ = lock.cleanup_on_shutdown(&server_paths);
+        drop(lock);
+    });
+
+    let started = std::time::Instant::now();
+    let stop_data_dir = env.data_dir.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(proxy_bin())
+            .args([
+                "--data-dir",
+                stop_data_dir.to_string_lossy().as_ref(),
+                "daemon",
+                "stop",
+                "--drain-clients",
+            ])
+            .env_remove(AGY_ACP_PROXY_ACTIVE_ENV)
+            .output()
+            .expect("run daemon stop against legacy server")
+    })
+    .await
+    .expect("join stop");
+
+    server_task.await.expect("legacy server exited");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "daemon stop legacy fallback failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("Daemon stopped."),
+        "expected Daemon stopped. on stdout, got: {stdout}"
+    );
+    assert!(
+        stderr.contains("does not support graceful client drain"),
+        "expected legacy fallback notice on stderr, got: {stderr}"
+    );
+    // Must complete promptly without waiting 2s for the test-runner host PID to exit!
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "legacy stop took unexpectedly long: {:?}",
+        started.elapsed()
+    );
+}

@@ -1,7 +1,7 @@
 //! Stdio ACP multiplexing server (`agy-acp-proxy acp`), zero-account fast-fail,
 //! session table coordination, periodic idle eviction, and duplex daemon push handling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,15 +10,16 @@ use agy_proxy_acp_protocol::{
     AcpCodecError, AcpGeneration, AcpReader, AcpWriter, CancelNotification, CloseSessionRequest,
     DeleteSessionRequest, EmptyMetaResponse, ForkSessionRequest, InitializeRequest, JsonRpcError,
     JsonRpcId, JsonRpcMessage, JsonRpcRequest, ListSessionsRequest, ListSessionsResponse,
-    LoadSessionRequest, METHOD_NOT_FOUND, NewSessionRequest, PromptRequest, ResumeSessionRequest,
-    SessionSetupResponse, SetConfigOptionRequest, SetSessionModeRequest, SetSessionModelRequest,
-    detect_generation, is_valid_uuid_v4, methods,
+    LoadSessionRequest, METHOD_NOT_FOUND, NewSessionRequest, PromptRequest, REQUEST_CANCELLED,
+    ResumeSessionRequest, SessionSetupResponse, SetConfigOptionRequest, SetSessionModeRequest,
+    SetSessionModelRequest, detect_generation, is_valid_uuid_v4, methods,
 };
 use agy_proxy_core::{
-    AccountId, AuthStatus, CooldownReason, CooldownScope, IpcClientRole, IpcErrorCode,
-    IpcPushEvent, RoutingDecision, SwitchReason, TurnOutcomeClassification,
-    normalize_path_best_effort,
+    AccountId, AuthStatus, BinaryChangeStatus, CooldownReason, CooldownScope, IPC_PROTOCOL_VERSION,
+    IpcClientRole, IpcErrorCode, IpcPushEvent, RoutingDecision, SwitchReason,
+    TurnOutcomeClassification, normalize_path_best_effort,
 };
+use agy_proxy_ipc::{IpcClient, IpcClientConfig, IpcError, read_daemon_info};
 use agy_proxy_quota::classify_rpc_auth_error;
 use agy_proxy_runtime::{
     DEFAULT_MCP_READY_TIMEOUT, check_current_env_not_recursive,
@@ -35,13 +36,40 @@ use crate::config_cache::{CachedRuntimeConfig, synthesized_client_generation};
 use crate::error::{ProxySessionError, auth_required_rpc_error};
 use crate::ipc_bridge::{DaemonBridge, FailoverLeaseParams};
 use crate::session::{
-    DownstreamSink, LiveUpstream, SessionActorHandle, SessionCommand, SessionMetadata,
-    SessionRuntimeContext, UpstreamSpawnFailure, spawn_session_actor_with_generation,
+    ActiveWorkTracker, DownstreamSink, LiveUpstream, SessionActorHandle, SessionCommand,
+    SessionMetadata, SessionRuntimeContext, UpstreamSpawnFailure,
+    spawn_session_actor_with_generation,
 };
 
 const IDLE_TICK_INTERVAL: Duration = Duration::from_secs(5);
 const SETUP_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DEFERRED_REQUESTS: usize = 64;
+const DRAIN_TEARDOWN_RESERVE_MS: u64 = 1_500;
+const DRAINING_REJECT_MSG: &str = "Proxy is draining for restart/upgrade; retry to reconnect";
+const RECONNECT_QUEUE_FULL_MSG: &str = "Proxy reconnect queue full; retry shortly";
+
+/// Runtime timing options governing disconnect recovery, drain teardown, and session reattachment.
+#[derive(Debug, Clone)]
+pub struct ProxyRuntimeOptions {
+    /// Maximum time to wait for in-flight turns / session setups to finish after unexpected
+    /// IPC disconnect before proceeding to reconnect or self-retire. Default: 60s.
+    pub active_work_disconnect_wait: Duration,
+    /// Maximum shared time budget for session teardown / response tasks on exit. Default: 5s.
+    pub shutdown_drain_timeout: Duration,
+    /// Per-session timeout for `SessionCommand::ReattachDaemon` after reconnect. Default: 5s.
+    pub reattach_timeout: Duration,
+}
+
+impl Default for ProxyRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            active_work_disconnect_wait: Duration::from_secs(60),
+            shutdown_drain_timeout: SHUTDOWN_DRAIN_TIMEOUT,
+            reattach_timeout: Duration::from_secs(5),
+        }
+    }
+}
 
 /// Runs `agy-acp-proxy acp` against the real (or auto-started) background daemon over
 /// `stdin`/`stdout`, reserving `stdout` strictly for NDJSON JSON-RPC 2.0 ACP frames.
@@ -66,9 +94,61 @@ pub async fn run_acp_stdio(args: AcpProxyLaunchArgs) -> Result<(), ProxySessionE
 pub async fn run_acp_proxy_with_streams<R, W>(
     args: AcpProxyLaunchArgs,
     bridge: DaemonBridge,
+    push_rx: mpsc::Receiver<IpcPushEvent>,
+    stdin: R,
+    stdout: W,
+) -> Result<(), ProxySessionError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    run_acp_proxy_with_streams_and_options(
+        args,
+        bridge,
+        push_rx,
+        stdin,
+        stdout,
+        ProxyRuntimeOptions::default(),
+    )
+    .await
+}
+
+enum DaemonLinkState {
+    Connected,
+    DrainingForExit {
+        reason: String,
+        deadline: tokio::time::Instant,
+        grace_ms: u64,
+    },
+    DisconnectedWaitingForWork {
+        deadline: tokio::time::Instant,
+    },
+    Recovering,
+}
+
+enum ReconnectOutcome {
+    Reconnected {
+        new_push_rx: mpsc::Receiver<IpcPushEvent>,
+    },
+    Retire {
+        reason: String,
+    },
+}
+
+enum BufferedPushDrainResult {
+    NoDrain,
+    Drained { should_break: bool },
+}
+
+/// Variant of [`run_acp_proxy_with_streams`] accepting explicit [`ProxyRuntimeOptions`] for
+/// deterministic drain, reconnect, and self-retire tests.
+pub async fn run_acp_proxy_with_streams_and_options<R, W>(
+    args: AcpProxyLaunchArgs,
+    bridge: DaemonBridge,
     mut push_rx: mpsc::Receiver<IpcPushEvent>,
     stdin: R,
     stdout: W,
+    options: ProxyRuntimeOptions,
 ) -> Result<(), ProxySessionError>
 where
     R: AsyncRead + Unpin,
@@ -87,12 +167,14 @@ where
     });
 
     let downstream = DownstreamSink::new(downstream_tx);
+    let active_work = ActiveWorkTracker::new();
     let runtime_ctx = SessionRuntimeContext {
         bridge: bridge.clone(),
         launch_args: args,
         config: Arc::new(RwLock::new(initial_cfg)),
         agy_bin: Arc::new(RwLock::new(None)),
         downstream,
+        active_work,
     };
 
     let state = Arc::new(ProxyState {
@@ -113,12 +195,39 @@ where
     idle_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut push_closed = false;
 
+    let mut link_state = DaemonLinkState::Connected;
+    let mut recovering_task: Option<JoinHandle<ReconnectOutcome>> = None;
+    let mut deferred_requests: VecDeque<JsonRpcRequest> = VecDeque::new();
+    let mut work_rx = state.ctx.active_work.subscribe();
+    let mut exit_teardown_deadline: Option<tokio::time::Instant> = None;
+
     loop {
+        let wait_deadline = match &link_state {
+            DaemonLinkState::DrainingForExit { deadline, .. }
+            | DaemonLinkState::DisconnectedWaitingForWork { deadline } => Some(*deadline),
+            DaemonLinkState::Connected | DaemonLinkState::Recovering => None,
+        };
+        let is_connected_state = matches!(link_state, DaemonLinkState::Connected);
+
         tokio::select! {
             read_res = reader.read_message() => {
                 match read_res {
                     Ok(Some(msg)) => {
-                        dispatch_client_message(Arc::clone(&state), msg, &mut response_tasks).await;
+                        let should_break = handle_incoming_client_message(
+                            Arc::clone(&state),
+                            msg,
+                            &mut response_tasks,
+                            &mut link_state,
+                            &mut recovering_task,
+                            &mut push_rx,
+                            &mut push_closed,
+                            &mut deferred_requests,
+                            &mut exit_teardown_deadline,
+                            &options,
+                        ).await;
+                        if should_break {
+                            break;
+                        }
                     }
                     Ok(None) => break,
                     Err(AcpCodecError::InvalidJson(err)) => {
@@ -141,6 +250,20 @@ where
             }
             maybe_push = push_rx.recv(), if !push_closed => {
                 match maybe_push {
+                    Some(IpcPushEvent::DrainAndExit { reason, grace_ms }) => {
+                        if apply_drain_and_exit(
+                            &state,
+                            reason,
+                            grace_ms,
+                            &mut response_tasks,
+                            &mut link_state,
+                            &mut deferred_requests,
+                            &mut exit_teardown_deadline,
+                            &options,
+                        ) {
+                            break;
+                        }
+                    }
                     Some(push) => {
                         let push_state = Arc::clone(&state);
                         push_tasks.spawn(async move {
@@ -150,10 +273,191 @@ where
                     None => {
                         push_closed = true;
                         tracing::debug!("daemon IPC push stream closed");
+                        if matches!(link_state, DaemonLinkState::Connected) {
+                            enter_disconnected_state(
+                                &state,
+                                &mut link_state,
+                                &mut recovering_task,
+                                &options,
+                            );
+                        }
                     }
                 }
             }
-            _ = idle_interval.tick() => {
+            _ = state.ctx.bridge.disconnect_notified(), if is_connected_state => {
+                if state.ctx.bridge.is_connected() {
+                    continue;
+                }
+                match drain_buffered_pushes_before_disconnect(
+                    &state,
+                    &mut push_rx,
+                    &mut response_tasks,
+                    &mut link_state,
+                    &mut deferred_requests,
+                    &mut exit_teardown_deadline,
+                    &options,
+                ) {
+                    BufferedPushDrainResult::Drained { should_break } => {
+                        push_closed = true;
+                        if should_break {
+                            break;
+                        }
+                    }
+                    BufferedPushDrainResult::NoDrain => {
+                        push_closed = true;
+                        enter_disconnected_state(
+                            &state,
+                            &mut link_state,
+                            &mut recovering_task,
+                            &options,
+                        );
+                    }
+                }
+            }
+            _ = wait_for_active_work_idle(&mut work_rx), if wait_deadline.is_some() => {
+                match &link_state {
+                    DaemonLinkState::DrainingForExit { reason, .. } => {
+                        tracing::info!(
+                            reason = %reason,
+                            "active work finished during drain; retiring agy-acp-proxy acp process"
+                        );
+                        state.ctx.bridge.mark_retired();
+                        break;
+                    }
+                    DaemonLinkState::DisconnectedWaitingForWork { .. } => {
+                        let task = tokio::spawn(attempt_daemon_reconnect(
+                            Arc::clone(&state),
+                            options.reattach_timeout,
+                        ));
+                        recovering_task = Some(task);
+                        link_state = DaemonLinkState::Recovering;
+                    }
+                    DaemonLinkState::Connected | DaemonLinkState::Recovering => {}
+                }
+            }
+            _ = async {
+                if let Some(d) = wait_deadline {
+                    tokio::time::sleep_until(d).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if wait_deadline.is_some() => {
+                match &link_state {
+                    DaemonLinkState::DrainingForExit {
+                        reason, grace_ms, ..
+                    } => {
+                        tracing::info!(
+                            reason = %reason,
+                            grace_ms,
+                            remaining_active_work = state.ctx.active_work.count(),
+                            "drain grace deadline elapsed; retiring agy-acp-proxy acp process"
+                        );
+                        state.ctx.bridge.mark_retired();
+                        break;
+                    }
+                    DaemonLinkState::DisconnectedWaitingForWork { .. } => {
+                        tracing::warn!(
+                            remaining_active_work = state.ctx.active_work.count(),
+                            "active work disconnect wait elapsed; starting daemon reconnect"
+                        );
+                        let task = tokio::spawn(attempt_daemon_reconnect(
+                            Arc::clone(&state),
+                            options.reattach_timeout,
+                        ));
+                        recovering_task = Some(task);
+                        link_state = DaemonLinkState::Recovering;
+                    }
+                    DaemonLinkState::Connected | DaemonLinkState::Recovering => {}
+                }
+            }
+            join_res = async {
+                if let Some(task) = recovering_task.as_mut() {
+                    task.await
+                } else {
+                    std::future::pending().await
+                }
+            }, if recovering_task.is_some() => {
+                recovering_task = None;
+                match join_res {
+                    Ok(ReconnectOutcome::Reconnected { mut new_push_rx }) => {
+                        // Inspect `new_push_rx` BEFORE replaying `deferred_requests` so a
+                        // replacement daemon already in `draining_for_shutdown` drains cleanly
+                        // without dispatching deferred requests into a dying daemon.
+                        let mut queued_drain: Option<(String, u64)> = None;
+                        let mut non_drain_events = Vec::new();
+                        while let Ok(ev) = new_push_rx.try_recv() {
+                            match ev {
+                                IpcPushEvent::DrainAndExit { reason, grace_ms } => {
+                                    queued_drain = match queued_drain {
+                                        Some((prev_reason, prev_grace)) if prev_grace <= grace_ms => {
+                                            Some((prev_reason, prev_grace))
+                                        }
+                                        _ => Some((reason, grace_ms)),
+                                    };
+                                }
+                                other => non_drain_events.push(other),
+                            }
+                        }
+
+                        push_rx = new_push_rx;
+                        push_closed = false;
+
+                        if let Some((reason, grace_ms)) = queued_drain {
+                            if apply_drain_and_exit(
+                                &state,
+                                reason,
+                                grace_ms,
+                                &mut response_tasks,
+                                &mut link_state,
+                                &mut deferred_requests,
+                                &mut exit_teardown_deadline,
+                                &options,
+                            ) {
+                                break;
+                            }
+                        } else {
+                            tracing::info!(
+                                deferred_count = deferred_requests.len(),
+                                "reconnected to restarted same-binary daemon"
+                            );
+                            link_state = DaemonLinkState::Connected;
+                            for ev in non_drain_events {
+                                let push_state = Arc::clone(&state);
+                                response_tasks.spawn(async move {
+                                    handle_daemon_push(push_state, ev).await;
+                                });
+                            }
+                            while let Some(req) = deferred_requests.pop_front() {
+                                dispatch_request(Arc::clone(&state), req, &mut response_tasks)
+                                    .await;
+                            }
+                        }
+                    }
+                    Ok(ReconnectOutcome::Retire { reason }) => {
+                        tracing::info!(reason = %reason, "retiring agy-acp-proxy acp process");
+                        reject_deferred_requests(
+                            &state,
+                            &mut response_tasks,
+                            &mut deferred_requests,
+                            DRAINING_REJECT_MSG,
+                        );
+                        state.ctx.bridge.mark_retired();
+                        break;
+                    }
+                    Err(join_err) => {
+                        tracing::warn!(error = %join_err, "daemon reconnect task failed; retiring");
+                        reject_deferred_requests(
+                            &state,
+                            &mut response_tasks,
+                            &mut deferred_requests,
+                            DRAINING_REJECT_MSG,
+                        );
+                        state.ctx.bridge.mark_retired();
+                        break;
+                    }
+                }
+            }
+            _ = idle_interval.tick(), if is_connected_state => {
                 let idle_secs = state.ctx.config.read().await.settings.idle_evict_secs;
                 if idle_secs > 0 {
                     let now = Instant::now();
@@ -173,19 +477,558 @@ where
         }
     }
 
-    // Clean teardown on stdin EOF: cancel queued background push refreshes (they are unneeded
-    // once stdin closes and `shutdown_all_sessions` drains every upstream child), drain every
-    // active/idle session actor, finish any in-flight client response tasks, re-drain any actors
-    // spawned concurrently before EOF, and await all session actor join handles before closing
-    // stdout.
+    // Mark bridge retired on every loop exit path (including stdin EOF and reader I/O errors)
+    // before draining background tasks and sessions.
+    state.ctx.bridge.mark_retired();
+
+    // Abort any active reconnect task and background push refresh tasks BEFORE dropping `state`
+    // so all `Arc<ProxyState>` (and `downstream_tx` handles) are released immediately.
     push_tasks.abort_all();
-    shutdown_all_sessions(&state).await;
-    while response_tasks.join_next().await.is_some() {}
+    if let Some(mut task) = recovering_task.take() {
+        task.abort();
+        let _ = tokio::time::timeout(Duration::from_millis(250), &mut task).await;
+    }
+
+    // Shared-deadline post-loop teardown: drain every active/idle session actor, flush in-flight
+    // response tasks within the shared deadline (with a 250ms floor), re-drain any actors spawned
+    // concurrently just before exit, and close stdout cleanly.
+    let now = tokio::time::Instant::now();
+    let teardown_deadline = exit_teardown_deadline
+        .map(|d| d.max(now + Duration::from_millis(250)))
+        .unwrap_or_else(|| now + options.shutdown_drain_timeout);
+    shutdown_all_sessions(&state, teardown_deadline).await;
+
+    let tasks_deadline =
+        teardown_deadline.max(tokio::time::Instant::now() + Duration::from_millis(250));
+    while !response_tasks.is_empty() {
+        match tokio::time::timeout_at(tasks_deadline, response_tasks.join_next()).await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+                response_tasks.abort_all();
+                break;
+            }
+        }
+    }
     while push_tasks.join_next().await.is_some() {}
-    shutdown_all_sessions(&state).await;
+
+    let final_drain_deadline = exit_teardown_deadline
+        .map(|d| d.max(tokio::time::Instant::now() + Duration::from_millis(250)))
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1));
+    shutdown_all_sessions(&state, final_drain_deadline).await;
     drop(state);
-    let _ = writer_task.await;
+    // Bound final stdout flush so a stalled host reader cannot prevent drain exit (pairs with
+    // `rt.shutdown_timeout(50ms)` in `crates/cli/src/main.rs`).
+    let writer_deadline = exit_teardown_deadline
+        .map(|d| d.max(tokio::time::Instant::now() + Duration::from_millis(250)))
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1));
+    let _ = tokio::time::timeout_at(writer_deadline, writer_task).await;
     Ok(())
+}
+
+async fn wait_for_active_work_idle(rx: &mut tokio::sync::watch::Receiver<usize>) {
+    let _ = rx.wait_for(|&n| n == 0).await.map(|_| ());
+}
+
+fn enter_disconnected_state(
+    state: &Arc<ProxyState>,
+    link_state: &mut DaemonLinkState,
+    recovering_task: &mut Option<JoinHandle<ReconnectOutcome>>,
+    options: &ProxyRuntimeOptions,
+) {
+    if state.ctx.active_work.count() == 0 {
+        let task = tokio::spawn(attempt_daemon_reconnect(
+            Arc::clone(state),
+            options.reattach_timeout,
+        ));
+        *recovering_task = Some(task);
+        *link_state = DaemonLinkState::Recovering;
+    } else {
+        *link_state = DaemonLinkState::DisconnectedWaitingForWork {
+            deadline: tokio::time::Instant::now() + options.active_work_disconnect_wait,
+        };
+    }
+}
+
+fn spawn_rpc_error(
+    state: &Arc<ProxyState>,
+    tasks: &mut JoinSet<()>,
+    id: JsonRpcId,
+    error: JsonRpcError,
+) {
+    let state = Arc::clone(state);
+    tasks.spawn(async move {
+        send_rpc_error(&state, id, error).await;
+    });
+}
+
+fn reject_deferred_requests(
+    state: &Arc<ProxyState>,
+    tasks: &mut JoinSet<()>,
+    deferred_requests: &mut VecDeque<JsonRpcRequest>,
+    message: &str,
+) {
+    while let Some(req) = deferred_requests.pop_front() {
+        spawn_rpc_error(
+            state,
+            tasks,
+            req.id,
+            JsonRpcError::new(REQUEST_CANCELLED, message),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_drain_and_exit(
+    state: &Arc<ProxyState>,
+    reason: String,
+    grace_ms: u64,
+    response_tasks: &mut JoinSet<()>,
+    link_state: &mut DaemonLinkState,
+    deferred_requests: &mut VecDeque<JsonRpcRequest>,
+    exit_teardown_deadline: &mut Option<tokio::time::Instant>,
+    options: &ProxyRuntimeOptions,
+) -> bool {
+    let now = tokio::time::Instant::now();
+    let turn_wait_ms = grace_ms.saturating_sub(DRAIN_TEARDOWN_RESERVE_MS);
+    let total_drain_budget = options.shutdown_drain_timeout.min(Duration::from_millis(
+        grace_ms.max(DRAIN_TEARDOWN_RESERVE_MS),
+    ));
+    let total_deadline = now + total_drain_budget;
+    *exit_teardown_deadline = Some(match *exit_teardown_deadline {
+        Some(existing) => existing.min(total_deadline),
+        None => total_deadline,
+    });
+
+    reject_deferred_requests(
+        state,
+        response_tasks,
+        deferred_requests,
+        DRAINING_REJECT_MSG,
+    );
+
+    let deadline = now + Duration::from_millis(turn_wait_ms);
+    if state.ctx.active_work.count() == 0 || turn_wait_ms == 0 {
+        tracing::info!(
+            reason = %reason,
+            grace_ms,
+            "draining agy-acp-proxy acp process immediately"
+        );
+        state.ctx.bridge.mark_retired();
+        return true;
+    }
+
+    if let DaemonLinkState::DrainingForExit {
+        deadline: existing,
+        grace_ms: existing_grace,
+        ..
+    } = link_state
+    {
+        *existing = (*existing).min(deadline);
+        *existing_grace = (*existing_grace).min(grace_ms);
+    } else {
+        tracing::info!(
+            reason = %reason,
+            grace_ms,
+            active_work = state.ctx.active_work.count(),
+            "draining agy-acp-proxy acp process; waiting for active work"
+        );
+        *link_state = DaemonLinkState::DrainingForExit {
+            reason,
+            deadline,
+            grace_ms,
+        };
+    }
+    false
+}
+
+fn drain_buffered_pushes_before_disconnect(
+    state: &Arc<ProxyState>,
+    push_rx: &mut mpsc::Receiver<IpcPushEvent>,
+    response_tasks: &mut JoinSet<()>,
+    link_state: &mut DaemonLinkState,
+    deferred_requests: &mut VecDeque<JsonRpcRequest>,
+    exit_teardown_deadline: &mut Option<tokio::time::Instant>,
+    options: &ProxyRuntimeOptions,
+) -> BufferedPushDrainResult {
+    let mut found_drain: Option<(String, u64)> = None;
+    let mut non_drain = Vec::new();
+    while let Ok(ev) = push_rx.try_recv() {
+        match ev {
+            IpcPushEvent::DrainAndExit { reason, grace_ms } => {
+                found_drain = match found_drain {
+                    Some((prev_reason, prev_grace)) if prev_grace <= grace_ms => {
+                        Some((prev_reason, prev_grace))
+                    }
+                    _ => Some((reason, grace_ms)),
+                };
+            }
+            other => non_drain.push(other),
+        }
+    }
+
+    if let Some((reason, grace_ms)) = found_drain {
+        let should_break = apply_drain_and_exit(
+            state,
+            reason,
+            grace_ms,
+            response_tasks,
+            link_state,
+            deferred_requests,
+            exit_teardown_deadline,
+            options,
+        );
+        return BufferedPushDrainResult::Drained { should_break };
+    }
+
+    for ev in non_drain {
+        let push_state = Arc::clone(state);
+        response_tasks.spawn(async move {
+            handle_daemon_push(push_state, ev).await;
+        });
+    }
+    BufferedPushDrainResult::NoDrain
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_incoming_client_message(
+    state: Arc<ProxyState>,
+    msg: JsonRpcMessage,
+    tasks: &mut JoinSet<()>,
+    link_state: &mut DaemonLinkState,
+    recovering_task: &mut Option<JoinHandle<ReconnectOutcome>>,
+    push_rx: &mut mpsc::Receiver<IpcPushEvent>,
+    push_closed: &mut bool,
+    deferred_requests: &mut VecDeque<JsonRpcRequest>,
+    exit_teardown_deadline: &mut Option<tokio::time::Instant>,
+    options: &ProxyRuntimeOptions,
+) -> bool {
+    match msg {
+        JsonRpcMessage::Response(resp) => {
+            let _ = state.ctx.downstream.route_client_response(resp).await;
+            false
+        }
+        JsonRpcMessage::Notification(notif) => {
+            dispatch_notification(state, notif, tasks).await;
+            false
+        }
+        JsonRpcMessage::Request(req) => {
+            if matches!(req.method.as_str(), methods::LOGOUT | methods::AUTH_LOGOUT) {
+                spawn_rpc_error(
+                    &state,
+                    tasks,
+                    req.id,
+                    JsonRpcError::new(
+                        METHOD_NOT_FOUND,
+                        "Method not found: logout is managed via agy-acp-proxy UI or CLI",
+                    ),
+                );
+                return false;
+            }
+            if matches!(
+                req.method.as_str(),
+                methods::SESSION_CANCEL | methods::SESSION_CLOSE | methods::MCP_MESSAGE
+            ) {
+                dispatch_request(state, req, tasks).await;
+                return false;
+            }
+
+            match link_state {
+                DaemonLinkState::Connected => {
+                    if !state.ctx.bridge.is_connected() {
+                        match drain_buffered_pushes_before_disconnect(
+                            &state,
+                            push_rx,
+                            tasks,
+                            link_state,
+                            deferred_requests,
+                            exit_teardown_deadline,
+                            options,
+                        ) {
+                            BufferedPushDrainResult::Drained { should_break } => {
+                                *push_closed = true;
+                                spawn_rpc_error(
+                                    &state,
+                                    tasks,
+                                    req.id,
+                                    JsonRpcError::new(REQUEST_CANCELLED, DRAINING_REJECT_MSG),
+                                );
+                                return should_break;
+                            }
+                            BufferedPushDrainResult::NoDrain => {
+                                *push_closed = true;
+                                enter_disconnected_state(
+                                    &state,
+                                    link_state,
+                                    recovering_task,
+                                    options,
+                                );
+                                queue_or_reject_deferred(&state, tasks, req, deferred_requests);
+                                return false;
+                            }
+                        }
+                    }
+                    dispatch_request(state, req, tasks).await;
+                    false
+                }
+                DaemonLinkState::DrainingForExit { .. } => {
+                    spawn_rpc_error(
+                        &state,
+                        tasks,
+                        req.id,
+                        JsonRpcError::new(REQUEST_CANCELLED, DRAINING_REJECT_MSG),
+                    );
+                    false
+                }
+                DaemonLinkState::DisconnectedWaitingForWork { .. }
+                | DaemonLinkState::Recovering => {
+                    queue_or_reject_deferred(&state, tasks, req, deferred_requests);
+                    false
+                }
+            }
+        }
+    }
+}
+
+fn queue_or_reject_deferred(
+    state: &Arc<ProxyState>,
+    tasks: &mut JoinSet<()>,
+    req: JsonRpcRequest,
+    deferred_requests: &mut VecDeque<JsonRpcRequest>,
+) {
+    if deferred_requests.len() < MAX_DEFERRED_REQUESTS {
+        deferred_requests.push_back(req);
+    } else {
+        spawn_rpc_error(
+            state,
+            tasks,
+            req.id,
+            JsonRpcError::new(REQUEST_CANCELLED, RECONNECT_QUEUE_FULL_MSG),
+        );
+    }
+}
+
+async fn refresh_cached_config(state: &Arc<ProxyState>) -> Result<(), ProxySessionError> {
+    let _gate = state.config_refresh_gate.lock().await;
+    let agy_binary = state
+        .ctx
+        .config
+        .read()
+        .await
+        .settings
+        .agy_binary_path
+        .clone();
+    let (mut settings, init_snap, catalog) = tokio::try_join!(
+        state.ctx.bridge.get_settings(),
+        state.ctx.bridge.get_cached_initialize(agy_binary),
+        state.ctx.bridge.get_union_model_catalog(),
+    )?;
+    // Fetch runtime proxy config under `proxy_refresh_gate` AFTER the potentially slow
+    // `get_cached_initialize` finishes so an older catalog push can never clobber a newer
+    // `RecycleUpstreams` update.
+    let _proxy_gate = state.proxy_refresh_gate.lock().await;
+    let runtime_proxy = state.ctx.bridge.get_runtime_proxy_config().await?;
+    let proxy_fingerprint = runtime_proxy.fingerprint();
+    settings.proxy = runtime_proxy.to_redacted_settings();
+    let proxy_changed = {
+        let mut cfg = state.ctx.config.write().await;
+        let changed = cfg.proxy_fingerprint != proxy_fingerprint;
+        cfg.cached_initialize_json = init_snap.initialize_json;
+        cfg.agy_version = init_snap.agy_version;
+        cfg.authenticated_accounts = init_snap.authenticated_accounts;
+        cfg.settings = settings;
+        cfg.runtime_proxy = runtime_proxy;
+        cfg.proxy_fingerprint = proxy_fingerprint;
+        cfg.catalog = catalog;
+        changed
+    };
+    drop(_proxy_gate);
+    if proxy_changed {
+        dispatch_proxy_recycle(state, "proxy_settings_changed").await;
+    }
+    Ok(())
+}
+
+async fn attempt_daemon_reconnect(
+    state: Arc<ProxyState>,
+    reattach_timeout: Duration,
+) -> ReconnectOutcome {
+    let Some(cfg) = state.ctx.bridge.reconnect_config().cloned() else {
+        return ReconnectOutcome::Retire {
+            reason: "reconnect disabled".to_owned(),
+        };
+    };
+
+    // 1. Pre-connect on-disk binary check (0 ms retirement on binary upgrades).
+    if let Some(id) = cfg.startup_identity.clone() {
+        let status = tokio::task::spawn_blocking(move || id.check_on_disk())
+            .await
+            .unwrap_or(BinaryChangeStatus::Changed(
+                "binary check task panicked".to_owned(),
+            ));
+        if let BinaryChangeStatus::Changed(why) = status {
+            return ReconnectOutcome::Retire { reason: why };
+        }
+    }
+
+    let (prev_endpoint, prev_token) = state.ctx.bridge.last_connection_identity();
+    let deadline = tokio::time::Instant::now() + cfg.retry_window;
+    let mut backoff = cfg.initial_backoff.max(Duration::from_millis(5));
+    let max_backoff = cfg.max_backoff.max(backoff);
+
+    let new_push_rx = loop {
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return ReconnectOutcome::Retire {
+                reason: "daemon unavailable after reconnect window".to_owned(),
+            };
+        }
+
+        let runtime_paths_for_read = cfg.runtime_paths.clone();
+        let read_res =
+            tokio::task::spawn_blocking(move || read_daemon_info(&runtime_paths_for_read))
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten();
+        if let Some(info) = read_res {
+            let is_stale_same_daemon = prev_endpoint.as_deref() == Some(info.ipc_endpoint.as_str())
+                && prev_token.as_deref() == Some(info.auth_token.as_str());
+            if !is_stale_same_daemon {
+                let mut client_cfg = IpcClientConfig::new(cfg.role);
+                client_cfg.connect_timeout = remaining.min(Duration::from_millis(500));
+                client_cfg.handshake_timeout = remaining.min(Duration::from_secs(2));
+                client_cfg.request_timeout = Duration::from_secs(90);
+
+                match IpcClient::connect_duplex(&info, client_cfg).await {
+                    Ok((new_client, new_push_rx)) => {
+                        let ack = new_client.hello_ack();
+                        if ack.protocol_version != IPC_PROTOCOL_VERSION {
+                            return ReconnectOutcome::Retire {
+                                reason: format!(
+                                    "daemon IPC protocol version {} != expected {}",
+                                    ack.protocol_version, IPC_PROTOCOL_VERSION
+                                ),
+                            };
+                        }
+                        if ack.binary_version != cfg.expected_binary_version {
+                            return ReconnectOutcome::Retire {
+                                reason: format!(
+                                    "daemon binary version '{}' != expected '{}'",
+                                    ack.binary_version, cfg.expected_binary_version
+                                ),
+                            };
+                        }
+                        if let Some(ref id) = cfg.startup_identity {
+                            if ack.binary_fingerprint.as_deref() != Some(id.sha256.as_str()) {
+                                return ReconnectOutcome::Retire {
+                                    reason: "daemon executable fingerprint mismatch".to_owned(),
+                                };
+                            }
+                            let id_clone = id.clone();
+                            let status =
+                                tokio::task::spawn_blocking(move || id_clone.check_on_disk())
+                                    .await
+                                    .unwrap_or(BinaryChangeStatus::Changed(
+                                        "binary check task panicked".to_owned(),
+                                    ));
+                            if let BinaryChangeStatus::Changed(why) = status {
+                                return ReconnectOutcome::Retire { reason: why };
+                            }
+                        }
+
+                        let web_ui = (!info.web_ui_url.is_empty()).then_some(info.web_ui_url);
+                        state.ctx.bridge.swap_connection(
+                            new_client,
+                            web_ui,
+                            info.ipc_endpoint,
+                            info.auth_token,
+                        );
+                        break new_push_rx;
+                    }
+                    Err(IpcError::Remote {
+                        code: IpcErrorCode::InvalidRequest,
+                        message,
+                    }) => {
+                        return ReconnectOutcome::Retire { reason: message };
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "transient reconnect attempt failed");
+                    }
+                }
+            }
+        }
+
+        let sleep_for =
+            backoff.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if sleep_for.is_zero() {
+            return ReconnectOutcome::Retire {
+                reason: "daemon unavailable after reconnect window".to_owned(),
+            };
+        }
+        tokio::time::sleep(sleep_for).await;
+        backoff = (backoff * 2).min(max_backoff);
+    };
+
+    // 2. Refresh cached runtime configuration lock-free.
+    if let Err(err) = refresh_cached_config(&state).await {
+        return ReconnectOutcome::Retire {
+            reason: format!("failed refreshing runtime config after reconnect: {err}"),
+        };
+    }
+
+    // 3. Re-register session locks, live upstream PIDs, and account leases across all live actors.
+    let handles: Vec<(String, SessionActorHandle)> = {
+        state
+            .sessions
+            .read()
+            .await
+            .iter()
+            .map(|(sid, handle)| (sid.clone(), handle.clone()))
+            .collect()
+    };
+
+    for (sid, handle) in handles {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if handle
+            .tx
+            .send(SessionCommand::ReattachDaemon { reply: reply_tx })
+            .await
+            .is_err()
+        {
+            if !state.sessions.read().await.contains_key(&sid) {
+                continue;
+            }
+            return ReconnectOutcome::Retire {
+                reason: format!("session '{sid}' actor closed during reconnect"),
+            };
+        }
+
+        match tokio::time::timeout(reattach_timeout, reply_rx).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => {
+                return ReconnectOutcome::Retire {
+                    reason: format!("session '{sid}' re-registration failed: {err}"),
+                };
+            }
+            Ok(Err(_)) => {
+                if !state.sessions.read().await.contains_key(&sid) {
+                    continue;
+                }
+                return ReconnectOutcome::Retire {
+                    reason: format!("session '{sid}' actor dropped during reconnect"),
+                };
+            }
+            Err(_) => {
+                return ReconnectOutcome::Retire {
+                    reason: format!("session '{sid}' re-registration timed out"),
+                };
+            }
+        }
+    }
+
+    ReconnectOutcome::Reconnected { new_push_rx }
 }
 
 struct ProxyState {
@@ -220,52 +1063,8 @@ async fn dispatch_proxy_recycle(state: &Arc<ProxyState>, reason: &str) {
 async fn handle_daemon_push(state: Arc<ProxyState>, push: IpcPushEvent) {
     match push {
         IpcPushEvent::CatalogOrSettingsUpdated => {
-            let _gate = state.config_refresh_gate.lock().await;
-            match tokio::try_join!(
-                state.ctx.bridge.get_settings(),
-                state.ctx.bridge.get_cached_initialize(None),
-                state.ctx.bridge.get_union_model_catalog(),
-            ) {
-                Ok((mut settings, init_snap, catalog)) => {
-                    // Fetch runtime proxy config under `proxy_refresh_gate` AFTER the potentially
-                    // slow `get_cached_initialize` finishes so an older catalog push can never
-                    // clobber a newer `RecycleUpstreams` update.
-                    let _proxy_gate = state.proxy_refresh_gate.lock().await;
-                    match state.ctx.bridge.get_runtime_proxy_config().await {
-                        Ok(runtime_proxy) => {
-                            let proxy_fingerprint = runtime_proxy.fingerprint();
-                            settings.proxy = runtime_proxy.to_redacted_settings();
-                            let proxy_changed = {
-                                let mut cfg = state.ctx.config.write().await;
-                                let changed = cfg.proxy_fingerprint != proxy_fingerprint;
-                                cfg.cached_initialize_json = init_snap.initialize_json;
-                                cfg.agy_version = init_snap.agy_version;
-                                cfg.authenticated_accounts = init_snap.authenticated_accounts;
-                                cfg.settings = settings;
-                                cfg.runtime_proxy = runtime_proxy;
-                                cfg.proxy_fingerprint = proxy_fingerprint;
-                                cfg.catalog = catalog;
-                                changed
-                            };
-                            drop(_proxy_gate);
-                            if proxy_changed {
-                                dispatch_proxy_recycle(&state, "proxy_settings_changed").await;
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "failed refreshing runtime proxy config after catalog push"
-                            );
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "failed refreshing cached union catalog after push"
-                    );
-                }
+            if let Err(err) = refresh_cached_config(&state).await {
+                tracing::warn!(error = %err, "failed refreshing cached union catalog after push");
             }
         }
         IpcPushEvent::RecycleUpstreams {
@@ -322,10 +1121,13 @@ async fn handle_daemon_push(state: Arc<ProxyState>, push: IpcPushEvent) {
                 let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, rx).await;
             }
         }
+        IpcPushEvent::DrainAndExit { .. } => {
+            // Handled directly in the main proxy loop before reaching `handle_daemon_push`.
+        }
     }
 }
 
-async fn shutdown_all_sessions(state: &Arc<ProxyState>) {
+async fn shutdown_all_sessions(state: &Arc<ProxyState>, deadline: tokio::time::Instant) {
     let drained: Vec<SessionActorHandle> = {
         let mut guard = state.sessions.write().await;
         guard.drain().map(|(_, h)| h).collect()
@@ -333,41 +1135,31 @@ async fn shutdown_all_sessions(state: &Arc<ProxyState>) {
     let mut waiters = Vec::with_capacity(drained.len());
     for handle in drained {
         let (ack_tx, ack_rx) = oneshot::channel();
-        if handle
-            .tx
-            .send(SessionCommand::ShutdownAndRelease { reply: ack_tx })
-            .await
-            .is_ok()
-        {
+        if matches!(
+            tokio::time::timeout_at(
+                deadline,
+                handle
+                    .tx
+                    .send(SessionCommand::ShutdownAndRelease { reply: ack_tx }),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
             waiters.push(ack_rx);
         }
     }
     for rx in waiters {
-        let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, rx).await;
+        if tokio::time::timeout_at(deadline, rx).await.is_err() {
+            break;
+        }
     }
     let joins: Vec<JoinHandle<()>> = {
         let mut guard = state.session_joins.lock().await;
         guard.drain().map(|(_, j)| j).collect()
     };
-    for join in joins {
-        let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, join).await;
-    }
-}
-
-async fn dispatch_client_message(
-    state: Arc<ProxyState>,
-    msg: JsonRpcMessage,
-    tasks: &mut JoinSet<()>,
-) {
-    match msg {
-        JsonRpcMessage::Response(resp) => {
-            let _ = state.ctx.downstream.route_client_response(resp).await;
-        }
-        JsonRpcMessage::Notification(notif) => {
-            dispatch_notification(state, notif, tasks).await;
-        }
-        JsonRpcMessage::Request(req) => {
-            dispatch_request(state, req, tasks).await;
+    for mut join in joins {
+        if tokio::time::timeout_at(deadline, &mut join).await.is_err() {
+            join.abort();
         }
     }
 }
@@ -444,25 +1236,33 @@ async fn dispatch_request(state: Arc<ProxyState>, req: JsonRpcRequest, tasks: &m
             send_rpc_result(&state, req_id, res).await;
         }
         methods::SESSION_NEW => {
+            let work_guard = state.ctx.active_work.enter();
             tasks.spawn(async move {
+                let _work_guard = work_guard;
                 let res = handle_session_new(&state, params).await;
                 send_rpc_result(&state, req_id, res).await;
             });
         }
         methods::SESSION_LOAD | methods::SESSION_RESUME => {
+            let work_guard = state.ctx.active_work.enter();
             tasks.spawn(async move {
+                let _work_guard = work_guard;
                 let res = handle_session_load_or_resume(&state, &method, params).await;
                 send_rpc_result(&state, req_id, res).await;
             });
         }
         methods::SESSION_LIST => {
+            let work_guard = state.ctx.active_work.enter();
             tasks.spawn(async move {
+                let _work_guard = work_guard;
                 let res = handle_session_list(&state, params).await;
                 send_rpc_result(&state, req_id, res).await;
             });
         }
         methods::SESSION_FORK => {
+            let work_guard = state.ctx.active_work.enter();
             tasks.spawn(async move {
+                let _work_guard = work_guard;
                 let res = handle_session_fork(&state, params).await;
                 send_rpc_result(&state, req_id, res).await;
             });
@@ -585,17 +1385,21 @@ async fn dispatch_request(state: Arc<ProxyState>, req: JsonRpcRequest, tasks: &m
                     let maybe_handle = { state.sessions.read().await.get(&sid).cloned() };
                     if let Some(handle) = maybe_handle {
                         let (tx, rx) = oneshot::channel();
+                        let turn_guard = state.ctx.active_work.enter();
+                        let response_guard = state.ctx.active_work.enter();
                         if handle
                             .tx
                             .send(SessionCommand::Prompt {
                                 client_req_id: req_id.clone(),
                                 req: parsed_req,
                                 reply: tx,
+                                turn_guard,
                             })
                             .await
                             .is_ok()
                         {
                             tasks.spawn(async move {
+                                let _response_guard = response_guard;
                                 let res = await_actor_reply(rx).await.and_then(|v| {
                                     serde_json::to_value(v).map_err(ProxySessionError::from)
                                 });
@@ -703,7 +1507,7 @@ async fn handle_initialize(
 async fn handle_authenticate(state: &Arc<ProxyState>) -> Result<Value, ProxySessionError> {
     let auth_count = refresh_auth_count(state).await?;
     if auth_count == 0 {
-        let web_ui = state.ctx.bridge.web_ui_url().map(str::to_owned);
+        let web_ui = state.ctx.bridge.web_ui_url();
         return Err(ProxySessionError::UpstreamRpc(auth_required_rpc_error(
             web_ui.as_deref(),
         )));
@@ -1979,7 +2783,7 @@ async fn ensure_authenticated_accounts(state: &Arc<ProxyState>) -> Result<(), Pr
     }
     let fresh_count = refresh_auth_count(state).await?;
     if fresh_count == 0 {
-        let web_ui = state.ctx.bridge.web_ui_url().map(str::to_owned);
+        let web_ui = state.ctx.bridge.web_ui_url();
         return Err(ProxySessionError::UpstreamRpc(auth_required_rpc_error(
             web_ui.as_deref(),
         )));
@@ -2350,7 +3154,7 @@ async fn send_rpc_result(
             let _ = state.ctx.downstream.send_response(id, val).await;
         }
         Err(err) => {
-            let web_ui = state.ctx.bridge.web_ui_url().map(str::to_owned);
+            let web_ui = state.ctx.bridge.web_ui_url();
             let rpc_err = err.to_json_rpc_error(web_ui.as_deref());
             let _ = state.ctx.downstream.send_error(id, rpc_err).await;
         }

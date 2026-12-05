@@ -81,7 +81,7 @@ impl CachedRuntimeConfig {
             runtime_proxy,
             proxy_fingerprint,
             catalog,
-            web_ui_url: bridge.web_ui_url().map(str::to_owned),
+            web_ui_url: bridge.web_ui_url(),
         })
     }
 

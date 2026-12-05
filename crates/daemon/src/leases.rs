@@ -597,19 +597,10 @@ impl LeaseManager {
     }
 }
 
-/// Checks cross-platform process liveness via `sysinfo` without unsafe code.
+/// Checks cross-platform process liveness via `sysinfo` without unsafe code, treating
+/// `Zombie` and `Dead` processes as exited.
 pub fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let sys_pid = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new();
-    system.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&[sys_pid]),
-        true,
-        sysinfo::ProcessRefreshKind::nothing(),
-    );
-    system.process(sys_pid).is_some()
+    agy_proxy_ipc::is_pid_alive(pid)
 }
 
 fn lock_tables(tables: &Mutex<LeaseTables>) -> std::sync::MutexGuard<'_, LeaseTables> {

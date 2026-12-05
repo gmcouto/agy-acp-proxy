@@ -13,8 +13,9 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
 use agy_proxy_core::{
-    IPC_PROTOCOL_VERSION, IpcClientRole, IpcEnvelope, IpcErrorCode, IpcMessageKind, IpcPushEvent,
-    IpcRequest, IpcResponse, PROXY_BINARY_VERSION,
+    IPC_CAP_DRAIN_CLIENTS, IPC_PROTOCOL_VERSION, IpcClientRole, IpcEnvelope, IpcErrorCode,
+    IpcMessageKind, IpcPushEvent, IpcRequest, IpcResponse, PROXY_BINARY_VERSION,
+    current_executable_fingerprint,
 };
 
 use crate::discovery::{DaemonLockGuard, constant_time_eq_token};
@@ -105,6 +106,12 @@ pub struct IpcServerConfig {
     pub max_line_bytes: usize,
     /// Bounded outbound queue depth per connection.
     pub outbound_queue_capacity: usize,
+    /// Binary version string advertised in [`IpcResponse::HelloAck`].
+    pub binary_version: String,
+    /// Executable SHA-256 hex fingerprint advertised in [`IpcResponse::HelloAck`].
+    pub binary_fingerprint: Option<String>,
+    /// IPC capability tokens advertised in [`IpcResponse::HelloAck`].
+    pub capabilities: Vec<String>,
 }
 
 impl Default for IpcServerConfig {
@@ -114,6 +121,9 @@ impl Default for IpcServerConfig {
             max_concurrent_requests_per_connection: 64,
             max_line_bytes: MAX_IPC_LINE_BYTES,
             outbound_queue_capacity: 256,
+            binary_version: PROXY_BINARY_VERSION.to_owned(),
+            binary_fingerprint: current_executable_fingerprint(),
+            capabilities: vec![IPC_CAP_DRAIN_CLIENTS.to_owned()],
         }
     }
 }
@@ -527,7 +537,9 @@ async fn handle_connection<S, H>(
         payload: IpcMessageKind::Response(IpcResponse::HelloAck {
             protocol_version: IPC_PROTOCOL_VERSION,
             daemon_pid: std::process::id(),
-            binary_version: PROXY_BINARY_VERSION.to_owned(),
+            binary_version: config.binary_version.clone(),
+            binary_fingerprint: config.binary_fingerprint.clone(),
+            capabilities: config.capabilities.clone(),
         }),
     };
     if writer.send_envelope(&hello_ack).await.is_err() {

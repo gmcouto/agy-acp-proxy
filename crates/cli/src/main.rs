@@ -8,6 +8,7 @@ mod common;
 
 use std::io::Write as _;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use agy_proxy_runtime::check_current_env_not_recursive;
 use clap::Parser as _;
@@ -58,7 +59,8 @@ fn main() -> ExitCode {
         }
     };
 
-    match rt.block_on(dispatch(cli)) {
+    let is_acp_command = matches!(&cli.command, Commands::Acp(_));
+    let exit_code = match rt.block_on(dispatch(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             if let Some(exit_err) = err.downcast_ref::<CliExitError>() {
@@ -71,15 +73,26 @@ fn main() -> ExitCode {
                     }
                     let _ = stderr.flush();
                 }
-                return ExitCode::from(exit_err.code);
+                ExitCode::from(exit_err.code)
+            } else {
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "Error: {err:#}");
+                let _ = stderr.flush();
+                ExitCode::from(1)
             }
-
-            let mut stderr = std::io::stderr().lock();
-            let _ = writeln!(stderr, "Error: {err:#}");
-            let _ = stderr.flush();
-            ExitCode::from(1)
         }
+    };
+
+    if is_acp_command {
+        // `tokio::io::stdin()` runs an uninterruptible blocking read on Tokio's blocking pool.
+        // When `agy-acp-proxy acp` exits via `DrainAndExit` or self-retirement while the parent
+        // host (e.g. T3 Code) still keeps stdin open, `Runtime::drop()` would otherwise block
+        // indefinitely waiting for that stdin thread. All sessions, upstream children, IPC links,
+        // and stdout frames are already torn down before `dispatch()` returns.
+        rt.shutdown_timeout(Duration::from_millis(50));
     }
+
+    exit_code
 }
 
 async fn dispatch(cli: Cli) -> anyhow::Result<()> {

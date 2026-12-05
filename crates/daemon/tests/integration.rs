@@ -6203,3 +6203,257 @@ async fn tampered_proxy_url_fails_closed_for_runtime_but_allows_draft_test_and_s
     drop(acp_client);
     daemon.shutdown_and_wait().await.expect("shutdown daemon");
 }
+
+#[tokio::test]
+async fn drain_clients_notifies_only_acp_proxy_clients_and_waits_for_clean_disconnect() {
+    let harness = MockAgyHarness::new(json!({}));
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+
+    let (acp1, mut push1) = IpcClient::connect_duplex(
+        daemon.discovery(),
+        IpcClientConfig::new(IpcClientRole::AcpProxy),
+    )
+    .await
+    .expect("connect acp1");
+    let (acp2, mut push2) = IpcClient::connect_duplex(
+        daemon.discovery(),
+        IpcClientConfig::new(IpcClientRole::AcpProxy),
+    )
+    .await
+    .expect("connect acp2");
+    let (cli_client, mut cli_push) =
+        IpcClient::connect_duplex(daemon.discovery(), IpcClientConfig::new(IpcClientRole::Cli))
+            .await
+            .expect("connect cli");
+
+    let drain_task = tokio::spawn({
+        let cli = cli_client.clone();
+        async move {
+            cli.request(IpcRequest::DrainClients {
+                reason: "upgrade test".to_owned(),
+                timeout_ms: 5_000,
+                shutdown_after: false,
+                force_kill_after_timeout: false,
+            })
+            .await
+        }
+    });
+
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), push1.recv())
+        .await
+        .expect("acp1 push timeout")
+        .expect("acp1 push event");
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), push2.recv())
+        .await
+        .expect("acp2 push timeout")
+        .expect("acp2 push event");
+    assert_eq!(
+        ev1,
+        IpcPushEvent::DrainAndExit {
+            reason: "upgrade test".to_owned(),
+            grace_ms: 5_000,
+        }
+    );
+    assert_eq!(ev2, ev1);
+
+    // Cli connection must NOT receive DrainAndExit.
+    assert!(cli_push.try_recv().is_err());
+
+    // Simulate clean ACP client shutdown by dropping both connections.
+    drop(acp1);
+    drop(acp2);
+
+    let resp = tokio::time::timeout(Duration::from_secs(3), drain_task)
+        .await
+        .expect("drain_task timeout")
+        .expect("join drain_task")
+        .expect("drain IPC ok");
+    match resp {
+        IpcResponse::ClientsDrained(report) => {
+            assert_eq!(report.notified_clients, 2);
+            assert_eq!(report.drained_clients, 2);
+            assert!(report.force_terminated_pids.is_empty());
+            assert!(report.remaining_clients.is_empty());
+            assert!(!report.timed_out);
+        }
+        other => panic!("expected ClientsDrained, got {other:?}"),
+    }
+
+    drop(cli_client);
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn drain_clients_times_out_when_client_stays_connected() {
+    let harness = MockAgyHarness::new(json!({}));
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+
+    let mut acp_cfg = IpcClientConfig::new(IpcClientRole::AcpProxy);
+    acp_cfg.client_pid = 42_424;
+    let (acp_stubborn, mut push_rx) = IpcClient::connect_duplex(daemon.discovery(), acp_cfg)
+        .await
+        .expect("connect stubborn acp");
+    let cli = IpcClient::connect(daemon.discovery(), IpcClientConfig::new(IpcClientRole::Cli))
+        .await
+        .expect("connect cli");
+
+    let resp = cli
+        .request(IpcRequest::DrainClients {
+            reason: "timeout check".to_owned(),
+            timeout_ms: 150,
+            shutdown_after: false,
+            force_kill_after_timeout: false,
+        })
+        .await
+        .expect("drain request");
+
+    let ev = tokio::time::timeout(Duration::from_secs(1), push_rx.recv())
+        .await
+        .expect("push timeout")
+        .expect("push event");
+    assert!(matches!(ev, IpcPushEvent::DrainAndExit { .. }));
+
+    match resp {
+        IpcResponse::ClientsDrained(report) => {
+            assert_eq!(report.notified_clients, 1);
+            assert_eq!(report.drained_clients, 0);
+            assert!(report.timed_out);
+            assert_eq!(report.remaining_clients.len(), 1);
+            assert_eq!(report.remaining_clients[0].pid, 42_424);
+        }
+        other => panic!("expected ClientsDrained, got {other:?}"),
+    }
+
+    drop(acp_stubborn);
+    drop(cli);
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn drain_clients_shutdown_after_drains_latecomer_and_stops_daemon() {
+    let harness = MockAgyHarness::new(json!({}));
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+    let discovery = daemon.discovery().clone();
+    let runtime_paths = daemon.runtime_paths().clone();
+
+    let (acp1, mut push1) =
+        IpcClient::connect_duplex(&discovery, IpcClientConfig::new(IpcClientRole::AcpProxy))
+            .await
+            .expect("connect acp1");
+    let cli = IpcClient::connect(&discovery, IpcClientConfig::new(IpcClientRole::Cli))
+        .await
+        .expect("connect cli");
+
+    let drain_task = tokio::spawn({
+        let cli = cli.clone();
+        async move {
+            cli.request(IpcRequest::DrainClients {
+                reason: "daemon stopping".to_owned(),
+                timeout_ms: 3_000,
+                shutdown_after: true,
+                force_kill_after_timeout: false,
+            })
+            .await
+        }
+    });
+
+    // Wait for initial client to receive DrainAndExit (proves draining_for_shutdown is active).
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), push1.recv())
+        .await
+        .expect("acp1 push timeout")
+        .expect("acp1 event");
+    assert!(matches!(ev1, IpcPushEvent::DrainAndExit { .. }));
+
+    // Connect a latecomer AcpProxy while drain is in progress -> must receive DrainAndExit immediately!
+    let (latecomer, mut late_push) =
+        IpcClient::connect_duplex(&discovery, IpcClientConfig::new(IpcClientRole::AcpProxy))
+            .await
+            .expect("connect latecomer");
+    let late_ev = tokio::time::timeout(Duration::from_secs(2), late_push.recv())
+        .await
+        .expect("latecomer push timeout")
+        .expect("latecomer event");
+    assert!(matches!(late_ev, IpcPushEvent::DrainAndExit { .. }));
+
+    // Both clients disconnect cleanly.
+    drop(acp1);
+    drop(latecomer);
+
+    let resp = tokio::time::timeout(Duration::from_secs(3), drain_task)
+        .await
+        .expect("drain timeout")
+        .expect("join drain")
+        .expect("drain ipc ok");
+    match resp {
+        IpcResponse::ClientsDrained(report) => {
+            assert!(!report.timed_out);
+            assert!(report.remaining_clients.is_empty());
+            assert!(report.notified_clients >= 1);
+            assert_eq!(report.drained_clients, report.notified_clients);
+        }
+        other => panic!("expected ClientsDrained, got {other:?}"),
+    }
+
+    drop(cli);
+    // Daemon must stop automatically because `shutdown_after: true` cancelled shutdown_token.
+    tokio::time::timeout(Duration::from_secs(5), daemon.wait())
+        .await
+        .expect("daemon wait timeout")
+        .expect("daemon exited cleanly");
+
+    assert!(!agy_proxy_ipc::is_daemon_lock_held(&runtime_paths).expect("lock check"));
+    assert!(
+        agy_proxy_ipc::read_daemon_info(&runtime_paths)
+            .expect("read daemon.json")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn drain_clients_returns_early_on_external_shutdown_token_cancel() {
+    let harness = MockAgyHarness::new(json!({}));
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+
+    let (acp_hold, mut push_rx) = IpcClient::connect_duplex(
+        daemon.discovery(),
+        IpcClientConfig::new(IpcClientRole::AcpProxy),
+    )
+    .await
+    .expect("connect acp");
+
+    let state = Arc::clone(daemon.state());
+    let drain_task = tokio::spawn(async move {
+        state
+            .drain_acp_clients("signal test", Duration::from_secs(30), false, true, 0)
+            .await
+    });
+
+    // Wait until DrainAndExit is pushed so we know drain_acp_clients is in its wait loop.
+    let ev = tokio::time::timeout(Duration::from_secs(2), push_rx.recv())
+        .await
+        .expect("push timeout")
+        .expect("push event");
+    assert!(matches!(ev, IpcPushEvent::DrainAndExit { .. }));
+
+    // Cancel external shutdown_token -> drain_acp_clients must break promptly and skip force_kill!
+    let started = std::time::Instant::now();
+    daemon.shutdown();
+    let report = tokio::time::timeout(Duration::from_secs(2), drain_task)
+        .await
+        .expect("drain_acp_clients must return early on shutdown_token cancel")
+        .expect("join drain");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(report.notified_clients, 1);
+    assert!(report.force_terminated_pids.is_empty());
+
+    drop(acp_hold);
+    daemon.wait().await.expect("daemon wait");
+}
