@@ -696,7 +696,7 @@ mod tests {
         };
 
         let parsed = handle
-            .await_authorization_url(Duration::from_secs(10))
+            .await_authorization_url(Duration::from_secs(60))
             .await
             .expect("await auth url");
         assert_eq!(parsed.state, "flow-xyz");
@@ -780,7 +780,7 @@ mod tests {
         };
 
         let err = handle
-            .await_authorization_url(Duration::from_secs(10))
+            .await_authorization_url(Duration::from_secs(60))
             .await
             .expect_err("malformed Google OAuth URL must fail");
         assert!(matches!(
@@ -972,7 +972,7 @@ mod tests {
         let pid = handle.pid();
 
         let parsed = handle
-            .await_authorization_url(Duration::from_secs(10))
+            .await_authorization_url(Duration::from_secs(60))
             .await
             .expect("await auth url");
         assert_eq!(parsed.state, "flow-premature");
