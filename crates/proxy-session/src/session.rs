@@ -531,6 +531,10 @@ pub struct LiveUpstream {
     pub(crate) spawned_proxy_fingerprint: String,
     /// Initial `configOptions` reported by upstream on `session/new` / `session/resume`.
     pub base_options: Vec<SessionConfigOption>,
+    /// Whether `base_options` authoritatively describes `applied_model`'s full option set
+    /// (including whether `thought_level` exists for it). Cleared if a model switch used legacy
+    /// `session/set_model` or returned an empty / partial `configOptions` snapshot.
+    pub base_options_authoritative: bool,
     /// Model slug currently active on this live upstream child.
     pub applied_model: Option<String>,
     /// `thought_level` currently active on this live upstream child.
@@ -753,6 +757,7 @@ impl LiveUpstream {
             spawned_at,
             spawned_proxy_fingerprint,
             base_options: Vec::new(),
+            base_options_authoritative: false,
             applied_model: None,
             applied_thought_level: None,
             applied_mode: None,
@@ -976,6 +981,7 @@ impl LiveUpstream {
                     .map_err(ConfigSyncError::Other)?;
                 if let Ok(parsed) = serde_json::from_value::<SetConfigOptionResponse>(resp_val)
                     && !parsed.config_options.is_empty()
+                    && find_model_config_option(&parsed.config_options).is_some()
                 {
                     self.base_options = parsed.config_options;
                 }
@@ -1001,7 +1007,6 @@ impl LiveUpstream {
             self.applied_mode = Some(mode.to_owned());
         }
 
-        let mut base_options_fresh_for_model = false;
         if let Some(display_model) = meta.selected_model.as_deref() {
             let upstream_model = self
                 .pick_upstream_model_slug(display_model, meta.routing_model.as_deref())
@@ -1027,17 +1032,43 @@ impl LiveUpstream {
                         true,
                     )
                     .await;
+                let mut updated_from_response = false;
                 match result {
                     Ok(resp_val) => {
                         if let Ok(parsed) =
                             serde_json::from_value::<SetConfigOptionResponse>(resp_val)
                             && !parsed.config_options.is_empty()
+                            && let Some(actual_model) =
+                                find_model_config_option(&parsed.config_options)
+                                    .and_then(|o| o.current_value_str())
+                                    .map(str::to_owned)
                         {
+                            let matched = actual_model == upstream_model
+                                || meta.routing_model.as_deref() == Some(actual_model.as_str());
+                            if !matched && meta.routing_model.is_some() {
+                                self.base_options = parsed.config_options;
+                                self.base_options_authoritative = true;
+                                self.applied_model = Some(actual_model.clone());
+                                self.applied_thought_level =
+                                    find_thought_level_config_option(&self.base_options)
+                                        .and_then(|o| o.current_value_str().map(str::to_owned));
+                                return Err(ConfigSyncError::ModelRejected(
+                                    ProxySessionError::UpstreamRpc(JsonRpcError::new(
+                                        agy_proxy_acp_protocol::INVALID_PARAMS,
+                                        format!(
+                                            "upstream remained on model '{actual_model}' instead of requested '{upstream_model}'"
+                                        ),
+                                    )),
+                                ));
+                            }
                             self.base_options = parsed.config_options;
+                            self.base_options_authoritative = matched;
                             self.applied_thought_level =
                                 find_thought_level_config_option(&self.base_options)
                                     .and_then(|o| o.current_value_str().map(str::to_owned));
-                            base_options_fresh_for_model = true;
+                            updated_from_response = true;
+                        } else {
+                            self.base_options_authoritative = false;
                         }
                     }
                     Err(err) => {
@@ -1070,6 +1101,7 @@ impl LiveUpstream {
                                     ConfigSyncError::Other(legacy_err)
                                 }
                             })?;
+                            self.base_options_authoritative = false;
                         } else if matches!(
                             &err,
                             ProxySessionError::UpstreamRpc(rpc) if rpc.code == -32602
@@ -1081,10 +1113,10 @@ impl LiveUpstream {
                     }
                 }
                 self.applied_model = Some(upstream_model);
-                if !base_options_fresh_for_model {
-                    // Switching model via legacy `session/set_model` or an empty `configOptions`
-                    // response leaves `self.base_options` reflecting the old model; reset
-                    // `applied_thought_level` and do not trust stale `base_options` below.
+                if !updated_from_response {
+                    // Switching model via legacy `session/set_model` or an empty/partial
+                    // `configOptions` response leaves `self.base_options` stale for the old model;
+                    // reset `applied_thought_level` and do not trust stale `base_options` below.
                     self.applied_thought_level = None;
                 }
             }
@@ -1095,18 +1127,9 @@ impl LiveUpstream {
         {
             let (should_apply, thought_config_id) = decide_thought_level_sync(
                 &self.base_options,
-                self.applied_model.as_deref(),
-                base_options_fresh_for_model,
+                self.base_options_authoritative,
                 thought,
             );
-            if !should_apply {
-                tracing::debug!(
-                    account_id = %self.account.id,
-                    model = ?self.applied_model,
-                    thought_level = %thought,
-                    "skipping thought_level sync because active upstream model does not support it"
-                );
-            }
             if should_apply {
                 let req = SetConfigOptionRequest::select(
                     self.generation,
@@ -1128,10 +1151,18 @@ impl LiveUpstream {
                     .map_err(ConfigSyncError::Other)?;
                 if let Ok(parsed) = serde_json::from_value::<SetConfigOptionResponse>(resp_val)
                     && !parsed.config_options.is_empty()
+                    && find_model_config_option(&parsed.config_options).is_some()
                 {
                     self.base_options = parsed.config_options;
                 }
                 self.applied_thought_level = Some(thought.to_owned());
+            } else {
+                tracing::debug!(
+                    account_id = %self.account.id,
+                    model = ?self.applied_model,
+                    thought_level = %thought,
+                    "skipping thought_level sync because active upstream model does not support it"
+                );
             }
         }
 
@@ -1177,6 +1208,7 @@ impl LiveUpstream {
             self.base_options = opts.clone();
             self.applied_model = find_model_config_option(opts)
                 .and_then(|o| o.current_value_str().map(str::to_owned));
+            self.base_options_authoritative = self.applied_model.is_some();
             self.applied_thought_level = find_thought_level_config_option(opts)
                 .and_then(|o| o.current_value_str().map(str::to_owned));
             self.applied_mode = opts
@@ -1194,6 +1226,7 @@ impl LiveUpstream {
                 }
             }
         } else {
+            self.base_options_authoritative = false;
             if let Some(models) = &setup.models {
                 self.applied_model = Some(models.current_model_id.clone());
             }
@@ -1225,23 +1258,17 @@ impl LiveUpstream {
 
 /// Determines whether `thought_level` should be synced to upstream (and under which config ID).
 ///
-/// Only trusts `base_options` to skip `thought_level` when `base_options` authoritatively reflects
-/// `applied_model` (either freshly returned from the `model` switch RPC, or carrying a matching
-/// `model` option). Switching via legacy `session/set_model` or an empty `SetConfigOptionResponse`
-/// leaves `base_options` stale for the previous model, in which case we still send `thought_level`.
+/// Only trusts `base_options` to skip `thought_level` when `base_options_authoritative` is `true`
+/// (populated from a setup response or a `model` `SetConfigOptionResponse` containing a matching
+/// `model` option). Switching via legacy `session/set_model` or receiving an empty/partial
+/// `SetConfigOptionResponse` clears `base_options_authoritative`, in which case we still send
+/// `thought_level`.
 fn decide_thought_level_sync(
     base_options: &[SessionConfigOption],
-    applied_model: Option<&str>,
-    base_options_fresh_for_model: bool,
+    base_options_authoritative: bool,
     requested_thought: &str,
 ) -> (bool, String) {
-    let base_matches_applied_model = base_options_fresh_for_model
-        || (!base_options.is_empty()
-            && find_model_config_option(base_options)
-                .and_then(|o| o.current_value_str())
-                .is_some_and(|m| applied_model == Some(m)));
-
-    if !base_matches_applied_model {
+    if !base_options_authoritative {
         let config_id = find_thought_level_config_option(base_options)
             .map(|o| o.effective_id().to_owned())
             .unwrap_or_else(|| "thought_level".to_owned());
@@ -1260,6 +1287,18 @@ fn decide_thought_level_sync(
             }
         }
     }
+}
+
+/// Serializes a [`JsonRpcError`] into a Gen 2 `state_update.error` payload, preserving structured
+/// `data` (such as `{"reason": "AUTH_REQUIRED"}`) alongside `code` and `message`.
+fn rpc_error_to_gen2_value(rpc_err: &JsonRpcError) -> Value {
+    let mut obj = Map::new();
+    obj.insert("code".to_owned(), json!(rpc_err.code));
+    obj.insert("message".to_owned(), Value::String(rpc_err.message.clone()));
+    if let Some(data) = &rpc_err.data {
+        obj.insert("data".to_owned(), data.clone());
+    }
+    Value::Object(obj)
 }
 
 /// Commands dispatched by [`crate::proxy::AcpProxyServer`] to an active session actor.
@@ -3432,11 +3471,8 @@ impl SessionActor {
             } else if turn.gen2_prompt_acked {
                 let web_ui = self.ctx.bridge.web_ui_url();
                 let rpc_err = err.to_json_rpc_error(web_ui.as_deref());
-                self.emit_gen2_terminal_stop(
-                    "refusal",
-                    Some(json!({ "code": rpc_err.code, "message": rpc_err.message })),
-                )
-                .await;
+                self.emit_gen2_terminal_stop("refusal", Some(rpc_error_to_gen2_value(&rpc_err)))
+                    .await;
             }
         } else {
             self.maybe_recycle_stale_proxy_if_idle("prompt_error_settled")
@@ -3617,6 +3653,7 @@ impl SessionActor {
         mut mark_auth_status: Option<AuthStatus>,
         cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     ) {
+        let mut detail_override: Option<String> = None;
         let new_up = loop {
             let failed_account_id = self.meta.active_account_id.clone();
 
@@ -3640,6 +3677,9 @@ impl SessionActor {
             };
 
             // Step 2: Atomic daemon failover (persist cooldown/auth + select replacement + acquire lease).
+            let detail = detail_override
+                .take()
+                .unwrap_or_else(|| format!("failover attempt #{attempt_idx}"));
             let failover_res = self
                 .ctx
                 .bridge
@@ -3653,7 +3693,7 @@ impl SessionActor {
                     reset_at: reset_at.take(),
                     mark_auth_status: mark_auth_status.take(),
                     excluded_accounts: excluded,
-                    detail: Some(format!("failover attempt #{attempt_idx}")),
+                    detail: Some(detail),
                 })
                 .await;
 
@@ -3721,10 +3761,13 @@ impl SessionActor {
                         cooldown_reason = Some(CooldownReason::UnentitledModel404);
                         reset_at = None;
                         mark_auth_status = None;
+                        detail_override = Some(
+                            "upstream rejected model during mid-turn failover config sync"
+                                .to_owned(),
+                        );
                         continue;
                     }
-                    let _ = self
-                        .record_outcome_best_effort(&TurnOutcomeClassification::UnentitledModel404)
+                    self.record_outcome_best_effort(&TurnOutcomeClassification::UnentitledModel404)
                         .await;
                     self.release_lease_if_no_upstream().await;
                     self.drain_active_turns_with_error(proxy_err, None).await;
@@ -4062,7 +4105,7 @@ impl SessionActor {
                 } else {
                     self.emit_gen2_terminal_stop(
                         "refusal",
-                        Some(json!({ "code": rpc_err.code, "message": rpc_err.message })),
+                        Some(rpc_error_to_gen2_value(&rpc_err)),
                     )
                     .await;
                 }
@@ -4714,7 +4757,7 @@ mod tests {
     }
 
     #[test]
-    fn decide_thought_level_sync_respects_freshness_model_match_and_custom_config_id() {
+    fn decide_thought_level_sync_respects_authoritative_flag_and_custom_config_id() {
         let orchestrator_opts: Vec<SessionConfigOption> = serde_json::from_value(json!([
             {
                 "id": "model",
@@ -4727,26 +4770,22 @@ mod tests {
         ]))
         .unwrap();
 
-        // 1. Fresh/matching options for non-thinking model -> skip sending thought_level.
+        // 1. Authoritative options for a non-thinking model -> skip sending thought_level
+        //    (consistently across Turn 1 and subsequent turns, even if model slug normalized).
         assert_eq!(
-            decide_thought_level_sync(
-                &orchestrator_opts,
-                Some("gemini-pro-orchestrator-argon"),
-                true,
-                "high"
-            ),
+            decide_thought_level_sync(&orchestrator_opts, true, "high"),
             (false, "thought_level".to_owned())
         );
 
-        // 2. Legacy `session/set_model` or empty response switched to `gemini-4-neon`, leaving
-        //    `base_options` stale on `gemini-pro-orchestrator-argon` -> MUST still apply `xhigh`!
+        // 2. Non-authoritative options (after legacy `session/set_model` or empty/partial
+        //    response) -> MUST still apply `xhigh` instead of dropping it using stale options.
         assert_eq!(
-            decide_thought_level_sync(&orchestrator_opts, Some("gemini-4-neon"), false, "xhigh"),
+            decide_thought_level_sync(&orchestrator_opts, false, "xhigh"),
             (true, "thought_level".to_owned())
         );
 
-        // 3. Matching model using custom `"thinking"` config ID preserves `"thinking"` and skips
-        //    unsupported values while allowing supported values.
+        // 3. Authoritative model using custom `"thinking"` config ID preserves `"thinking"` and
+        //    skips unsupported values while allowing supported values.
         let thinking_opts: Vec<SessionConfigOption> = serde_json::from_value(json!([
             {
                 "id": "model",
@@ -4771,12 +4810,34 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(
-            decide_thought_level_sync(&thinking_opts, Some("gemini-4-carbon"), false, "high"),
+            decide_thought_level_sync(&thinking_opts, true, "high"),
             (true, "thinking".to_owned())
         );
         assert_eq!(
-            decide_thought_level_sync(&thinking_opts, Some("gemini-4-carbon"), false, "xhigh"),
+            decide_thought_level_sync(&thinking_opts, true, "xhigh"),
             (false, "thinking".to_owned())
         );
+    }
+
+    #[test]
+    fn rpc_error_to_gen2_value_preserves_structured_data() {
+        let auth_err = crate::error::auth_required_rpc_error(Some("http://127.0.0.1:4242"));
+        let val = rpc_error_to_gen2_value(&auth_err);
+        assert_eq!(
+            val.get("code").and_then(Value::as_i64),
+            Some(i64::from(agy_proxy_acp_protocol::AUTH_REQUIRED))
+        );
+        assert_eq!(
+            val.pointer("/data/reason").and_then(Value::as_str),
+            Some("AUTH_REQUIRED")
+        );
+
+        let plain_err = JsonRpcError::new(agy_proxy_acp_protocol::INTERNAL_ERROR, "cooled down");
+        let plain_val = rpc_error_to_gen2_value(&plain_err);
+        assert_eq!(
+            plain_val.get("code").and_then(Value::as_i64),
+            Some(i64::from(agy_proxy_acp_protocol::INTERNAL_ERROR))
+        );
+        assert!(plain_val.get("data").is_none());
     }
 }

@@ -708,6 +708,7 @@ fn extract_thought_level_from_response_or_updates(
     // notifications belonging to another model, and only fall back to a model-less notification if
     // it actually carries `thought_level` and no model-bearing notification matched.
     let mut fallback_modelless_thought_level = None;
+    let mut saw_mismatched_model = false;
     for notif in updates.iter().rev() {
         if let Some(config_arr) = notif.pointer("/update/configOptions")
             && let Ok(parsed) =
@@ -718,9 +719,11 @@ fn extract_thought_level_from_response_or_updates(
                     return find_thought_level_config_option(&parsed)
                         .and_then(|opt| opt.to_core_thought_level());
                 }
+                saw_mismatched_model = true;
                 continue;
             }
-            if fallback_modelless_thought_level.is_none()
+            if !saw_mismatched_model
+                && fallback_modelless_thought_level.is_none()
                 && let Some(opt) = find_thought_level_config_option(&parsed)
             {
                 fallback_modelless_thought_level = opt.to_core_thought_level();
@@ -3569,7 +3572,7 @@ mod tests {
         let legacy_with_trailing_mode = extract_thought_level_from_response_or_updates(
             "gemini-4-hydrogen",
             &[],
-            &[stale_hydrogen_update, mode_only_update],
+            &[stale_hydrogen_update.clone(), mode_only_update],
         );
         assert_eq!(
             legacy_with_trailing_mode
@@ -3577,6 +3580,34 @@ mod tests {
                 .and_then(|tl| tl.current_value.as_deref()),
             Some("high"),
             "trailing model-less mode update must not short-circuit matching model update"
+        );
+
+        // Legacy path: a model-less `thought_level` update that chronologically PRECEDED a
+        // mismatched model update must NOT bleed onto `expected_model_id`.
+        let older_modelless_tl = json!({
+            "sessionId": "probe-sid",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "thought_level",
+                        "name": "Thinking Level",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "high",
+                        "options": [{ "value": "high", "name": "High" }]
+                    }
+                ]
+            }
+        });
+        assert!(
+            extract_thought_level_from_response_or_updates(
+                "gemini-pro-orchestrator-neon",
+                &[],
+                &[older_modelless_tl, stale_hydrogen_update],
+            )
+            .is_none(),
+            "model-less thought_level preceding a mismatched model update must not bleed"
         );
     }
 }
