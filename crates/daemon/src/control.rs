@@ -4,22 +4,28 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agy_proxy_core::{
     ANTIGRAVITY_APP_DATA_DIR, AccountHealthState, AccountHomeInspection, AccountId, AccountPatch,
     AccountRecord, AccountSummary, AccountTestRequest, AccountTestResult, ActiveSessionSummary,
     ControlError, ControlPlane, CooldownRecord, CooldownScope, DaemonSettings, DaemonSettingsPatch,
-    DoctorCheck, DoctorCheckStatus, DoctorReport, FailoverEventRecord, IpcPushEvent,
+    DoctorCheck, DoctorCheckStatus, DoctorReport, FailoverEventRecord, IpcClientRole, IpcPushEvent,
     LinkHealthStatus, LoginFlowState, ModelEntitlement, ModelGroupOverride, OAUTH_TOKEN_FILENAME,
-    PoolOverview, QuotaBucketSnapshot, SENTINEL_TOKEN_CONTENT, SHARED_ANTIGRAVITY_SUBDIRS,
-    StartLoginRequest, UiEvent, normalize_path_best_effort, tmp_root,
+    PoolOverview, ProxyRuntimeConfig, ProxyScheme, ProxyTestRequest, ProxyTestResult,
+    QuotaBucketSnapshot, SENTINEL_TOKEN_CONTENT, SHARED_ANTIGRAVITY_SUBDIRS, StartLoginRequest,
+    UiEvent, normalize_path_best_effort, redact_proxy_url_for_display, tmp_root,
+    validate_and_normalize_proxy_url,
 };
 use agy_proxy_quota::{effective_group_state, purge_usage_home_tokens, summarize_pool_groups};
 use agy_proxy_runtime::{
-    SentinelSyncOutcome, default_t3_state_dir, ensure_canonical_shared_root, ensure_shim_refreshed,
-    inspect_account_home, is_antigravity_cli_name, provision_account_home,
-    safe_delete_account_home, shim_filename, sweep_orphan_temp_dirs, sync_t3_sentinel,
+    DEFAULT_PROXY_TEST_TIMEOUT, SentinelSyncOutcome, default_t3_state_dir,
+    ensure_canonical_shared_root, ensure_shim_refreshed, inspect_account_home,
+    is_antigravity_cli_name, parse_agy_version, provision_account_home, safe_delete_account_home,
+    shim_filename, sweep_orphan_temp_dirs, sync_t3_sentinel, test_proxy_connectivity,
+    validate_ca_cert_file,
 };
+use agy_proxy_storage::StorageError;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
@@ -149,6 +155,7 @@ pub(crate) async fn build_overview(state: &DaemonState) -> DaemonResult<PoolOver
         next_recovery_at,
         group_summaries,
         web_ui_url,
+        proxy: settings.proxy,
     })
 }
 
@@ -542,11 +549,33 @@ impl ControlPlane for DaemonState {
             .get_settings(&self.data_dir)
             .await
             .map_err(DaemonError::from)?;
+        let old_proxy_fp = match self.storage.get_proxy_runtime_config().await {
+            Ok(cfg) => Some(cfg.fingerprint()),
+            Err(StorageError::InvalidInput(_)) => None,
+            Err(err) => return Err(DaemonError::from(err).into()),
+        };
         let existing_accounts = self
             .storage
             .list_accounts()
             .await
             .map_err(DaemonError::from)?;
+
+        if let Some(proxy_patch) = &patch.proxy {
+            let candidate_proxy_enabled = proxy_patch.enabled.unwrap_or(old_settings.proxy.enabled);
+            let candidate_ca_cert_path = match &proxy_patch.ca_cert_path {
+                Some(Some(path)) => Some(path.clone()),
+                Some(None) => None,
+                None => old_settings.proxy.ca_cert_path.clone(),
+            };
+            if candidate_proxy_enabled && let Some(ca_path) = candidate_ca_cert_path {
+                tokio::task::spawn_blocking(move || validate_ca_cert_file(&ca_path))
+                    .await
+                    .map_err(|err| {
+                        ControlError::Internal(format!("CA certificate validation panicked: {err}"))
+                    })?
+                    .map_err(ControlError::InvalidInput)?;
+            }
+        }
 
         let candidate_shared = patch
             .canonical_shared_root
@@ -591,6 +620,11 @@ impl ControlPlane for DaemonState {
             .apply_settings_patch(&self.data_dir, patch)
             .await
             .map_err(DaemonError::from)?;
+        let new_proxy_fp = match self.storage.get_proxy_runtime_config().await {
+            Ok(cfg) => Some(cfg.fingerprint()),
+            Err(StorageError::InvalidInput(_)) => None,
+            Err(err) => return Err(DaemonError::from(err).into()),
+        };
 
         if old_settings.t3_profile_dir != new_settings.t3_profile_dir
             && let Some(old_t3_dir) = old_settings.t3_profile_dir
@@ -646,8 +680,141 @@ impl ControlPlane for DaemonState {
         self.emit_overview_if_subscribed().await;
         self.push_to_all_clients(IpcPushEvent::CatalogOrSettingsUpdated)
             .await;
+        if let Some(fp) = new_proxy_fp
+            && old_proxy_fp.as_deref() != Some(fp.as_str())
+        {
+            self.push_to_role(
+                IpcClientRole::AcpProxy,
+                IpcPushEvent::RecycleUpstreams {
+                    reason: "proxy_settings_changed".to_owned(),
+                    proxy_fingerprint: fp,
+                },
+            )
+            .await;
+        }
         self.wake_scheduler();
         Ok(new_settings)
+    }
+
+    async fn test_proxy(&self, request: ProxyTestRequest) -> Result<ProxyTestResult, ControlError> {
+        let _permit = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.proxy_test_semaphore.acquire(),
+        )
+        .await
+        .map_err(|_| {
+            ControlError::Conflict("Too many concurrent proxy tests; try again shortly.".to_owned())
+        })?
+        .map_err(|_| ControlError::Internal("proxy test semaphore closed".to_owned()))?;
+
+        let saved = match self.storage.get_proxy_runtime_config().await {
+            Ok(cfg) => cfg,
+            Err(StorageError::InvalidInput(_))
+                if request.url.is_some() && !request.use_saved_password =>
+            {
+                ProxyRuntimeConfig::default()
+            }
+            Err(err) => return Err(DaemonError::from(err).into()),
+        };
+        let saved_canonical_url = saved.url.as_deref().map(|raw| {
+            validate_and_normalize_proxy_url(raw)
+                .map(|ep| ep.canonical_url)
+                .unwrap_or_else(|_| raw.to_owned())
+        });
+
+        let parsed_request_url = match request.url.as_deref() {
+            Some(raw) => {
+                let parsed =
+                    validate_and_normalize_proxy_url(raw).map_err(ControlError::InvalidInput)?;
+                let has_inline_creds =
+                    parsed.extracted_username.is_some() || parsed.extracted_password.is_some();
+                if has_inline_creds && (request.username.is_some() || request.password.is_some()) {
+                    return Err(ControlError::InvalidInput(
+                        "proxy URL inline credentials cannot be combined with explicit username or password fields"
+                            .to_owned(),
+                    ));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        let resolved_url = match &parsed_request_url {
+            Some(parsed) => Some(parsed.canonical_url.clone()),
+            None => saved_canonical_url.clone(),
+        };
+
+        let inline_username = parsed_request_url
+            .as_ref()
+            .and_then(|ep| ep.extracted_username.clone());
+        let inline_password = parsed_request_url
+            .as_ref()
+            .and_then(|ep| ep.extracted_password.clone());
+
+        let explicit_or_inline_username = inline_username.or_else(|| request.username.clone());
+        let explicit_or_inline_password = inline_password.or_else(|| request.password.clone());
+
+        let is_same_saved_url = resolved_url.is_some() && resolved_url == saved_canonical_url;
+
+        let resolved_username = match explicit_or_inline_username {
+            Some(user) => Some(user),
+            None if request.url.is_none() || (request.use_saved_password && is_same_saved_url) => {
+                saved.username.clone()
+            }
+            None => None,
+        };
+
+        let effective_password = if request.use_saved_password {
+            if request.password.is_some()
+                || parsed_request_url
+                    .as_ref()
+                    .is_some_and(|ep| ep.extracted_password.is_some())
+            {
+                return Err(ControlError::InvalidInput(
+                    "use_saved_password cannot be combined with an explicit or inline proxy password"
+                        .to_owned(),
+                ));
+            }
+            let url_matches = request.url.is_none() || is_same_saved_url;
+            let username_matches = resolved_username == saved.username;
+            if !url_matches || !username_matches {
+                return Err(ControlError::InvalidInput(
+                    "Cannot reuse the saved proxy password with a different proxy URL or username; supply the password explicitly."
+                        .to_owned(),
+                ));
+            }
+            saved.password.clone()
+        } else {
+            explicit_or_inline_password
+        };
+
+        let effective_ca_cert_path = match request.ca_cert_path {
+            Some(path) => Some(path),
+            None if is_same_saved_url => saved.ca_cert_path.clone(),
+            None => None,
+        };
+
+        if resolved_url.is_none() {
+            return Ok(ProxyTestResult {
+                ok: false,
+                scheme: None,
+                redacted_url: String::new(),
+                latency_ms: 0,
+                stage: "validation".to_owned(),
+                message: "No proxy URL configured or provided.".to_owned(),
+            });
+        }
+
+        let candidate = ProxyRuntimeConfig {
+            enabled: true,
+            url: resolved_url,
+            username: resolved_username,
+            password: effective_password,
+            no_proxy: Vec::new(),
+            ca_cert_path: effective_ca_cert_path,
+        };
+
+        Ok(test_proxy_connectivity(&candidate, DEFAULT_PROXY_TEST_TIMEOUT).await)
     }
 
     async fn doctor(&self, repair_links: bool) -> Result<DoctorReport, ControlError> {
@@ -996,6 +1163,9 @@ async fn run_doctor_checks(state: &DaemonState, repair_links: bool) -> DaemonRes
 
     // 7. Sessions DB vs shared conversations/*.db consistency.
     checks.push(check_sessions_consistency(state, repair_links).await?);
+
+    // 8. Application-wide network proxy configuration, CA certificate, secret file hygiene, and reachability.
+    checks.push(check_proxy_config(state, &settings, agy_version.as_deref(), repair_links).await?);
 
     let overall_status = checks
         .iter()
@@ -1500,6 +1670,294 @@ async fn check_sessions_consistency(
     }
 }
 
+async fn check_proxy_config(
+    state: &DaemonState,
+    settings: &DaemonSettings,
+    agy_version: Option<&str>,
+    repair_links: bool,
+) -> DaemonResult<DoctorCheck> {
+    if !settings.proxy.enabled {
+        let mut ambient_keys: Vec<&'static str> = Vec::new();
+        for candidate in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            if state
+                .base_env
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(candidate) && !v.trim().is_empty())
+            {
+                ambient_keys.push(candidate);
+            }
+        }
+        let message = if ambient_keys.is_empty() {
+            "Application-wide proxy disabled (direct connection).".to_owned()
+        } else {
+            format!(
+                "Application-wide proxy disabled (direct connection; ambient host proxy env detected: {}).",
+                ambient_keys.join(", ")
+            )
+        };
+        return Ok(DoctorCheck {
+            name: "proxy_config".to_owned(),
+            status: DoctorCheckStatus::Pass,
+            message,
+            repaired: false,
+        });
+    }
+
+    let Some(raw_url) = settings.proxy.url.as_deref() else {
+        return Ok(DoctorCheck {
+            name: "proxy_config".to_owned(),
+            status: DoctorCheckStatus::Fail,
+            message: "Application-wide proxy is enabled, but proxy.url is not configured."
+                .to_owned(),
+            repaired: false,
+        });
+    };
+
+    let endpoint = match validate_and_normalize_proxy_url(raw_url) {
+        Ok(ep) => ep,
+        Err(err) => {
+            let redacted = redact_proxy_url_for_display(raw_url);
+            return Ok(DoctorCheck {
+                name: "proxy_config".to_owned(),
+                status: DoctorCheckStatus::Fail,
+                message: format!("Configured proxy URL '{redacted}' is invalid: {err}"),
+                repaired: false,
+            });
+        }
+    };
+
+    if let Some(ca_path) = settings.proxy.ca_cert_path.clone() {
+        let ca_check = tokio::task::spawn_blocking(move || validate_ca_cert_file(&ca_path))
+            .await
+            .map_err(|err| {
+                DaemonError::Internal(format!("proxy CA doctor check panicked: {err}"))
+            })?;
+        if let Err(err) = ca_check {
+            return Ok(DoctorCheck {
+                name: "proxy_config".to_owned(),
+                status: DoctorCheckStatus::Fail,
+                message: format!(
+                    "Proxy CA certificate validation failed ({}): {err}",
+                    endpoint.canonical_url
+                ),
+                repaired: false,
+            });
+        }
+    }
+
+    let mut status = DoctorCheckStatus::Pass;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut repaired = false;
+    let mut warnings: Vec<String> = Vec::new();
+
+    if endpoint.scheme == ProxyScheme::Socks5
+        && let Some(ver) = agy_version.and_then(parse_agy_version)
+        && (ver.major < 1
+            || (ver.major == 1
+                && (ver.minor < 5
+                    || (ver.minor == 5
+                        && (ver.patch < 16 || (ver.patch == 16 && !ver.pre.is_empty()))))))
+    {
+        status = DoctorCheckStatus::Warn;
+        warnings.push(
+            "SOCKS5 proxy may fail on agy < 1.5.16 (legacy Python builds lack python-socks); upgrade agy or use an HTTP proxy"
+                .to_owned(),
+        );
+    }
+
+    if settings.proxy.has_password {
+        #[cfg(unix)]
+        {
+            let db_path = state.data_dir.join("proxy.db");
+            let (perm_warnings, perm_repaired) = tokio::task::spawn_blocking(move || {
+                check_and_repair_proxy_db_permissions_unix(&db_path, repair_links)
+            })
+            .await
+            .map_err(|err| {
+                DaemonError::Internal(format!("proxy DB permission check panicked: {err}"))
+            })?;
+            repaired |= perm_repaired;
+            if !perm_warnings.is_empty() {
+                status = DoctorCheckStatus::Warn;
+                warnings.extend(perm_warnings);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = repair_links;
+            if is_shared_windows_location(&state.data_dir.to_string_lossy()) {
+                status = DoctorCheckStatus::Warn;
+                warnings.push(
+                    "Proxy credentials are stored under a shared Windows directory; prefer a per-user ACL directory"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    let runtime_proxy = state.storage.get_proxy_runtime_config().await?;
+    let probe = test_proxy_connectivity(&runtime_proxy, Duration::from_secs(3)).await;
+
+    let base_message = if probe.ok && probe.stage == "tls_note" {
+        format!(
+            "Proxy TCP reachable (TLS/auth unverified; verified by agy): {} ({}ms)",
+            probe.redacted_url, probe.latency_ms
+        )
+    } else if probe.ok {
+        format!(
+            "Proxy reachable: {} ({}ms)",
+            probe.redacted_url, probe.latency_ms
+        )
+    } else {
+        status = DoctorCheckStatus::Warn;
+        format!(
+            "Proxy configured ({}) but unreachable: {}",
+            probe.redacted_url, probe.message
+        )
+    };
+
+    let message = if warnings.is_empty() {
+        base_message
+    } else {
+        format!("{base_message}; {}", warnings.join("; "))
+    };
+
+    Ok(DoctorCheck {
+        name: "proxy_config".to_owned(),
+        status,
+        message,
+        repaired,
+    })
+}
+
+/// Returns `true` when `raw_path` points inside a shared/public Windows directory (`Users\Public`,
+/// `Users\Default`, `ProgramData`, `Windows\Temp`, drive-root `\Temp`, or UNC network share).
+#[cfg(any(windows, test))]
+fn is_shared_windows_location(raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stripped = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or_else(|| trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_owned());
+
+    let normalized = stripped.replace('/', "\\").to_ascii_lowercase();
+    let clean = normalized.trim_end_matches('\\');
+
+    // UNC network share (`\\server\share`)
+    if clean.starts_with(r"\\") {
+        return true;
+    }
+
+    if contains_windows_prefix_dir(clean, r"\users\public")
+        || contains_windows_prefix_dir(clean, r"\users\default")
+        || contains_windows_prefix_dir(clean, r"\programdata")
+        || contains_windows_prefix_dir(clean, r"\windows\temp")
+    {
+        return true;
+    }
+
+    // Drive-root `\temp` (e.g. `C:\Temp` or `D:\Temp\foo`), without false-positiving on
+    // per-user `%LOCALAPPDATA%\Temp` (`C:\Users\<user>\AppData\Local\Temp`).
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 7 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        let after_drive = &clean[2..];
+        if after_drive == r"\temp" || after_drive.starts_with(r"\temp\") {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(any(windows, test))]
+fn contains_windows_prefix_dir(lower_clean_path: &str, needle: &str) -> bool {
+    if let Some(pos) = lower_clean_path.find(needle) {
+        let after = &lower_clean_path[pos + needle.len()..];
+        return after.is_empty() || after.starts_with('\\');
+    }
+    false
+}
+
+#[cfg(unix)]
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn check_and_repair_proxy_db_permissions_unix(db_path: &Path, repair: bool) -> (Vec<String>, bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let candidates = [
+        db_path.to_path_buf(),
+        sqlite_sidecar_path(db_path, "-wal"),
+        sqlite_sidecar_path(db_path, "-shm"),
+    ];
+
+    let mut needs_repair = false;
+    let mut warnings = Vec::new();
+    for path in &candidates {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            warnings.push(format!(
+                "SQLite file '{}' is a symlink; refusing to modify permissions for stored proxy credentials",
+                path.display()
+            ));
+            continue;
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            if repair {
+                needs_repair = true;
+            } else {
+                warnings.push(format!(
+                    "SQLite file '{}' has permissive mode {:04o} while proxy password is saved; run doctor --fix to restrict to 0600",
+                    path.display(),
+                    mode
+                ));
+            }
+        }
+    }
+
+    let mut repaired = false;
+    if repair && needs_repair {
+        match agy_proxy_storage::enforce_db_file_permissions_unix(db_path) {
+            Ok(()) => {
+                repaired = true;
+                for path in &candidates {
+                    let Ok(meta) = std::fs::symlink_metadata(path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let mode = meta.permissions().mode() & 0o777;
+                    if (mode & 0o077) != 0 {
+                        warnings.push(format!(
+                            "SQLite file '{}' still has permissive mode {:04o} after chmod 0600",
+                            path.display(),
+                            mode
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "failed to tighten SQLite permissions to 0600: {err}"
+                ));
+            }
+        }
+    }
+
+    (warnings, repaired)
+}
+
 fn group_buckets_by_account(
     buckets: &[QuotaBucketSnapshot],
 ) -> HashMap<AccountId, Vec<QuotaBucketSnapshot>> {
@@ -1779,5 +2237,56 @@ mod tests {
             .expect("account_homes check present");
         assert_eq!(homes_check_stale.status, DoctorCheckStatus::Pass);
         assert!(homes_check_stale.repaired);
+    }
+
+    #[test]
+    fn shared_windows_location_matches_shared_dirs_without_prefix_false_positives() {
+        // Positive cases: shared/public Windows locations, verbatim prefixes, forward slashes, UNC.
+        for shared in [
+            r"C:\Users\Public",
+            r"C:\Users\Public\agy-pool",
+            r"\\?\C:\Users\Public\agy-pool",
+            "C:/Users/Public/agy-pool/",
+            r"C:\Users\Default",
+            r"C:\Users\Default\agy-pool",
+            r"C:\ProgramData",
+            r"C:\ProgramData\agy-pool",
+            r"C:\Windows\Temp",
+            r"C:\Windows\Temp\agy-pool",
+            r"C:\Temp",
+            r"C:\Temp\",
+            r"D:\Temp\agy-pool",
+            r"\\?\D:\Temp\agy-pool",
+            "d:/temp/agy-pool",
+            r"\\server\share\agy-pool",
+            r"\\?\UNC\server\share\agy-pool",
+        ] {
+            assert!(
+                is_shared_windows_location(shared),
+                "expected '{shared}' to be flagged as a shared Windows location"
+            );
+        }
+
+        // Negative cases: non-shared directories, boundary-adjacent names, per-user AppData\Local\Temp.
+        for private in [
+            "",
+            "   ",
+            r"C:\TempData",
+            r"C:\TempData\agy-pool",
+            r"D:\Temporary\agy-pool",
+            r"C:\Users\PublicRelations",
+            r"C:\Users\PublicRelations\agy-pool",
+            r"C:\Users\DefaultUser\agy-pool",
+            r"C:\ProgramDataBackup\agy-pool",
+            r"C:\Windows\TempFiles\agy-pool",
+            r"C:\Users\alice\AppData\Local\Temp\agy-pool",
+            r"C:\Users\alice\AppData\Local\agy-acp-proxy",
+            r"\\?\C:\Users\alice\AppData\Local\agy-acp-proxy",
+        ] {
+            assert!(
+                !is_shared_windows_location(private),
+                "expected '{private}' NOT to be flagged as a shared Windows location"
+            );
+        }
     }
 }

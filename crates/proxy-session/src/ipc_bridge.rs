@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use agy_proxy_core::{
     AccountId, AccountRecord, AuthStatus, CachedBinaryKey, CooldownReason, CooldownScope,
     DaemonSettings, IpcClientRole, IpcPushEvent, IpcRequest, IpcResponse, ModelEntitlement,
-    PersistedSessionState, QUOTA_GROUP_CLAUDE_GPT, QUOTA_GROUP_GEMINI, RoutingDecision,
-    SwitchReason, TurnOutcomeClassification, UnionModelCatalog,
+    PersistedSessionState, ProxyRuntimeConfig, QUOTA_GROUP_CLAUDE_GPT, QUOTA_GROUP_GEMINI,
+    RoutingDecision, SwitchReason, TurnOutcomeClassification, UnionModelCatalog,
 };
 use agy_proxy_ipc::{BootstrapOptions, IpcClient, RuntimePaths, ensure_daemon_connected_duplex};
 use chrono::{DateTime, Utc};
@@ -154,6 +154,17 @@ impl DaemonBridge {
         match self.send(IpcRequest::GetSettings).await? {
             IpcResponse::Settings(settings) => Ok(settings),
             other => Err(unexpected_ipc_response("Settings", &other)),
+        }
+    }
+
+    /// Fetches the full runtime proxy configuration (`IpcClientRole::AcpProxy` only).
+    ///
+    /// Fails closed on any IPC or daemon error so upstream `agy` processes are never spawned
+    /// without an enabled proxy configuration.
+    pub async fn get_runtime_proxy_config(&self) -> Result<ProxyRuntimeConfig, ProxySessionError> {
+        match self.send(IpcRequest::GetRuntimeProxyConfig).await? {
+            IpcResponse::RuntimeProxyConfig(cfg) => Ok(cfg),
+            other => Err(unexpected_ipc_response("RuntimeProxyConfig", &other)),
         }
     }
 

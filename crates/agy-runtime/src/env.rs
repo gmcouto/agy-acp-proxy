@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use agy_proxy_core::{AGY_ACP_PROXY_ACTIVE_ENV, normalize_path_best_effort};
+use agy_proxy_core::{AGY_ACP_PROXY_ACTIVE_ENV, ProxyRuntimeConfig, normalize_path_best_effort};
 
 /// Default fallback `SSH_CONNECTION` value used to instruct unmodified `agy` to store tokens in
 /// isolated files rather than the shared OS keyring (`antigravityAuthSupport.ts`).
@@ -144,7 +144,10 @@ pub fn detect_linux_ca_bundle(base_env: &[(String, String)]) -> Option<String> {
 }
 
 /// Builds a scrubbed environment map from the current process environment (`std::env::vars_os()`).
-pub fn build_spawn_env_from_process(mode: EnvMode<'_>) -> BTreeMap<String, String> {
+pub fn build_spawn_env_from_process(
+    mode: EnvMode<'_>,
+    proxy: Option<&ProxyRuntimeConfig>,
+) -> BTreeMap<String, String> {
     let pairs: Vec<(String, String)> = std::env::vars_os()
         .map(|(k, v)| {
             (
@@ -153,20 +156,27 @@ pub fn build_spawn_env_from_process(mode: EnvMode<'_>) -> BTreeMap<String, Strin
             )
         })
         .collect();
-    build_spawn_env(pairs, mode)
+    build_spawn_env(pairs, mode, proxy)
 }
 
 /// Pure, testable environment builder accepting explicit `base_env` key-value pairs.
 ///
 /// Strips ambient Google/Gemini/Electron/temp variables case-insensitively and sets only the
-/// required isolation variables for the requested [`EnvMode`]. Never calls `std::env::set_var`.
-pub fn build_spawn_env<I>(base_env: I, mode: EnvMode<'_>) -> BTreeMap<String, String>
+/// required isolation variables for the requested [`EnvMode`]. When `proxy` is active, strips
+/// ambient proxy variables case-insensitively and injects the configured proxy settings.
+/// Never calls `std::env::set_var`.
+pub fn build_spawn_env<I>(
+    base_env: I,
+    mode: EnvMode<'_>,
+    proxy: Option<&ProxyRuntimeConfig>,
+) -> BTreeMap<String, String>
 where
     I: IntoIterator<Item = (String, String)>,
 {
     build_spawn_env_for_platform(
         base_env,
         mode,
+        proxy,
         cfg!(target_os = "linux"),
         cfg!(windows),
         |p| p.exists(),
@@ -174,10 +184,12 @@ where
 }
 
 /// Platform-parameterized variant of [`build_spawn_env`] enabling deterministic cross-platform
-/// testing of Linux CA bundle selection and Windows `HOMEDRIVE`/`HOMEPATH` stripping.
+/// testing of Linux CA bundle selection, Windows `HOMEDRIVE`/`HOMEPATH` stripping, and
+/// Windows vs Unix proxy environment variable casing.
 pub fn build_spawn_env_for_platform<I, F>(
     base_env: I,
     mode: EnvMode<'_>,
+    proxy: Option<&ProxyRuntimeConfig>,
     is_linux: bool,
     is_windows: bool,
     path_exists: F,
@@ -203,6 +215,22 @@ where
 
     let strip_display = matches!(mode, EnvMode::Login { .. } | EnvMode::VersionProbe { .. });
     let is_usage = matches!(mode, EnvMode::Usage { .. });
+    let active_proxy: Option<(&ProxyRuntimeConfig, String)> =
+        proxy
+            .filter(|cfg| cfg.is_active())
+            .and_then(|cfg| match cfg.effective_env_url() {
+                Some(url) => Some((cfg, url)),
+                None => {
+                    tracing::warn!(
+                        "proxy is enabled but its URL is invalid or unresolvable; preserving ambient proxy environment"
+                    );
+                    None
+                }
+            });
+    let strip_proxy_vars = active_proxy.is_some();
+    let strip_agy_ca_cert = active_proxy
+        .as_ref()
+        .is_some_and(|(cfg, _)| cfg.ca_cert_path.is_some());
 
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for (key, value) in raw_pairs {
@@ -220,6 +248,17 @@ where
             continue;
         }
         if is_usage && is_windows && (upper == "HOMEDRIVE" || upper == "HOMEPATH") {
+            continue;
+        }
+        if strip_proxy_vars
+            && matches!(
+                upper.as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+            )
+        {
+            continue;
+        }
+        if strip_agy_ca_cert && upper == "AGY_CA_CERT" {
             continue;
         }
         // On Windows, collapse case-only variants by inserting with the caller's latest value,
@@ -269,6 +308,23 @@ where
             out.insert("USERPROFILE".to_owned(), clean_home);
         }
         EnvMode::VersionProbe { .. } => {}
+    }
+
+    if let Some((cfg, effective_url)) = active_proxy {
+        let effective_no_proxy = cfg.effective_no_proxy();
+        out.insert("HTTP_PROXY".to_owned(), effective_url.clone());
+        out.insert("HTTPS_PROXY".to_owned(), effective_url.clone());
+        out.insert("ALL_PROXY".to_owned(), effective_url.clone());
+        out.insert("NO_PROXY".to_owned(), effective_no_proxy.clone());
+        if !is_windows {
+            out.insert("http_proxy".to_owned(), effective_url.clone());
+            out.insert("https_proxy".to_owned(), effective_url.clone());
+            out.insert("all_proxy".to_owned(), effective_url);
+            out.insert("no_proxy".to_owned(), effective_no_proxy);
+        }
+        if let Some(ca_path) = &cfg.ca_cert_path {
+            out.insert("AGY_CA_CERT".to_owned(), format_clean_path(ca_path));
+        }
     }
 
     out
@@ -338,6 +394,7 @@ mod tests {
                 gemini_home: &gemini_home,
                 temp_dir: &isolated_tmp,
             },
+            None,
             false,
             true,
             |_| false,
@@ -419,6 +476,7 @@ mod tests {
                 gemini_home: &gemini_home,
                 temp_dir: &isolated_tmp,
             },
+            None,
             false,
             true,
             |_| false,
@@ -446,6 +504,7 @@ mod tests {
                 usage_home: &usage_home,
                 temp_dir: &isolated_tmp,
             },
+            None,
             false,
             true,
             |_| false,
@@ -484,6 +543,7 @@ mod tests {
                 gemini_home: &dummy_home,
                 temp_dir: &dummy_tmp,
             },
+            None,
             true,
             false,
             |p| p == Path::new("/nix/store/ca-bundle.crt") || p == Path::new("/etc/ssl/cert.pem"),
@@ -500,6 +560,7 @@ mod tests {
                 usage_home: &dummy_home,
                 temp_dir: &dummy_tmp,
             },
+            None,
             true,
             false,
             |p| p == Path::new("/etc/ssl/certs/ca-certificates.crt"),
@@ -516,6 +577,7 @@ mod tests {
                 gemini_home: &dummy_home,
                 temp_dir: &dummy_tmp,
             },
+            None,
             true,
             false,
             |_| true,
@@ -528,6 +590,7 @@ mod tests {
                 gemini_home: &dummy_home,
                 temp_dir: &dummy_tmp,
             },
+            None,
             true,
             false,
             |_| true,
@@ -544,10 +607,290 @@ mod tests {
                 gemini_home: &dummy_home,
                 temp_dir: &dummy_tmp,
             },
+            None,
             false,
             true,
             |_| true,
         );
         assert!(!env_win.contains_key("SSL_CERT_FILE"));
+    }
+
+    #[test]
+    fn active_proxy_windows_sets_uppercase_only_strips_mixed_case_and_merges_no_proxy() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let gemini_home = tmp.path().join("acct-proxy-win");
+        let isolated_tmp = tmp.path().join("tmp-proxy-win");
+
+        let base = vec![
+            ("PATH".to_owned(), r"C:\Windows\System32".to_owned()),
+            ("Http_Proxy".to_owned(), "http://ambient:1111".to_owned()),
+            ("https_proxy".to_owned(), "http://ambient:2222".to_owned()),
+            ("All_Proxy".to_owned(), "socks5://ambient:3333".to_owned()),
+            ("no_proxy".to_owned(), "old.local".to_owned()),
+            ("agy_ca_cert".to_owned(), "/ambient/ca.pem".to_owned()),
+        ];
+
+        let proxy = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some("socks5h://PROXY.CORP:1080".to_owned()),
+            username: Some("alice".to_owned()),
+            password: Some("p@ss:word".to_owned()),
+            no_proxy: vec![
+                ".internal.corp".to_owned(),
+                "[::1]".to_owned(),
+                "10.0.0.0/8".to_owned(),
+            ],
+            ca_cert_path: None,
+        };
+
+        let env = build_spawn_env_for_platform(
+            base,
+            EnvMode::Acp {
+                gemini_home: &gemini_home,
+                temp_dir: &isolated_tmp,
+            },
+            Some(&proxy),
+            false,
+            true,
+            |_| false,
+        );
+
+        let expected_url = "socks5://alice:p%40ss%3Aword@proxy.corp:1080";
+        let expected_no_proxy = "localhost,127.0.0.1,::1,.internal.corp,10.0.0.0/8";
+        assert_eq!(
+            env.get("HTTP_PROXY").map(String::as_str),
+            Some(expected_url)
+        );
+        assert_eq!(
+            env.get("HTTPS_PROXY").map(String::as_str),
+            Some(expected_url)
+        );
+        assert_eq!(env.get("ALL_PROXY").map(String::as_str), Some(expected_url));
+        assert_eq!(
+            env.get("NO_PROXY").map(String::as_str),
+            Some(expected_no_proxy)
+        );
+
+        // Windows must NOT contain lowercase or mixed-case duplicates.
+        for disallowed in [
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "Http_Proxy",
+            "All_Proxy",
+        ] {
+            assert!(
+                !env.contains_key(disallowed),
+                "unexpected duplicate/mixed-case proxy key on Windows: {disallowed}"
+            );
+        }
+
+        // Ambient AGY_CA_CERT is preserved when proxy.ca_cert_path is None.
+        assert_eq!(
+            env.get("agy_ca_cert").map(String::as_str),
+            Some("/ambient/ca.pem")
+        );
+    }
+
+    #[test]
+    fn active_proxy_unix_sets_both_cases_and_injects_ca_cert_without_clobbering_ssl_cert_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let gemini_home = tmp.path().join("acct-proxy-unix");
+        let isolated_tmp = tmp.path().join("tmp-proxy-unix");
+        let corp_ca = tmp.path().join("corp-ca.pem");
+
+        let base = vec![
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("Http_Proxy".to_owned(), "http://stale:8080".to_owned()),
+            ("Https_Proxy".to_owned(), "http://stale:8080".to_owned()),
+            ("All_Proxy".to_owned(), "http://stale:8080".to_owned()),
+            ("No_Proxy".to_owned(), "stale.local".to_owned()),
+            ("agy_ca_cert".to_owned(), "/old/ambient-ca.pem".to_owned()),
+            (
+                "SSL_CERT_FILE".to_owned(),
+                "/etc/ssl/certs/ca-certificates.crt".to_owned(),
+            ),
+        ];
+
+        let proxy = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some("http://127.0.0.1:8080".to_owned()),
+            username: None,
+            password: None,
+            no_proxy: vec![".corp.example".to_owned()],
+            ca_cert_path: Some(corp_ca.clone()),
+        };
+
+        let env = build_spawn_env_for_platform(
+            base,
+            EnvMode::Acp {
+                gemini_home: &gemini_home,
+                temp_dir: &isolated_tmp,
+            },
+            Some(&proxy),
+            true,
+            false,
+            |_| true,
+        );
+
+        let expected_url = "http://127.0.0.1:8080";
+        let expected_no_proxy = "localhost,127.0.0.1,::1,.corp.example";
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert_eq!(
+                env.get(key).map(String::as_str),
+                Some(expected_url),
+                "key {key}"
+            );
+        }
+        for key in ["NO_PROXY", "no_proxy"] {
+            assert_eq!(
+                env.get(key).map(String::as_str),
+                Some(expected_no_proxy),
+                "key {key}"
+            );
+        }
+
+        // Mixed-case ambient leftovers must be stripped.
+        for stale in [
+            "Http_Proxy",
+            "Https_Proxy",
+            "All_Proxy",
+            "No_Proxy",
+            "agy_ca_cert",
+        ] {
+            assert!(
+                !env.contains_key(stale),
+                "expected stale key {stale} stripped"
+            );
+        }
+
+        // AGY_CA_CERT injected cleanly while SSL_CERT_FILE stays untouched.
+        assert_eq!(env.get("AGY_CA_CERT"), Some(&format_clean_path(&corp_ca)));
+        assert_eq!(
+            env.get("SSL_CERT_FILE").map(String::as_str),
+            Some("/etc/ssl/certs/ca-certificates.crt")
+        );
+    }
+
+    #[test]
+    fn disabled_or_absent_proxy_preserves_ambient_proxy_and_ca_cert_vars() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let gemini_home = tmp.path().join("acct-disabled");
+        let isolated_tmp = tmp.path().join("tmp-disabled");
+
+        let base = vec![
+            ("HTTP_PROXY".to_owned(), "http://ambient:8080".to_owned()),
+            ("https_proxy".to_owned(), "http://ambient:8443".to_owned()),
+            ("ALL_PROXY".to_owned(), "socks5://ambient:1080".to_owned()),
+            ("NO_PROXY".to_owned(), "corp.local".to_owned()),
+            ("AGY_CA_CERT".to_owned(), "/ambient/corp.pem".to_owned()),
+        ];
+
+        let disabled = ProxyRuntimeConfig {
+            enabled: false,
+            url: Some("http://ignored:9999".to_owned()),
+            username: Some("bob".to_owned()),
+            password: Some("secret".to_owned()),
+            no_proxy: vec![".ignored.local".to_owned()],
+            ca_cert_path: Some(PathBuf::from("/ignored/ca.pem")),
+        };
+
+        for proxy_opt in [None, Some(&disabled)] {
+            let env = build_spawn_env_for_platform(
+                base.clone(),
+                EnvMode::Acp {
+                    gemini_home: &gemini_home,
+                    temp_dir: &isolated_tmp,
+                },
+                proxy_opt,
+                true,
+                false,
+                |_| false,
+            );
+            assert_eq!(
+                env.get("HTTP_PROXY").map(String::as_str),
+                Some("http://ambient:8080")
+            );
+            assert_eq!(
+                env.get("https_proxy").map(String::as_str),
+                Some("http://ambient:8443")
+            );
+            assert_eq!(
+                env.get("ALL_PROXY").map(String::as_str),
+                Some("socks5://ambient:1080")
+            );
+            assert_eq!(env.get("NO_PROXY").map(String::as_str), Some("corp.local"));
+            assert_eq!(
+                env.get("AGY_CA_CERT").map(String::as_str),
+                Some("/ambient/corp.pem")
+            );
+            assert!(!env.contains_key("http_proxy"));
+        }
+    }
+
+    #[test]
+    fn enabled_proxy_with_invalid_url_preserves_ambient_proxy_and_ca_cert_vars() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let gemini_home = tmp.path().join("acct-invalid-proxy");
+        let isolated_tmp = tmp.path().join("tmp-invalid-proxy");
+
+        let base = vec![
+            ("HTTP_PROXY".to_owned(), "http://ambient:8080".to_owned()),
+            ("https_proxy".to_owned(), "http://ambient:8443".to_owned()),
+            ("ALL_PROXY".to_owned(), "socks5://ambient:1080".to_owned()),
+            ("NO_PROXY".to_owned(), "corp.local".to_owned()),
+            ("AGY_CA_CERT".to_owned(), "/ambient/corp.pem".to_owned()),
+        ];
+
+        let invalid_proxy = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some("socks4://127.0.0.1:1080".to_owned()),
+            username: Some("alice".to_owned()),
+            password: Some("super-secret".to_owned()),
+            no_proxy: vec![".ignored.local".to_owned()],
+            ca_cert_path: Some(PathBuf::from("/ignored/ca.pem")),
+        };
+
+        let env = build_spawn_env_for_platform(
+            base,
+            EnvMode::Acp {
+                gemini_home: &gemini_home,
+                temp_dir: &isolated_tmp,
+            },
+            Some(&invalid_proxy),
+            true,
+            false,
+            |_| false,
+        );
+
+        assert_eq!(
+            env.get("HTTP_PROXY").map(String::as_str),
+            Some("http://ambient:8080")
+        );
+        assert_eq!(
+            env.get("https_proxy").map(String::as_str),
+            Some("http://ambient:8443")
+        );
+        assert_eq!(
+            env.get("ALL_PROXY").map(String::as_str),
+            Some("socks5://ambient:1080")
+        );
+        assert_eq!(env.get("NO_PROXY").map(String::as_str), Some("corp.local"));
+        assert_eq!(
+            env.get("AGY_CA_CERT").map(String::as_str),
+            Some("/ambient/corp.pem")
+        );
+        assert!(!env.contains_key("http_proxy"));
+        assert!(!env.contains_key("HTTPS_PROXY"));
+        assert!(!env.contains_key("all_proxy"));
+        assert!(!env.contains_key("no_proxy"));
     }
 }

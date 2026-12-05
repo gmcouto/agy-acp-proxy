@@ -11,8 +11,8 @@ use crate::domain::{
     AccountId, AccountPatch, AccountRecord, AccountSummary, ActiveSessionSummary, AuthStatus,
     CachedBinaryKey, CooldownReason, CooldownScope, DaemonSettings, DaemonSettingsPatch,
     DoctorReport, FailoverEventRecord, LoginFlowState, ModelEntitlement, ModelGroupOverride,
-    PoolOverview, PoolUsageOutput, RoutingDecision, StartLoginRequest, SwitchReason,
-    TurnOutcomeClassification, UnionModelCatalog,
+    PoolOverview, PoolUsageOutput, ProxyRuntimeConfig, ProxyTestRequest, ProxyTestResult,
+    RoutingDecision, StartLoginRequest, SwitchReason, TurnOutcomeClassification, UnionModelCatalog,
 };
 
 /// Metadata atomically written to `daemon.json` (`0o600` on Unix) in the runtime IPC directory.
@@ -106,6 +106,14 @@ pub enum IpcPushEvent {
     },
     /// Notifies clients that daemon settings or union model catalog changed.
     CatalogOrSettingsUpdated,
+    /// Instructs `proxy-session` workers to recycle idle upstream `agy` children (and mark busy
+    /// sessions for post-turn recycle) after effective proxy settings change.
+    RecycleUpstreams {
+        /// Human-readable reason (e.g. `"proxy_settings_changed"`).
+        reason: String,
+        /// Effective runtime proxy fingerprint that triggered recycling.
+        proxy_fingerprint: String,
+    },
 }
 
 /// Persisted session metadata synchronized between `proxy-session` and `daemon`.
@@ -163,6 +171,16 @@ pub enum IpcRequest {
     UpdateSettings {
         /// Settings patch.
         patch: DaemonSettingsPatch,
+    },
+    /// Fetches full runtime proxy configuration (including optional secret password).
+    ///
+    /// Allowed ONLY for `IpcClientRole::AcpProxy` workers; rejected with
+    /// [`IpcErrorCode::Forbidden`] for `Cli` and `UsageProbe` clients.
+    GetRuntimeProxyConfig,
+    /// Tests connectivity to the configured or draft network proxy.
+    TestProxy {
+        /// Saved or draft proxy connectivity test parameters.
+        request: ProxyTestRequest,
     },
     /// Returns cached `InitializeResponse` JSON (probing via `BackgroundAgySemaphore` if stale/missing)
     /// along with authenticated account count for instant zero-account `initialize`.
@@ -431,6 +449,14 @@ impl fmt::Debug for IpcRequest {
                 .field("flow_id", flow_id)
                 .field("code_or_url", &"[REDACTED]")
                 .finish(),
+            Self::UpdateSettings { patch } => f
+                .debug_struct("UpdateSettings")
+                .field("patch", patch)
+                .finish(),
+            Self::TestProxy { request } => f
+                .debug_struct("TestProxy")
+                .field("request", request)
+                .finish(),
             other => {
                 // Delegate via serde JSON summary or explicit short tag to avoid holding secrets.
                 let variant_name = serde_json::to_value(other)
@@ -449,6 +475,8 @@ impl fmt::Debug for IpcRequest {
 pub enum IpcErrorCode {
     /// Missing or invalid per-boot authentication token.
     Unauthorized,
+    /// Authenticated client role is not permitted to invoke this RPC method.
+    Forbidden,
     /// Malformed or invalid request arguments.
     InvalidRequest,
     /// Requested resource was not found.
@@ -486,6 +514,10 @@ pub enum IpcResponse {
     },
     /// Current daemon settings.
     Settings(DaemonSettings),
+    /// Full runtime proxy configuration delivered strictly to `IpcClientRole::AcpProxy` workers.
+    RuntimeProxyConfig(ProxyRuntimeConfig),
+    /// Proxy connectivity test result.
+    ProxyTest(ProxyTestResult),
     /// Cached upstream `InitializeResponse` payload and pool auth readiness count.
     CachedInitialize {
         /// Cached upstream JSON result, if probed.

@@ -3,19 +3,24 @@
 //! `usage-home`, and read-only offline `doctor --json`.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use agy_proxy_core::{
     AGY_ACP_PROXY_ACTIVE_ENV, AGY_ACP_PROXY_DATA_DIR_ENV, ANTIGRAVITY_APP_DATA_DIR, AccountId,
-    AccountRecord, AuthStatus, DATA_DIR_SIDECAR_FILENAME, DaemonDiscoveryInfo, DaemonSettingsPatch,
-    DoctorCheckStatus, DoctorReport, OAUTH_TOKEN_FILENAME, PROXY_BINARY_VERSION, UsageCliOutput,
+    AccountRecord, AuthStatus, DATA_DIR_SIDECAR_FILENAME, DaemonDiscoveryInfo, DaemonSettings,
+    DaemonSettingsPatch, DoctorCheckStatus, DoctorReport, OAUTH_TOKEN_FILENAME,
+    PROXY_BINARY_VERSION, ProxySettings, ProxySettingsPatch, ProxyTestResult, UsageCliOutput,
     account_home_dir, bin_dir, resolve_mock_agy_bin, tmp_root,
 };
 use agy_proxy_daemon::{DaemonConfig, DaemonService};
-use agy_proxy_ipc::{RuntimePaths, write_daemon_info_atomic};
+use agy_proxy_ipc::{RuntimePaths, is_daemon_lock_held, write_daemon_info_atomic};
+use agy_proxy_storage::StorageHandle;
 use chrono::Utc;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 
 fn proxy_bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_agy-acp-proxy"))
@@ -568,4 +573,758 @@ fn cli_ui_no_open_print_url_with_host_0_0_0_0_starts_and_prints_reachable_url() 
         stop_status.is_ok_and(|s| s.success()),
         "expected daemon stop to succeed cleanly"
     );
+}
+
+fn run_cli_with_stdin(
+    data_dir: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+) -> std::process::Output {
+    let mut cmd = Command::new(proxy_bin());
+    cmd.args(["--data-dir", data_dir.to_string_lossy().as_ref()])
+        .args(args)
+        .env_remove(AGY_ACP_PROXY_ACTIVE_ENV)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().expect("spawn agy-acp-proxy");
+    if let Some(bytes) = stdin_bytes {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(bytes).expect("write stdin bytes");
+        drop(stdin);
+    }
+    child.wait_with_output().expect("wait agy-acp-proxy")
+}
+
+#[tokio::test]
+async fn offline_config_get_proxy_show_and_doctor_never_start_daemon_create_db_or_leak_password() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fresh_dir = tmp.path().join("fresh-pool");
+    fs::create_dir_all(&fresh_dir).expect("mkdir fresh");
+    let fresh_rt = RuntimePaths::resolve(&fresh_dir).expect("resolve fresh runtime paths");
+
+    // 1. Completely fresh data_dir: `config get`, `config proxy show`, `config proxy show --json`
+    //    must succeed offline without starting daemon or creating proxy.db.
+    let get_out = run_cli_with_stdin(&fresh_dir, &["config", "get"], None);
+    assert!(
+        get_out.status.success(),
+        "config get failed: {}",
+        String::from_utf8_lossy(&get_out.stderr)
+    );
+    let get_stdout = String::from_utf8_lossy(&get_out.stdout);
+    assert!(get_stdout.contains("proxy-enabled:               false"));
+    assert!(get_stdout.contains("proxy-url:                   none"));
+    assert!(get_stdout.contains("proxy-username:              none"));
+    assert!(get_stdout.contains("proxy-password:              (none)"));
+    assert!(
+        get_stdout.contains("proxy-no-proxy:              (default: localhost, 127.0.0.1, ::1)")
+    );
+    assert!(get_stdout.contains("proxy-ca-cert:               none"));
+    assert!(!fresh_dir.join("proxy.db").exists());
+    assert!(!is_daemon_lock_held(&fresh_rt).expect("lock check"));
+
+    let show_out = run_cli_with_stdin(&fresh_dir, &["config", "proxy", "show"], None);
+    assert!(show_out.status.success());
+    let show_stdout = String::from_utf8_lossy(&show_out.stdout);
+    assert!(show_stdout.contains("proxy-enabled:               false"));
+    assert!(!fresh_dir.join("proxy.db").exists());
+    assert!(!is_daemon_lock_held(&fresh_rt).expect("lock check"));
+
+    let show_json_out =
+        run_cli_with_stdin(&fresh_dir, &["config", "proxy", "show", "--json"], None);
+    assert!(show_json_out.status.success());
+    let parsed_proxy: ProxySettings =
+        serde_json::from_slice(&show_json_out.stdout).expect("parse ProxySettings JSON");
+    assert_eq!(parsed_proxy, ProxySettings::default());
+    assert!(!fresh_dir.join("proxy.db").exists());
+    assert!(!is_daemon_lock_held(&fresh_rt).expect("lock check"));
+
+    // 2. Pre-seeded proxy.db with enabled proxy + saved password pointing to a closed loopback
+    //    port: offline `config get`, `config proxy show`, and `doctor --json` perform ZERO network
+    //    I/O, NEVER start daemon, and NEVER leak the plaintext password.
+    let seeded_dir = tmp.path().join("seeded-pool");
+    fs::create_dir_all(&seeded_dir).expect("mkdir seeded");
+    let seeded_rt = RuntimePaths::resolve(&seeded_dir).expect("resolve seeded runtime paths");
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind closed port");
+    let closed_port = closed_listener.local_addr().expect("addr").port();
+    drop(closed_listener);
+
+    let mock_bin_dir = tmp.path().join("mock-bin");
+    fs::create_dir_all(&mock_bin_dir).expect("mkdir mock-bin");
+    let mock_src = resolve_mock_agy_bin().expect("resolve mock-agy");
+    let mock_agy = mock_bin_dir.join(shim_filename());
+    fs::copy(&mock_src, &mock_agy).expect("copy mock-agy");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    let secret_pw = "offline-top-secret-password-9876";
+    let storage = StorageHandle::open(seeded_dir.join("proxy.db"))
+        .await
+        .expect("open storage");
+    storage
+        .apply_settings_patch(
+            &seeded_dir,
+            DaemonSettingsPatch {
+                agy_binary_path: Some(Some(mock_agy)),
+                proxy: Some(ProxySettingsPatch {
+                    enabled: Some(true),
+                    url: Some(Some(format!("http://127.0.0.1:{closed_port}"))),
+                    username: Some(Some("alice".to_owned())),
+                    password: Some(Some(secret_pw.to_owned())),
+                    no_proxy: Some(vec![".corp.internal".to_owned()]),
+                    ca_cert_path: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed proxy settings");
+    storage.close().await.expect("close storage");
+
+    let seeded_get = run_cli_with_stdin(&seeded_dir, &["config", "get", "--json"], None);
+    assert!(seeded_get.status.success());
+    let seeded_get_str = String::from_utf8_lossy(&seeded_get.stdout);
+    assert!(!seeded_get_str.contains(secret_pw));
+    let parsed_settings: DaemonSettings =
+        serde_json::from_slice(&seeded_get.stdout).expect("parse DaemonSettings");
+    assert!(parsed_settings.proxy.enabled);
+    assert!(parsed_settings.proxy.has_password);
+    assert_eq!(parsed_settings.proxy.username.as_deref(), Some("alice"));
+    assert!(!is_daemon_lock_held(&seeded_rt).expect("lock check"));
+
+    let seeded_show = run_cli_with_stdin(&seeded_dir, &["config", "proxy", "show"], None);
+    assert!(seeded_show.status.success());
+    let seeded_show_str = String::from_utf8_lossy(&seeded_show.stdout);
+    assert!(seeded_show_str.contains("proxy-password:              (set)"));
+    assert!(seeded_show_str.contains(".corp.internal (always includes localhost, 127.0.0.1, ::1)"));
+    assert!(!seeded_show_str.contains(secret_pw));
+
+    let scenario_path = tmp.path().join("doctor-scenario.json");
+    fs::write(&scenario_path, br#"{"version":"1.5.24"}"#).expect("write scenario");
+    let doctor_out = Command::new(proxy_bin())
+        .args([
+            "--data-dir",
+            seeded_dir.to_string_lossy().as_ref(),
+            "doctor",
+            "--json",
+        ])
+        .env_remove(AGY_ACP_PROXY_ACTIVE_ENV)
+        .env("MOCK_AGY_SCENARIO", &scenario_path)
+        .output()
+        .expect("run offline doctor");
+    assert!(
+        doctor_out.status.success(),
+        "offline doctor failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&doctor_out.stdout),
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_stdout = String::from_utf8_lossy(&doctor_out.stdout);
+    let doctor_stderr = String::from_utf8_lossy(&doctor_out.stderr);
+    assert!(!doctor_stdout.contains(secret_pw));
+    assert!(!doctor_stderr.contains(secret_pw));
+    let report: DoctorReport =
+        serde_json::from_slice(&doctor_out.stdout).expect("parse DoctorReport");
+    let proxy_check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "proxy_config")
+        .expect("proxy_config check present");
+    assert_eq!(
+        proxy_check.status,
+        DoctorCheckStatus::Pass,
+        "offline doctor must skip network probe on closed port: {proxy_check:?}"
+    );
+    assert!(proxy_check.message.contains("offline check"));
+    assert!(!is_daemon_lock_held(&seeded_rt).expect("lock check"));
+}
+
+#[tokio::test]
+async fn config_set_and_proxy_subcommands_cover_auth_pivots_normalization_and_validation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("proxy-cli-pool");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+
+    let mut cfg = DaemonConfig::new(&data_dir);
+    cfg.enable_web_ui = false;
+    cfg.enable_quota_scheduler = false;
+    cfg.t3_state_dir = Some(tmp.path().join("empty-t3"));
+    cfg.user_gemini_dir = Some(tmp.path().join("empty-gemini"));
+    let daemon = DaemonService::start(cfg).await.expect("start daemon");
+
+    // 1. `config set` socks5h normalization + socks4 rejection + leading-hyphen & spaced passwords.
+    let d1 = data_dir.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d1,
+            &["config", "set", "proxy-url", "socks5h://PROXY.LOCAL:1080"],
+            None,
+        )
+    })
+    .await
+    .expect("join");
+    assert!(
+        out.status.success(),
+        "set socks5h failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("normalized socks5h:// to socks5://"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("socks5://proxy.local:1080"));
+
+    let d_s4 = data_dir.clone();
+    let out_s4 = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d_s4,
+            &["config", "set", "proxy-url", "socks4://127.0.0.1:1080"],
+            None,
+        )
+    })
+    .await
+    .expect("join");
+    assert!(!out_s4.status.success());
+    assert!(String::from_utf8_lossy(&out_s4.stderr).contains("SOCKS4"));
+
+    let d_u = data_dir.clone();
+    let out_u = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(&d_u, &["config", "set", "proxy-username", "alice"], None)
+    })
+    .await
+    .expect("join");
+    assert!(out_u.status.success());
+
+    // Leading-hyphen password works via `allow_hyphen_values = true`.
+    let d_hpw = data_dir.clone();
+    let out_hpw = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d_hpw,
+            &["config", "set", "proxy-password", "-hyphen-secret"],
+            None,
+        )
+    })
+    .await
+    .expect("join");
+    assert!(
+        out_hpw.status.success(),
+        "hyphen password failed: {}",
+        String::from_utf8_lossy(&out_hpw.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_hpw.stderr).contains("--password-stdin"));
+    assert!(!String::from_utf8_lossy(&out_hpw.stdout).contains("-hyphen-secret"));
+    assert!(
+        String::from_utf8_lossy(&out_hpw.stdout).contains("proxy-password:              (set)")
+    );
+    assert_eq!(
+        daemon
+            .state()
+            .storage
+            .get_proxy_runtime_config()
+            .await
+            .expect("rt")
+            .password
+            .as_deref(),
+        Some("-hyphen-secret")
+    );
+
+    // Leading/trailing whitespace in password is preserved verbatim (never trimmed).
+    let d_spw = data_dir.clone();
+    let out_spw = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d_spw,
+            &["config", "set", "proxy-password", "  keep spaces  "],
+            None,
+        )
+    })
+    .await
+    .expect("join");
+    assert!(out_spw.status.success());
+    assert_eq!(
+        daemon
+            .state()
+            .storage
+            .get_proxy_runtime_config()
+            .await
+            .expect("rt")
+            .password
+            .as_deref(),
+        Some("  keep spaces  ")
+    );
+
+    // 2. `config proxy set` with `--password-stdin` (preserves spaces, strips CRLF) + `--json`.
+    let d_pset = data_dir.clone();
+    let out_pset = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d_pset,
+            &[
+                "config",
+                "proxy",
+                "set",
+                "http://127.0.0.1:8081",
+                "--username",
+                "bob",
+                "--password-stdin",
+                "--no-proxy",
+                ".internal.corp,10.0.0.0/8",
+                "--json",
+            ],
+            Some(b"  piped-secret-42  \r\n"),
+        )
+    })
+    .await
+    .expect("join");
+    assert!(
+        out_pset.status.success(),
+        "config proxy set failed: {}",
+        String::from_utf8_lossy(&out_pset.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out_pset.stdout).contains("piped-secret-42"));
+    assert!(!String::from_utf8_lossy(&out_pset.stderr).contains("piped-secret-42"));
+    let pset_json: ProxySettings =
+        serde_json::from_slice(&out_pset.stdout).expect("parse ProxySettings");
+    assert!(pset_json.enabled);
+    assert_eq!(pset_json.url.as_deref(), Some("http://127.0.0.1:8081"));
+    assert_eq!(pset_json.username.as_deref(), Some("bob"));
+    assert!(pset_json.has_password);
+    assert_eq!(
+        pset_json.no_proxy,
+        vec![".internal.corp".to_owned(), "10.0.0.0/8".to_owned()]
+    );
+    assert_eq!(
+        daemon
+            .state()
+            .storage
+            .get_proxy_runtime_config()
+            .await
+            .expect("rt")
+            .password
+            .as_deref(),
+        Some("  piped-secret-42  ")
+    );
+
+    // `daemon status` shows one-line Proxy enabled summary.
+    let d_st = data_dir.clone();
+    let out_st =
+        tokio::task::spawn_blocking(move || run_cli_with_stdin(&d_st, &["daemon", "status"], None))
+            .await
+            .expect("join");
+    assert!(out_st.status.success());
+    let st_stdout = String::from_utf8_lossy(&out_st.stdout);
+    assert!(
+        st_stdout.contains("enabled (http://127.0.0.1:8081)"),
+        "expected daemon status proxy summary, got:\n{st_stdout}"
+    );
+    assert!(!st_stdout.contains("piped-secret-42"));
+
+    // 3. URL pivot auto-clears saved password when no auth flags are supplied.
+    let d_piv1 = data_dir.clone();
+    let out_piv1 = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d_piv1,
+            &["config", "proxy", "set", "http://127.0.0.1:8082", "--json"],
+            None,
+        )
+    })
+    .await
+    .expect("join");
+    assert!(
+        out_piv1.status.success(),
+        "url pivot with saved password failed: {}",
+        String::from_utf8_lossy(&out_piv1.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_piv1.stderr)
+            .contains("Cleared previously saved credentials because the proxy endpoint changed")
+    );
+    let piv1_json: ProxySettings = serde_json::from_slice(&out_piv1.stdout).expect("parse");
+    assert_eq!(piv1_json.url.as_deref(), Some("http://127.0.0.1:8082"));
+    assert_eq!(piv1_json.username, None);
+    assert!(!piv1_json.has_password);
+
+    // 4. URL pivot auto-clears username-only HTTP auth when switching to SOCKS5.
+    let d_hu = data_dir.clone();
+    let out_hu = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d_hu,
+            &[
+                "config",
+                "proxy",
+                "set",
+                "http://127.0.0.1:8083",
+                "--username",
+                "httpuser",
+            ],
+            None,
+        )
+    })
+    .await
+    .expect("join");
+    assert!(out_hu.status.success());
+
+    let d_piv2 = data_dir.clone();
+    let out_piv2 = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d_piv2,
+            &[
+                "config",
+                "proxy",
+                "set",
+                "socks5://127.0.0.1:1080",
+                "--json",
+            ],
+            None,
+        )
+    })
+    .await
+    .expect("join");
+    assert!(
+        out_piv2.status.success(),
+        "HTTP username-only -> SOCKS5 pivot failed: {}",
+        String::from_utf8_lossy(&out_piv2.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_piv2.stderr)
+            .contains("Cleared previously saved credentials because the proxy endpoint changed")
+    );
+    let piv2_json: ProxySettings = serde_json::from_slice(&out_piv2.stdout).expect("parse");
+    assert_eq!(piv2_json.url.as_deref(), Some("socks5://127.0.0.1:1080"));
+    assert_eq!(piv2_json.username, None);
+    assert!(!piv2_json.has_password);
+
+    // 5. Conflict and validation checks (`--enable` + `--disable`, `--clear-auth` + inline creds, `socks4://`).
+    for bad_args in [
+        vec![
+            "config",
+            "proxy",
+            "set",
+            "http://127.0.0.1:8080",
+            "--enable",
+            "--disable",
+        ],
+        vec![
+            "config",
+            "proxy",
+            "set",
+            "http://alice:pw@127.0.0.1:8080",
+            "--clear-auth",
+        ],
+        vec!["config", "proxy", "set", "socks4://127.0.0.1:1080"],
+    ] {
+        let d_bad = data_dir.clone();
+        let bad_owned: Vec<String> = bad_args.iter().map(|s| (*s).to_owned()).collect();
+        let res = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = bad_owned.iter().map(String::as_str).collect();
+            run_cli_with_stdin(&d_bad, &refs, None)
+        })
+        .await
+        .expect("join");
+        assert!(
+            !res.status.success(),
+            "expected failure for {bad_args:?}, got stdout={}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+    }
+
+    // 6. `--disable`, `disable`, and `clear`.
+    let d_dis_set = data_dir.clone();
+    let out_dis_set = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d_dis_set,
+            &[
+                "config",
+                "proxy",
+                "set",
+                "http://127.0.0.1:8084",
+                "--disable",
+                "--json",
+            ],
+            None,
+        )
+    })
+    .await
+    .expect("join");
+    assert!(out_dis_set.status.success());
+    let dis_set_json: ProxySettings = serde_json::from_slice(&out_dis_set.stdout).expect("parse");
+    assert!(!dis_set_json.enabled);
+    assert_eq!(dis_set_json.url.as_deref(), Some("http://127.0.0.1:8084"));
+
+    let d_en = data_dir.clone();
+    let out_en = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(&d_en, &["config", "proxy", "enable"], None)
+    })
+    .await
+    .expect("join");
+    assert!(out_en.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_en.stdout).contains("Idle agy instances are being recycled")
+    );
+
+    let d_dis = data_dir.clone();
+    let out_dis = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(&d_dis, &["config", "proxy", "disable"], None)
+    })
+    .await
+    .expect("join");
+    assert!(out_dis.status.success());
+    assert!(String::from_utf8_lossy(&out_dis.stdout).contains("Proxy disabled."));
+
+    let d_clr = data_dir.clone();
+    let out_clr = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(&d_clr, &["config", "proxy", "clear", "--json"], None)
+    })
+    .await
+    .expect("join");
+    assert!(out_clr.status.success());
+    let clr_json: ProxySettings = serde_json::from_slice(&out_clr.stdout).expect("parse");
+    assert_eq!(clr_json, ProxySettings::default());
+
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn config_proxy_test_exits_zero_on_pass_and_nonzero_on_auth_or_connect_failure() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("proxy-test-pool");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+
+    let mut cfg = DaemonConfig::new(&data_dir);
+    cfg.enable_web_ui = false;
+    cfg.enable_quota_scheduler = false;
+    cfg.t3_state_dir = Some(tmp.path().join("empty-t3"));
+    cfg.user_gemini_dir = Some(tmp.path().join("empty-gemini"));
+    let daemon = DaemonService::start(cfg).await.expect("start daemon");
+
+    // Local HTTP CONNECT mock proxy expecting Basic auth `alice:http-pw-99`.
+    let expected_http_auth_header = {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let raw = b"alice:http-pw-99";
+        let mut b64 = String::with_capacity(raw.len().div_ceil(3) * 4);
+        for chunk in raw.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            b64.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            b64.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                TABLE[(n & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        format!("Proxy-Authorization: Basic {b64}")
+    };
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http proxy");
+    let http_port = http_listener.local_addr().expect("addr").port();
+    let http_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = http_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.contains(&expected_http_auth_header) {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+            } else {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                    .await;
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    // Local SOCKS5 mock proxy (RFC 1928/1929) accepting `socksuser:socks-pw-77`.
+    let socks_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind socks5 proxy");
+    let socks_port = socks_listener.local_addr().expect("addr").port();
+    let socks_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = socks_listener.accept().await {
+            let mut hdr = [0u8; 2];
+            if sock.read_exact(&mut hdr).await.is_ok() {
+                let mut methods = vec![0u8; usize::from(hdr[1])];
+                let _ = sock.read_exact(&mut methods).await;
+                let _ = sock.write_all(&[0x05, 0x02]).await;
+
+                let mut auth_hdr = [0u8; 2];
+                let _ = sock.read_exact(&mut auth_hdr).await;
+                let mut ubuf = vec![0u8; usize::from(auth_hdr[1])];
+                let _ = sock.read_exact(&mut ubuf).await;
+                let mut plen = [0u8; 1];
+                let _ = sock.read_exact(&mut plen).await;
+                let mut pbuf = vec![0u8; usize::from(plen[0])];
+                let _ = sock.read_exact(&mut pbuf).await;
+
+                let auth_ok = ubuf == b"socksuser" && pbuf == b"socks-pw-77";
+                let _ = sock
+                    .write_all(&[0x01, if auth_ok { 0x00 } else { 0x01 }])
+                    .await;
+                if auth_ok {
+                    let mut req_hdr = [0u8; 4];
+                    let _ = sock.read_exact(&mut req_hdr).await;
+                    if req_hdr[3] == 0x03 {
+                        let mut dlen = [0u8; 1];
+                        let _ = sock.read_exact(&mut dlen).await;
+                        let mut rest = vec![0u8; usize::from(dlen[0]) + 2];
+                        let _ = sock.read_exact(&mut rest).await;
+                    }
+                    let _ = sock
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x04, 0x38])
+                        .await;
+                }
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    // Save HTTP proxy with credentials via `config proxy set --password-stdin`.
+    let http_url = format!("http://127.0.0.1:{http_port}");
+    let d1 = data_dir.clone();
+    let http_url_clone = http_url.clone();
+    let set_out = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d1,
+            &[
+                "config",
+                "proxy",
+                "set",
+                &http_url_clone,
+                "--username",
+                "alice",
+                "--password-stdin",
+            ],
+            Some(b"http-pw-99\n"),
+        )
+    })
+    .await
+    .expect("join");
+    assert!(
+        set_out.status.success(),
+        "set http proxy failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+
+    // 1. `config proxy test --json` with saved credentials -> exit 0, ok == true.
+    let d2 = data_dir.clone();
+    let pass_out = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(&d2, &["config", "proxy", "test", "--json"], None)
+    })
+    .await
+    .expect("join");
+    assert!(
+        pass_out.status.success(),
+        "saved HTTP proxy test should exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_res: ProxyTestResult = serde_json::from_slice(&pass_out.stdout).expect("parse result");
+    assert!(pass_res.ok);
+    assert_eq!(pass_res.stage, "ok");
+
+    // 2. Wrong password override -> exit 1, ok == false, stage == "proxy_auth".
+    let d3 = data_dir.clone();
+    let http_url_wrong = http_url.clone();
+    let auth_fail_out = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d3,
+            &[
+                "config",
+                "proxy",
+                "test",
+                "--url",
+                &http_url_wrong,
+                "--username",
+                "alice",
+                "--password-stdin",
+                "--json",
+            ],
+            Some(b"wrong-password\n"),
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(auth_fail_out.status.code(), Some(1));
+    let auth_fail_res: ProxyTestResult =
+        serde_json::from_slice(&auth_fail_out.stdout).expect("parse auth fail result");
+    assert!(!auth_fail_res.ok);
+    assert_eq!(auth_fail_res.stage, "proxy_auth");
+
+    // 3. Draft SOCKS5 proxy test with valid RFC 1929 auth -> exit 0, ok == true.
+    let socks_url = format!("socks5://127.0.0.1:{socks_port}");
+    let d4 = data_dir.clone();
+    let socks_out = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d4,
+            &[
+                "config",
+                "proxy",
+                "test",
+                "--url",
+                &socks_url,
+                "--username",
+                "socksuser",
+                "--password-stdin",
+                "--json",
+            ],
+            Some(b"socks-pw-77\n"),
+        )
+    })
+    .await
+    .expect("join");
+    assert!(
+        socks_out.status.success(),
+        "draft SOCKS5 proxy test should exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&socks_out.stdout),
+        String::from_utf8_lossy(&socks_out.stderr)
+    );
+    let socks_res: ProxyTestResult =
+        serde_json::from_slice(&socks_out.stdout).expect("parse socks result");
+    assert!(socks_res.ok);
+    assert_eq!(socks_res.stage, "ok");
+
+    // 4. Unreachable closed port -> exit 1, ok == false, stage == "tcp_connect".
+    let closed_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind closed port");
+    let closed_port = closed_listener.local_addr().expect("addr").port();
+    drop(closed_listener);
+    let closed_url = format!("http://127.0.0.1:{closed_port}");
+    let d5 = data_dir.clone();
+    let closed_out = tokio::task::spawn_blocking(move || {
+        run_cli_with_stdin(
+            &d5,
+            &["config", "proxy", "test", "--url", &closed_url, "--json"],
+            None,
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(closed_out.status.code(), Some(1));
+    let closed_res: ProxyTestResult =
+        serde_json::from_slice(&closed_out.stdout).expect("parse closed result");
+    assert!(!closed_res.ok);
+    assert_eq!(closed_res.stage, "tcp_connect");
+
+    let _ = http_task.await;
+    let _ = socks_task.await;
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
 }

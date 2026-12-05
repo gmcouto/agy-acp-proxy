@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use agy_proxy_core::{
     AccountRouter, AuthStatus, ControlPlane, CooldownReason, CooldownRecord, CooldownScope,
-    FailoverEventRecord, IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse, PROXY_BINARY_VERSION,
-    TurnOutcomeClassification, validate_google_https_url,
+    FailoverEventRecord, IPC_PROTOCOL_VERSION, IpcClientRole, IpcErrorCode, IpcRequest,
+    IpcResponse, PROXY_BINARY_VERSION, TurnOutcomeClassification, validate_google_https_url,
 };
 use agy_proxy_ipc::{ConnectionId, IpcClientInfo, IpcConnectionSender, IpcServerHandler};
 use agy_proxy_router::classify_model_group;
@@ -97,6 +97,24 @@ async fn dispatch_ipc_request(
 
         IpcRequest::UpdateSettings { patch } => match state.update_settings(patch).await {
             Ok(settings) => IpcResponse::Settings(settings),
+            Err(err) => control_error_to_ipc_response(err),
+        },
+
+        IpcRequest::GetRuntimeProxyConfig => {
+            if client.client_role != IpcClientRole::AcpProxy {
+                return IpcResponse::Error {
+                    code: IpcErrorCode::Forbidden,
+                    message: "GetRuntimeProxyConfig is restricted to ACP proxy workers".to_owned(),
+                };
+            }
+            match state.storage.get_proxy_runtime_config().await {
+                Ok(cfg) => IpcResponse::RuntimeProxyConfig(cfg),
+                Err(err) => DaemonError::Storage(err).into_ipc_response(),
+            }
+        }
+
+        IpcRequest::TestProxy { request } => match state.test_proxy(request).await {
+            Ok(result) => IpcResponse::ProxyTest(result),
             Err(err) => control_error_to_ipc_response(err),
         },
 

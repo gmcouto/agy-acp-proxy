@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use agy_proxy_core::{
     AccountSummary, ActiveSessionSummary, IpcClientRole, IpcRequest, IpcResponse, PoolOverview,
-    WebUiBindMode,
+    WebUiBindMode, redact_proxy_url_for_display,
 };
 use agy_proxy_daemon::{DaemonConfig, DaemonService};
 use agy_proxy_ipc::{
@@ -267,6 +267,15 @@ fn print_human_status(status: &SafeDaemonStatus) {
             "Sessions:    {} active lease(s)",
             overview.active_session_count
         );
+        if overview.proxy.enabled {
+            let redacted = overview
+                .proxy
+                .url
+                .as_deref()
+                .map(redact_proxy_url_for_display)
+                .unwrap_or_else(|| "none".to_owned());
+            println!("Proxy:       enabled ({redacted})");
+        }
     }
     if !status.sessions.is_empty() {
         println!("Tracked sessions ({}):", status.sessions.len());

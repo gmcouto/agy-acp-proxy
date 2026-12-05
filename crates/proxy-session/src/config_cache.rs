@@ -9,7 +9,9 @@ use agy_proxy_acp_protocol::{
     SessionConfigOption, SetConfigOptionRequest, SetConfigOptionResponse, find_config_option,
     find_model_config_option, find_thought_level_config_option, rewrite_model_and_thought_options,
 };
-use agy_proxy_core::{DaemonSettings, MergedModelEntry, ThoughtLevelOption, UnionModelCatalog};
+use agy_proxy_core::{
+    DaemonSettings, MergedModelEntry, ProxyRuntimeConfig, ThoughtLevelOption, UnionModelCatalog,
+};
 use serde_json::{Map, Value, json};
 
 use crate::error::ProxySessionError;
@@ -46,6 +48,10 @@ pub struct CachedRuntimeConfig {
     pub authenticated_accounts: usize,
     /// Current persisted daemon settings.
     pub settings: DaemonSettings,
+    /// Full runtime proxy configuration (secrets redacted by `ProxyRuntimeConfig`'s `Debug`).
+    pub runtime_proxy: ProxyRuntimeConfig,
+    /// Deterministic SHA-256 fingerprint of the effective runtime proxy configuration.
+    pub proxy_fingerprint: String,
     /// Merged union model catalog across all entitled authenticated accounts.
     pub catalog: UnionModelCatalog,
     /// Loopback Web UI URL (never containing `#token=`).
@@ -53,30 +59,36 @@ pub struct CachedRuntimeConfig {
 }
 
 impl CachedRuntimeConfig {
-    /// Fetches initial settings, cached `initialize`, and union model catalog from the daemon.
+    /// Fetches initial settings, runtime proxy config, cached `initialize`, and union model
+    /// catalog from the daemon, failing closed if any RPC fails.
     pub async fn fetch(
         bridge: &DaemonBridge,
         agy_binary: Option<PathBuf>,
     ) -> Result<Self, ProxySessionError> {
-        let (settings, init_snap, catalog) = tokio::try_join!(
+        let (settings, runtime_proxy, init_snap, catalog) = tokio::try_join!(
             bridge.get_settings(),
+            bridge.get_runtime_proxy_config(),
             bridge.get_cached_initialize(agy_binary),
             bridge.get_union_model_catalog(),
         )?;
+        let proxy_fingerprint = runtime_proxy.fingerprint();
 
         Ok(Self {
             cached_initialize_json: init_snap.initialize_json,
             agy_version: init_snap.agy_version,
             authenticated_accounts: init_snap.authenticated_accounts,
             settings,
+            runtime_proxy,
+            proxy_fingerprint,
             catalog,
             web_ui_url: bridge.web_ui_url().map(str::to_owned),
         })
     }
 
-    /// Refreshes settings, auth count, cached `initialize`, and union catalog after a push event.
+    /// Refreshes settings, runtime proxy config, auth count, cached `initialize`, and union
+    /// catalog after a push event.
     pub async fn refresh(&mut self, bridge: &DaemonBridge) -> Result<(), ProxySessionError> {
-        let refreshed = Self::fetch(bridge, self.settings.agy_binary_path.clone()).await?;
+        let refreshed = Self::fetch(bridge, None).await?;
         *self = refreshed;
         Ok(())
     }
@@ -713,11 +725,15 @@ mod tests {
     fn sample_runtime_config(cached_init: Option<Value>) -> CachedRuntimeConfig {
         let mut settings = DaemonSettings::with_defaults(std::path::Path::new("/tmp/agy-test"));
         settings.custom_models = vec!["my-custom-preview".to_owned()];
+        let runtime_proxy = ProxyRuntimeConfig::default();
+        let proxy_fingerprint = runtime_proxy.fingerprint();
         CachedRuntimeConfig {
             cached_initialize_json: cached_init,
             agy_version: Some("1.5.22".to_owned()),
             authenticated_accounts: 2,
             settings,
+            runtime_proxy,
+            proxy_fingerprint,
             catalog: sample_catalog(),
             web_ui_url: Some("http://127.0.0.1:4242".to_owned()),
         }

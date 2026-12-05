@@ -28,10 +28,12 @@ use agy_proxy_core::{
     AccountHomeInspection, AccountId, AccountPatch, AccountSummary, AccountTestRequest,
     AccountTestResult, ActiveSessionSummary, AuthStatus, AuthorizationUrlKind, ControlPlane,
     DEFAULT_ACCOUNT_TEST_PROMPT, DaemonSettings, DaemonSettingsPatch, DoctorReport,
-    FailoverEventRecord, LoginFlowState, MAX_ACCOUNT_TEST_PROMPT_BYTES, ModelGroupOverride,
-    PoolOverview, StartLoginRequest, TurnOutcomeClassification, UiEvent,
-    parse_google_oauth_authorization_url, validate_google_https_url,
-    validate_oauth_submission_input,
+    FailoverEventRecord, LoginFlowState, MAX_ACCOUNT_TEST_PROMPT_BYTES, MAX_HTTP_PROXY_CRED_BYTES,
+    MAX_SOCKS5_PROXY_CRED_BYTES, ModelGroupOverride, PoolOverview, ProxyScheme, ProxySettings,
+    ProxySettingsPatch, ProxyTestRequest, ProxyTestResult, StartLoginRequest,
+    TurnOutcomeClassification, UiEvent, normalize_no_proxy_entries,
+    parse_google_oauth_authorization_url, redact_proxy_url_for_display,
+    validate_and_normalize_proxy_url, validate_google_https_url, validate_oauth_submission_input,
 };
 
 use crate::FrontendAssets;
@@ -73,6 +75,7 @@ pub fn build_router(control_plane: Arc<dyn ControlPlane>, security: SecurityConf
             get(list_model_group_overrides).put(set_model_group_overrides),
         )
         .route("/api/settings", get(get_settings).patch(update_settings))
+        .route("/api/settings/proxy/test", post(test_proxy))
         .route("/api/sessions", get(list_sessions))
         .route("/api/failover-events", get(list_failover_events))
         .route("/api/events", get(stream_events))
@@ -485,7 +488,8 @@ async fn set_model_group_overrides(
 }
 
 async fn get_settings(State(state): State<AppState>) -> Result<Json<DaemonSettings>, ApiError> {
-    let settings = state.control_plane.get_settings().await?;
+    let mut settings = state.control_plane.get_settings().await?;
+    sanitize_proxy_settings(&mut settings.proxy);
     Ok(Json(settings))
 }
 
@@ -495,8 +499,19 @@ async fn update_settings(
 ) -> Result<Json<DaemonSettings>, ApiError> {
     let raw: Value = parse_json_body(&body)?;
     let patch = parse_settings_patch(raw)?;
-    let updated = state.control_plane.update_settings(patch).await?;
+    let mut updated = state.control_plane.update_settings(patch).await?;
+    sanitize_proxy_settings(&mut updated.proxy);
     Ok(Json(updated))
+}
+
+async fn test_proxy(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<ProxyTestResult>, ApiError> {
+    let request = parse_proxy_test_request(&body)?;
+    let mut result = state.control_plane.test_proxy(request).await?;
+    sanitize_proxy_test_result(&mut result);
+    Ok(Json(result))
 }
 
 async fn list_sessions(
@@ -653,6 +668,285 @@ fn parse_double_option_path(
     }
 }
 
+/// Parses an optional nullable proxy string field, rejecting any control characters
+/// (including leading/trailing `\r`, `\n`, `\t`, `\0`) **before** trimming whitespace.
+fn parse_double_option_proxy_string(
+    map: &Map<String, Value>,
+    field: &str,
+    label: &str,
+) -> Result<Option<Option<String>>, ApiError> {
+    let Some(val) = map.get(field) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    let s = val.as_str().ok_or_else(|| {
+        ApiError::invalid_input(format!("field '{field}' must be string or null"))
+    })?;
+    if s.chars().any(char::is_control) {
+        return Err(ApiError::invalid_input(format!(
+            "{label} must not contain control characters"
+        )));
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        Ok(Some(None))
+    } else {
+        Ok(Some(Some(trimmed.to_owned())))
+    }
+}
+
+/// Parses an optional nullable password field without trimming whitespace.
+///
+/// - Absent -> `Ok(None)` (leave unchanged)
+/// - `null` -> `Ok(Some(None))` (clear saved password)
+/// - `""` -> `Err(ApiError::invalid_input)` (never desyncs `has_password`)
+/// - Non-empty string without control chars -> `Ok(Some(Some(pw)))`
+fn parse_double_option_password(
+    map: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<Option<String>>, ApiError> {
+    let Some(val) = map.get(field) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    let s = val.as_str().ok_or_else(|| {
+        ApiError::invalid_input(format!("field '{field}' must be string or null"))
+    })?;
+    if s.is_empty() {
+        return Err(ApiError::invalid_input(
+            "proxy.password cannot be empty; pass null to clear",
+        ));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(ApiError::invalid_input(
+            "proxy.password must not contain control characters",
+        ));
+    }
+    Ok(Some(Some(s.to_owned())))
+}
+
+fn validate_proxy_cred_value(
+    field: &str,
+    value: &str,
+    scheme: Option<ProxyScheme>,
+    disallow_colon_on_http: bool,
+) -> Result<(), ApiError> {
+    if value.chars().any(char::is_control) {
+        return Err(ApiError::invalid_input(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    if disallow_colon_on_http
+        && matches!(scheme, Some(ProxyScheme::Http | ProxyScheme::Https))
+        && value.contains(':')
+    {
+        return Err(ApiError::invalid_input(
+            "HTTP/HTTPS proxy username must not contain ':'",
+        ));
+    }
+    let max_bytes = match scheme {
+        Some(ProxyScheme::Socks5) => MAX_SOCKS5_PROXY_CRED_BYTES,
+        Some(ProxyScheme::Http | ProxyScheme::Https) | None => MAX_HTTP_PROXY_CRED_BYTES,
+    };
+    if value.len() > max_bytes {
+        return Err(ApiError::invalid_input(format!(
+            "{field} exceeds maximum length of {max_bytes} UTF-8 bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_proxy_settings_patch(value: &Value) -> Result<ProxySettingsPatch, ApiError> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| ApiError::invalid_input("field 'proxy' must be a JSON object"))?;
+
+    let enabled = parse_optional_field::<bool>(map, "enabled")?;
+    let mut username = parse_double_option_proxy_string(map, "username", "proxy.username")?;
+    let mut password = parse_double_option_password(map, "password")?;
+
+    let raw_url = parse_double_option_proxy_string(map, "url", "proxy.url")?;
+    let mut scheme = None;
+    let url = match raw_url {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let parsed = validate_and_normalize_proxy_url(&raw).map_err(ApiError::invalid_input)?;
+            let has_inline_creds =
+                parsed.extracted_username.is_some() || parsed.extracted_password.is_some();
+            if has_inline_creds && (username.is_some() || password.is_some()) {
+                return Err(ApiError::invalid_input(
+                    "proxy.url inline credentials cannot be combined with explicit username or password fields",
+                ));
+            }
+            if has_inline_creds {
+                let inline_user_only =
+                    parsed.extracted_username.is_some() && parsed.extracted_password.is_none();
+                if let Some(inline_user) = parsed.extracted_username {
+                    username = Some(Some(inline_user));
+                }
+                if let Some(inline_pass) = parsed.extracted_password {
+                    password = Some(Some(inline_pass));
+                } else if inline_user_only {
+                    password = Some(None);
+                }
+            }
+            scheme = Some(parsed.scheme);
+            Some(Some(parsed.canonical_url))
+        }
+    };
+
+    if let Some(Some(ref user)) = username {
+        validate_proxy_cred_value("proxy.username", user, scheme, true)?;
+    }
+    if let Some(Some(ref pass)) = password {
+        validate_proxy_cred_value("proxy.password", pass, scheme, false)?;
+    }
+
+    let no_proxy = match parse_optional_field::<Vec<String>>(map, "no_proxy")? {
+        Some(entries) => {
+            Some(normalize_no_proxy_entries(&entries).map_err(ApiError::invalid_input)?)
+        }
+        None => None,
+    };
+
+    let ca_cert_path = parse_double_option_proxy_string(map, "ca_cert_path", "proxy.ca_cert_path")?
+        .map(|opt| opt.map(PathBuf::from));
+
+    Ok(ProxySettingsPatch {
+        enabled,
+        url,
+        username,
+        password,
+        no_proxy,
+        ca_cert_path,
+    })
+}
+
+fn parse_proxy_test_request(body: &Bytes) -> Result<ProxyTestRequest, ApiError> {
+    if body.is_empty() {
+        return Ok(ProxyTestRequest {
+            use_saved_password: true,
+            ..Default::default()
+        });
+    }
+
+    let raw: Value = parse_json_body(body)?;
+    let map = raw
+        .as_object()
+        .ok_or_else(|| ApiError::invalid_input("proxy test payload must be a JSON object"))?;
+
+    let parsed_url = match map.get("url") {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| ApiError::invalid_input("field 'url' must be string or null"))?;
+            if s.chars().any(char::is_control) {
+                return Err(ApiError::invalid_input(
+                    "proxy URL must not contain control characters",
+                ));
+            }
+            Some(validate_and_normalize_proxy_url(s).map_err(ApiError::invalid_input)?)
+        }
+    };
+
+    let explicit_username = match map.get("username") {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                ApiError::invalid_input("field 'username' must be string or null")
+            })?;
+            if s.chars().any(char::is_control) {
+                return Err(ApiError::invalid_input(
+                    "proxy username must not contain control characters",
+                ));
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::invalid_input("proxy username cannot be empty"));
+            }
+            Some(trimmed.to_owned())
+        }
+    };
+    let explicit_password = match map.get("password") {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                ApiError::invalid_input("field 'password' must be string or null")
+            })?;
+            if s.is_empty() {
+                return Err(ApiError::invalid_input("proxy password cannot be empty"));
+            }
+            if s.chars().any(char::is_control) {
+                return Err(ApiError::invalid_input(
+                    "proxy password must not contain control characters",
+                ));
+            }
+            Some(s.to_owned())
+        }
+    };
+    let explicit_use_saved = parse_optional_field::<bool>(map, "use_saved_password")?;
+    let ca_cert_path = parse_double_option_proxy_string(map, "ca_cert_path", "ca_cert_path")?
+        .flatten()
+        .map(PathBuf::from);
+
+    if let Some(ref parsed) = parsed_url {
+        let has_inline_creds =
+            parsed.extracted_username.is_some() || parsed.extracted_password.is_some();
+        if has_inline_creds && (explicit_username.is_some() || explicit_password.is_some()) {
+            return Err(ApiError::invalid_input(
+                "proxy URL inline credentials cannot be combined with explicit username or password fields",
+            ));
+        }
+    }
+
+    let any_override =
+        parsed_url.is_some() || explicit_username.is_some() || explicit_password.is_some();
+    let use_saved_password = match explicit_use_saved {
+        Some(explicit) => explicit,
+        None => !any_override,
+    };
+
+    let scheme = parsed_url.as_ref().map(|p| p.scheme);
+    let final_url = parsed_url.as_ref().map(|p| p.canonical_url.clone());
+    let final_username = explicit_username.or_else(|| {
+        parsed_url
+            .as_ref()
+            .and_then(|p| p.extracted_username.clone())
+    });
+    let final_password = explicit_password.or_else(|| {
+        parsed_url
+            .as_ref()
+            .and_then(|p| p.extracted_password.clone())
+    });
+
+    if use_saved_password && final_password.is_some() {
+        return Err(ApiError::invalid_input(
+            "cannot combine use_saved_password with an explicit or inline proxy password",
+        ));
+    }
+
+    if let Some(ref user) = final_username {
+        validate_proxy_cred_value("username", user, scheme, true)?;
+    }
+    if let Some(ref pass) = final_password {
+        validate_proxy_cred_value("password", pass, scheme, false)?;
+    }
+
+    Ok(ProxyTestRequest {
+        url: final_url,
+        username: final_username,
+        password: final_password,
+        use_saved_password,
+        ca_cert_path,
+    })
+}
+
 fn parse_optional_field<T: DeserializeOwned>(
     map: &Map<String, Value>,
     field: &str,
@@ -771,6 +1065,11 @@ fn parse_settings_patch(value: Value) -> Result<DaemonSettingsPatch, ApiError> {
         None => None,
     };
 
+    let proxy = match map.get("proxy") {
+        None => None,
+        Some(val) => Some(parse_proxy_settings_patch(val)?),
+    };
+
     Ok(DaemonSettingsPatch {
         agy_binary_path: parse_double_option_path(map, "agy_binary_path")?,
         canonical_shared_root,
@@ -787,6 +1086,7 @@ fn parse_settings_patch(value: Value) -> Result<DaemonSettingsPatch, ApiError> {
         max_failovers_per_turn,
         hot_tier_size,
         custom_models,
+        proxy,
     })
 }
 
@@ -858,6 +1158,19 @@ fn sanitize_overview(overview: &mut PoolOverview) {
         && let Some((base, _)) = url.split_once('#')
     {
         *url = base.to_owned();
+    }
+    sanitize_proxy_settings(&mut overview.proxy);
+}
+
+fn sanitize_proxy_settings(proxy: &mut ProxySettings) {
+    if let Some(ref mut url) = proxy.url {
+        *url = redact_proxy_url_for_display(url);
+    }
+}
+
+fn sanitize_proxy_test_result(result: &mut ProxyTestResult) {
+    if !result.redacted_url.is_empty() {
+        result.redacted_url = redact_proxy_url_for_display(&result.redacted_url);
     }
 }
 

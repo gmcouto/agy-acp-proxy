@@ -12,8 +12,9 @@ use agy_proxy_core::{
     AuthStatus, ControlError, CooldownReason, CooldownRecord, CooldownScope, DaemonSettingsPatch,
     DoctorCheckStatus, IpcClientRole, IpcErrorCode, IpcPushEvent, IpcRequest, IpcResponse,
     LoginFlowPhase, ModelEntitlement, OAUTH_TOKEN_FILENAME, PersistedSessionState, PoolOverview,
-    SENTINEL_TOKEN_CONTENT, StartLoginRequest, SwitchReason, TurnOutcomeClassification,
-    default_shared_root, normalize_path_best_effort, resolve_mock_agy_bin,
+    ProxyScheme, ProxySettingsPatch, ProxyTestRequest, SENTINEL_TOKEN_CONTENT, StartLoginRequest,
+    SwitchReason, TurnOutcomeClassification, default_shared_root, normalize_path_best_effort,
+    resolve_mock_agy_bin,
 };
 use agy_proxy_daemon::leases::is_pid_alive;
 use agy_proxy_daemon::{DaemonConfig, DaemonHandle, DaemonService};
@@ -4899,5 +4900,1306 @@ async fn ensure_web_ui_rolls_back_on_bind_failure_and_rejects_when_disabled() {
     );
 
     drop(client);
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+fn test_encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+async fn spawn_mock_http_connect_proxy(
+    expected_credentials: Option<(&str, &str)>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    use tokio::net::TcpListener;
+
+    let expected_basic_b64 = expected_credentials
+        .map(|(user, pass)| test_encode_base64(format!("{user}:{pass}").as_bytes()));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock HTTP proxy");
+    let port = listener.local_addr().expect("local_addr").port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let expected_basic_b64 = expected_basic_b64.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            headers.push(line);
+                        }
+                    }
+                }
+                let authorized = match expected_basic_b64.as_deref() {
+                    None => true,
+                    Some(expected) => {
+                        let expected_header = format!("proxy-authorization: basic {expected}");
+                        headers
+                            .iter()
+                            .any(|h| h.trim().eq_ignore_ascii_case(&expected_header))
+                    }
+                };
+                let mut stream = reader.into_inner();
+                let resp = if authorized {
+                    b"HTTP/1.1 200 Connection Established\r\n\r\n".as_slice()
+                } else {
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".as_slice()
+                };
+                let _ = stream.write_all(resp).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (port, handle)
+}
+
+async fn spawn_mock_socks5_proxy(
+    expected_user: &'static str,
+    expected_pass: &'static str,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock SOCKS5 proxy");
+    let port = listener.local_addr().expect("local_addr").port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut head = [0u8; 2];
+                if stream.read_exact(&mut head).await.is_err() || head[0] != 0x05 {
+                    return;
+                }
+                let mut methods = vec![0u8; usize::from(head[1])];
+                if stream.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                if !methods.contains(&0x02) {
+                    let _ = stream.write_all(&[0x05, 0xFF]).await;
+                    return;
+                }
+                if stream.write_all(&[0x05, 0x02]).await.is_err() {
+                    return;
+                }
+
+                let mut ver_ulen = [0u8; 2];
+                if stream.read_exact(&mut ver_ulen).await.is_err() || ver_ulen[0] != 0x01 {
+                    return;
+                }
+                let mut user = vec![0u8; usize::from(ver_ulen[1])];
+                if stream.read_exact(&mut user).await.is_err() {
+                    return;
+                }
+                let mut plen = [0u8; 1];
+                if stream.read_exact(&mut plen).await.is_err() {
+                    return;
+                }
+                let mut pass = vec![0u8; usize::from(plen[0])];
+                if stream.read_exact(&mut pass).await.is_err() {
+                    return;
+                }
+                if user != expected_user.as_bytes() || pass != expected_pass.as_bytes() {
+                    let _ = stream.write_all(&[0x01, 0x01]).await;
+                    return;
+                }
+                if stream.write_all(&[0x01, 0x00]).await.is_err() {
+                    return;
+                }
+
+                let mut req_head = [0u8; 4];
+                if stream.read_exact(&mut req_head).await.is_err() {
+                    return;
+                }
+                if req_head[3] == 0x03 {
+                    let mut dlen = [0u8; 1];
+                    if stream.read_exact(&mut dlen).await.is_err() {
+                        return;
+                    }
+                    let mut rest = vec![0u8; usize::from(dlen[0]) + 2];
+                    if stream.read_exact(&mut rest).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = stream
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x04, 0x38])
+                    .await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn proxy_runtime_config_ipc_enforces_acp_proxy_role_and_redacts_public_surfaces() {
+    let harness = MockAgyHarness::new(json!({ "version": "1.5.24" }));
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+
+    let secret_pw = "super-secret-proxy-password-999";
+    let cli_client =
+        IpcClient::connect(daemon.discovery(), IpcClientConfig::new(IpcClientRole::Cli))
+            .await
+            .expect("connect CLI client");
+    let usage_client = IpcClient::connect(
+        daemon.discovery(),
+        IpcClientConfig::new(IpcClientRole::UsageProbe),
+    )
+    .await
+    .expect("connect UsageProbe client");
+    let acp_client = IpcClient::connect(
+        daemon.discovery(),
+        IpcClientConfig::new(IpcClientRole::AcpProxy),
+    )
+    .await
+    .expect("connect AcpProxy client");
+
+    // Save authenticated proxy settings via CLI IPC.
+    let updated = cli_client
+        .request(IpcRequest::UpdateSettings {
+            patch: DaemonSettingsPatch {
+                proxy: Some(ProxySettingsPatch {
+                    enabled: Some(true),
+                    url: Some(Some("socks5h://127.0.0.1:1080".to_owned())),
+                    username: Some(Some("alice".to_owned())),
+                    password: Some(Some(secret_pw.to_owned())),
+                    no_proxy: Some(vec![".internal.corp".to_owned()]),
+                    ca_cert_path: None,
+                }),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("update proxy settings");
+    match &updated {
+        IpcResponse::Settings(settings) => {
+            assert!(settings.proxy.enabled);
+            assert_eq!(
+                settings.proxy.url.as_deref(),
+                Some("socks5://127.0.0.1:1080")
+            );
+            assert_eq!(settings.proxy.username.as_deref(), Some("alice"));
+            assert!(settings.proxy.has_password);
+            assert_eq!(settings.proxy.no_proxy, vec![".internal.corp"]);
+        }
+        other => panic!("expected Settings, got {other:?}"),
+    }
+    let updated_json = serde_json::to_string(&updated).expect("serialize settings");
+    assert!(!updated_json.contains(secret_pw));
+
+    // Overview also exposes redacted ProxySettings without secrets.
+    let overview_resp = cli_client
+        .request(IpcRequest::Overview)
+        .await
+        .expect("overview rpc");
+    match &overview_resp {
+        IpcResponse::Overview(overview) => {
+            assert!(overview.proxy.enabled);
+            assert_eq!(
+                overview.proxy.url.as_deref(),
+                Some("socks5://127.0.0.1:1080")
+            );
+            assert!(overview.proxy.has_password);
+        }
+        other => panic!("expected Overview, got {other:?}"),
+    }
+    let overview_json = serde_json::to_string(&overview_resp).expect("serialize overview");
+    assert!(!overview_json.contains(secret_pw));
+
+    // GetRuntimeProxyConfig succeeds ONLY for AcpProxy.
+    let acp_resp = acp_client
+        .request(IpcRequest::GetRuntimeProxyConfig)
+        .await
+        .expect("acp GetRuntimeProxyConfig");
+    match acp_resp {
+        IpcResponse::RuntimeProxyConfig(cfg) => {
+            assert!(cfg.enabled);
+            assert_eq!(cfg.url.as_deref(), Some("socks5://127.0.0.1:1080"));
+            assert_eq!(cfg.username.as_deref(), Some("alice"));
+            assert_eq!(cfg.password.as_deref(), Some(secret_pw));
+            assert_eq!(cfg.no_proxy, vec![".internal.corp"]);
+        }
+        other => panic!("expected RuntimeProxyConfig for AcpProxy, got {other:?}"),
+    }
+
+    // Cli role MUST receive IpcErrorCode::Forbidden.
+    let cli_resp = cli_client
+        .request(IpcRequest::GetRuntimeProxyConfig)
+        .await
+        .expect("cli GetRuntimeProxyConfig");
+    assert!(
+        matches!(
+            cli_resp,
+            IpcResponse::Error {
+                code: IpcErrorCode::Forbidden,
+                ..
+            }
+        ),
+        "expected Forbidden for Cli role, got {cli_resp:?}"
+    );
+
+    // UsageProbe role MUST ALSO receive IpcErrorCode::Forbidden.
+    let usage_resp = usage_client
+        .request(IpcRequest::GetRuntimeProxyConfig)
+        .await
+        .expect("usage GetRuntimeProxyConfig");
+    assert!(
+        matches!(
+            usage_resp,
+            IpcResponse::Error {
+                code: IpcErrorCode::Forbidden,
+                ..
+            }
+        ),
+        "expected Forbidden for UsageProbe role, got {usage_resp:?}"
+    );
+
+    drop(acp_client);
+    drop(cli_client);
+    drop(usage_client);
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn proxy_settings_update_pushes_recycle_upstreams_only_to_acp_proxy_and_validates_ca_cert() {
+    let harness = MockAgyHarness::new(json!({ "version": "1.5.24" }));
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+
+    let (acp_client, mut acp_rx) = IpcClient::connect_duplex(
+        daemon.discovery(),
+        IpcClientConfig::new(IpcClientRole::AcpProxy),
+    )
+    .await
+    .expect("connect duplex AcpProxy");
+    let (cli_client, mut cli_rx) =
+        IpcClient::connect_duplex(daemon.discovery(), IpcClientConfig::new(IpcClientRole::Cli))
+            .await
+            .expect("connect duplex Cli");
+    let (_usage_client, mut usage_rx) = IpcClient::connect_duplex(
+        daemon.discovery(),
+        IpcClientConfig::new(IpcClientRole::UsageProbe),
+    )
+    .await
+    .expect("connect duplex UsageProbe");
+
+    // 1. Pre-validation rejects invalid/non-PEM CA cert when enabling proxy without persisting.
+    let bad_ca = harness.data_dir.join("not-a-cert.txt");
+    fs::write(&bad_ca, b"definitely-not-a-pem-cert").expect("write bad ca");
+    let invalid_ca_resp = cli_client
+        .request(IpcRequest::UpdateSettings {
+            patch: DaemonSettingsPatch {
+                proxy: Some(ProxySettingsPatch {
+                    enabled: Some(true),
+                    url: Some(Some("http://127.0.0.1:8888".to_owned())),
+                    ca_cert_path: Some(Some(bad_ca.clone())),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("update with invalid CA");
+    assert!(
+        matches!(
+            invalid_ca_resp,
+            IpcResponse::Error {
+                code: IpcErrorCode::InvalidRequest,
+                ..
+            }
+        ),
+        "expected InvalidRequest for invalid CA cert, got {invalid_ca_resp:?}"
+    );
+    let after_failed = daemon
+        .control_plane()
+        .get_settings()
+        .await
+        .expect("get settings after rejected CA");
+    assert!(!after_failed.proxy.enabled);
+    assert!(after_failed.proxy.url.is_none());
+
+    // 1b. Staging a broken CA cert while `enabled: false` and then enabling with
+    // `{ enabled: Some(true), ca_cert_path: None }` still rejects pre-persist via the merged CA check.
+    let stage_bad_ca_resp = cli_client
+        .request(IpcRequest::UpdateSettings {
+            patch: DaemonSettingsPatch {
+                proxy: Some(ProxySettingsPatch {
+                    enabled: Some(false),
+                    url: Some(Some("http://127.0.0.1:8888".to_owned())),
+                    ca_cert_path: Some(Some(bad_ca.clone())),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("stage broken CA while disabled");
+    let expected_bad_ca = dunce::canonicalize(&bad_ca).unwrap_or_else(|_| bad_ca.clone());
+    match stage_bad_ca_resp {
+        IpcResponse::Settings(settings) => {
+            assert!(!settings.proxy.enabled);
+            assert_eq!(
+                settings.proxy.ca_cert_path.as_deref(),
+                Some(expected_bad_ca.as_path())
+            );
+        }
+        other => panic!("expected Settings when staging disabled proxy, got {other:?}"),
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), acp_rx.recv())
+            .await
+            .expect("acp stage recv")
+            .expect("acp stage push"),
+        IpcPushEvent::CatalogOrSettingsUpdated
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), cli_rx.recv())
+            .await
+            .expect("cli stage recv")
+            .expect("cli stage push"),
+        IpcPushEvent::CatalogOrSettingsUpdated
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), usage_rx.recv())
+            .await
+            .expect("usage stage recv")
+            .expect("usage stage push"),
+        IpcPushEvent::CatalogOrSettingsUpdated
+    );
+
+    let enable_staged_bad_ca_resp = cli_client
+        .request(IpcRequest::UpdateSettings {
+            patch: DaemonSettingsPatch {
+                proxy: Some(ProxySettingsPatch {
+                    enabled: Some(true),
+                    ca_cert_path: None,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("enable proxy with staged broken CA");
+    assert!(
+        matches!(
+            enable_staged_bad_ca_resp,
+            IpcResponse::Error {
+                code: IpcErrorCode::InvalidRequest,
+                ..
+            }
+        ),
+        "expected InvalidRequest when enabling with staged broken CA cert, got {enable_staged_bad_ca_resp:?}"
+    );
+    let after_staged_reject = daemon
+        .control_plane()
+        .get_settings()
+        .await
+        .expect("get settings after staged CA reject");
+    assert!(!after_staged_reject.proxy.enabled);
+    assert_eq!(
+        after_staged_reject.proxy.ca_cert_path.as_deref(),
+        Some(expected_bad_ca.as_path())
+    );
+
+    // 2. Non-proxy setting update pushes CatalogOrSettingsUpdated but NEVER RecycleUpstreams.
+    let non_proxy_resp = cli_client
+        .request(IpcRequest::UpdateSettings {
+            patch: DaemonSettingsPatch {
+                hot_tier_size: Some(5),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("non-proxy update");
+    assert!(matches!(non_proxy_resp, IpcResponse::Settings(_)));
+
+    let acp_ev = tokio::time::timeout(Duration::from_secs(2), acp_rx.recv())
+        .await
+        .expect("acp recv")
+        .expect("acp push");
+    assert_eq!(acp_ev, IpcPushEvent::CatalogOrSettingsUpdated);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), acp_rx.recv())
+            .await
+            .is_err(),
+        "non-proxy update must not emit RecycleUpstreams"
+    );
+
+    let cli_ev = tokio::time::timeout(Duration::from_secs(2), cli_rx.recv())
+        .await
+        .expect("cli recv")
+        .expect("cli push");
+    assert_eq!(cli_ev, IpcPushEvent::CatalogOrSettingsUpdated);
+    let usage_ev = tokio::time::timeout(Duration::from_secs(2), usage_rx.recv())
+        .await
+        .expect("usage recv")
+        .expect("usage push");
+    assert_eq!(usage_ev, IpcPushEvent::CatalogOrSettingsUpdated);
+
+    // 3. Valid proxy setting change emits RecycleUpstreams ONLY to AcpProxy.
+    let valid_ca = harness.data_dir.join("corp-ca.pem");
+    fs::write(
+        &valid_ca,
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write valid ca");
+    let proxy_resp = cli_client
+        .request(IpcRequest::UpdateSettings {
+            patch: DaemonSettingsPatch {
+                proxy: Some(ProxySettingsPatch {
+                    enabled: Some(true),
+                    url: Some(Some("http://127.0.0.1:8888".to_owned())),
+                    ca_cert_path: Some(Some(valid_ca)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("valid proxy update");
+    assert!(matches!(proxy_resp, IpcResponse::Settings(_)));
+
+    let expected_fp = match acp_client
+        .request(IpcRequest::GetRuntimeProxyConfig)
+        .await
+        .expect("get runtime proxy")
+    {
+        IpcResponse::RuntimeProxyConfig(cfg) => cfg.fingerprint(),
+        other => panic!("expected RuntimeProxyConfig, got {other:?}"),
+    };
+
+    let mut acp_events = Vec::new();
+    for _ in 0..2 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), acp_rx.recv())
+            .await
+            .expect("acp event")
+            .expect("acp stream open");
+        acp_events.push(ev);
+    }
+    assert!(acp_events.contains(&IpcPushEvent::CatalogOrSettingsUpdated));
+    assert!(acp_events.contains(&IpcPushEvent::RecycleUpstreams {
+        reason: "proxy_settings_changed".to_owned(),
+        proxy_fingerprint: expected_fp,
+    }));
+
+    // Cli and UsageProbe receive CatalogOrSettingsUpdated ONLY (no RecycleUpstreams).
+    let cli_ev2 = tokio::time::timeout(Duration::from_secs(2), cli_rx.recv())
+        .await
+        .expect("cli recv 2")
+        .expect("cli push 2");
+    assert_eq!(cli_ev2, IpcPushEvent::CatalogOrSettingsUpdated);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), cli_rx.recv())
+            .await
+            .is_err(),
+        "Cli client must not receive RecycleUpstreams"
+    );
+
+    let usage_ev2 = tokio::time::timeout(Duration::from_secs(2), usage_rx.recv())
+        .await
+        .expect("usage recv 2")
+        .expect("usage push 2");
+    assert_eq!(usage_ev2, IpcPushEvent::CatalogOrSettingsUpdated);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), usage_rx.recv())
+            .await
+            .is_err(),
+        "UsageProbe client must not receive RecycleUpstreams"
+    );
+
+    drop(acp_client);
+    drop(cli_client);
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn test_proxy_enforces_anti_exfiltration_saved_password_and_concurrency_cap() {
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let harness = MockAgyHarness::new(json!({ "version": "1.5.24" }));
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+
+    let (http_port, http_task) = spawn_mock_http_connect_proxy(Some(("alice", "s3cr3t-pw"))).await;
+    let (socks_port, socks_task) = spawn_mock_socks5_proxy("socksuser", "sockspass").await;
+    let saved_url = format!("http://127.0.0.1:{http_port}");
+
+    let cp = daemon.control_plane();
+    cp.update_settings(DaemonSettingsPatch {
+        proxy: Some(ProxySettingsPatch {
+            enabled: Some(true),
+            url: Some(Some(saved_url.clone())),
+            username: Some(Some("alice".to_owned())),
+            password: Some(Some("s3cr3t-pw".to_owned())),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await
+    .expect("save authenticated proxy");
+
+    // 1. Saved-password test succeeds (both with omitted URL/user and explicit matching URL/user).
+    let ok_omitted = cp
+        .test_proxy(ProxyTestRequest {
+            use_saved_password: true,
+            ..Default::default()
+        })
+        .await
+        .expect("test saved proxy omitted");
+    assert!(ok_omitted.ok, "expected ok: {ok_omitted:?}");
+    assert_eq!(ok_omitted.scheme, Some(ProxyScheme::Http));
+    assert_eq!(ok_omitted.stage, "ok");
+
+    let ok_explicit = cp
+        .test_proxy(ProxyTestRequest {
+            url: Some(saved_url.clone()),
+            username: Some("alice".to_owned()),
+            use_saved_password: true,
+            ..Default::default()
+        })
+        .await
+        .expect("test saved proxy matching");
+    assert!(ok_explicit.ok, "expected ok: {ok_explicit:?}");
+
+    // 2. Draft SOCKS5 proxy with explicit credentials succeeds via IPC TestProxy.
+    let cli_client =
+        IpcClient::connect(daemon.discovery(), IpcClientConfig::new(IpcClientRole::Cli))
+            .await
+            .expect("connect CLI");
+    let socks_resp = cli_client
+        .request(IpcRequest::TestProxy {
+            request: ProxyTestRequest {
+                url: Some(format!("socks5://127.0.0.1:{socks_port}")),
+                username: Some("socksuser".to_owned()),
+                password: Some("sockspass".to_owned()),
+                use_saved_password: false,
+                ca_cert_path: None,
+            },
+        })
+        .await
+        .expect("IPC TestProxy socks5");
+    match socks_resp {
+        IpcResponse::ProxyTest(res) => {
+            assert!(res.ok, "expected SOCKS5 test ok, got {res:?}");
+            assert_eq!(res.scheme, Some(ProxyScheme::Socks5));
+            assert_eq!(res.stage, "ok");
+        }
+        other => panic!("expected ProxyTest, got {other:?}"),
+    }
+
+    // 3. Anti-exfiltration rejections when `use_saved_password: true`:
+    // 3a. Different draft URL.
+    let err_diff_url = cp
+        .test_proxy(ProxyTestRequest {
+            url: Some(format!("http://127.0.0.1:{socks_port}")),
+            username: Some("alice".to_owned()),
+            use_saved_password: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("must reject saved password with different URL");
+    assert!(matches!(err_diff_url, ControlError::InvalidInput(_)));
+
+    // 3b. Different explicit username.
+    let err_diff_user = cp
+        .test_proxy(ProxyTestRequest {
+            url: Some(saved_url.clone()),
+            username: Some("otheruser".to_owned()),
+            use_saved_password: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("must reject saved password with different username");
+    assert!(matches!(err_diff_user, ControlError::InvalidInput(_)));
+
+    // 3c. Inline `otheruser@savedhost` with `use_saved_password: true`.
+    let err_inline_user = cp
+        .test_proxy(ProxyTestRequest {
+            url: Some(format!("http://otheruser@127.0.0.1:{http_port}")),
+            use_saved_password: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("must reject saved password with different inline username");
+    assert!(matches!(err_inline_user, ControlError::InvalidInput(_)));
+
+    // 3d. `use_saved_password: true` combined with explicit or inline password.
+    let err_with_pw = cp
+        .test_proxy(ProxyTestRequest {
+            url: Some(saved_url),
+            username: Some("alice".to_owned()),
+            password: Some("explicit-pw".to_owned()),
+            use_saved_password: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("must reject use_saved_password with explicit password");
+    assert!(matches!(err_with_pw, ControlError::InvalidInput(_)));
+
+    let err_with_inline_pw = cp
+        .test_proxy(ProxyTestRequest {
+            url: Some(format!("http://alice:inline-pw@127.0.0.1:{http_port}")),
+            use_saved_password: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("must reject use_saved_password with inline password");
+    assert!(matches!(err_with_inline_pw, ControlError::InvalidInput(_)));
+
+    // 4. Concurrency semaphore (2 permits): 3rd concurrent test fails with Conflict within ~500ms.
+    let stall_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalling listener");
+    let stall_port = stall_listener.local_addr().expect("stall addr").port();
+    let release = Arc::new(Notify::new());
+    let release_srv = Arc::clone(&release);
+    let accepted_tx = Arc::new(tokio::sync::Semaphore::new(0));
+    let accepted_srv = Arc::clone(&accepted_tx);
+    let stall_task = tokio::spawn(async move {
+        let mut conns = Vec::new();
+        for _ in 0..2 {
+            if let Ok((stream, _)) = stall_listener.accept().await {
+                conns.push(stream);
+                accepted_srv.add_permits(1);
+            }
+        }
+        release_srv.notified().await;
+        drop(conns);
+    });
+
+    let stall_req = ProxyTestRequest {
+        url: Some(format!("http://127.0.0.1:{stall_port}")),
+        use_saved_password: false,
+        ..Default::default()
+    };
+    let cp1 = Arc::clone(&cp);
+    let req1 = stall_req.clone();
+    let t1 = tokio::spawn(async move { cp1.test_proxy(req1).await });
+    let cp2 = Arc::clone(&cp);
+    let req2 = stall_req.clone();
+    let t2 = tokio::spawn(async move { cp2.test_proxy(req2).await });
+
+    // Wait until both stalling connections are accepted and holding both semaphore permits.
+    tokio::time::timeout(Duration::from_secs(3), accepted_tx.acquire_many(2))
+        .await
+        .expect("two stalling connections accepted")
+        .expect("semaphore open")
+        .forget();
+
+    let third_err = cp
+        .test_proxy(stall_req)
+        .await
+        .expect_err("3rd concurrent proxy test must fail with Conflict");
+    assert!(
+        matches!(third_err, ControlError::Conflict(_)),
+        "expected Conflict for 3rd concurrent test, got {third_err:?}"
+    );
+
+    release.notify_waiters();
+    let _ = t1.await;
+    let _ = t2.await;
+    stall_task.abort();
+    http_task.abort();
+    socks_task.abort();
+    drop(cli_client);
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn doctor_proxy_config_reports_disabled_reachable_unreachable_ca_fail_legacy_socks5_and_no_password_leak()
+ {
+    use tokio::net::TcpListener;
+
+    let harness = MockAgyHarness::new(json!({ "version": "1.5.24" }));
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+    let cp = daemon.control_plane();
+
+    let find_proxy_check = |report: &agy_proxy_core::DoctorReport| {
+        report
+            .checks
+            .iter()
+            .find(|c| c.name == "proxy_config")
+            .cloned()
+            .expect("proxy_config doctor check must exist")
+    };
+
+    // 1. Disabled proxy -> Pass.
+    let disabled_report = cp.doctor(false).await.expect("doctor disabled");
+    let disabled_check = find_proxy_check(&disabled_report);
+    assert_eq!(disabled_check.status, DoctorCheckStatus::Pass);
+    assert!(disabled_check.message.contains("disabled"));
+
+    // 2. Enabled reachable authenticated proxy -> Pass and zero password leak.
+    let doctor_pw = ["doc", "pw", "777"].join("-");
+    let (http_port, http_task) =
+        spawn_mock_http_connect_proxy(Some(("docuser", doctor_pw.as_str()))).await;
+    let ca_path = harness.data_dir.join("doctor-ca.pem");
+    fs::write(
+        &ca_path,
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write doctor ca");
+
+    cp.update_settings(DaemonSettingsPatch {
+        proxy: Some(ProxySettingsPatch {
+            enabled: Some(true),
+            url: Some(Some(format!("http://127.0.0.1:{http_port}"))),
+            username: Some(Some("docuser".to_owned())),
+            password: Some(Some(doctor_pw.clone())),
+            ca_cert_path: Some(Some(ca_path.clone())),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await
+    .expect("enable reachable proxy");
+
+    let reachable_report = cp.doctor(false).await.expect("doctor reachable");
+    let reachable_check = find_proxy_check(&reachable_report);
+    assert_eq!(
+        reachable_check.status,
+        DoctorCheckStatus::Pass,
+        "expected Pass for reachable proxy, got: {}",
+        reachable_check.message
+    );
+    assert!(reachable_check.message.contains("Proxy reachable:"));
+    let reachable_json = serde_json::to_string(&reachable_report).expect("serialize doctor");
+    assert!(!reachable_json.contains(&doctor_pw));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let db_path = harness.data_dir.join("proxy.db");
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644))
+            .expect("chmod proxy.db 0644");
+
+        let perm_warn_report = cp.doctor(false).await.expect("doctor permissive db");
+        let perm_warn_check = find_proxy_check(&perm_warn_report);
+        assert_eq!(
+            perm_warn_check.status,
+            DoctorCheckStatus::Warn,
+            "expected Warn for 0644 proxy.db with saved password, got: {}",
+            perm_warn_check.message
+        );
+        assert!(!perm_warn_check.repaired);
+
+        let perm_fix_report = cp.doctor(true).await.expect("doctor repair db perms");
+        let perm_fix_check = find_proxy_check(&perm_fix_report);
+        assert_eq!(
+            perm_fix_check.status,
+            DoctorCheckStatus::Pass,
+            "expected Pass after repairing proxy.db permissions, got: {}",
+            perm_fix_check.message
+        );
+        assert!(
+            perm_fix_check.repaired,
+            "expected repaired == true after tightening proxy.db permissions"
+        );
+        let repaired_mode = fs::metadata(&db_path)
+            .expect("stat repaired proxy.db")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(repaired_mode, 0o600);
+    }
+
+    // 3. Corrupted/missing CA cert on disk -> Fail (still zero password leak).
+    fs::write(&ca_path, b"not-a-valid-pem").expect("corrupt ca file");
+    let ca_fail_report = cp.doctor(false).await.expect("doctor ca fail");
+    let ca_fail_check = find_proxy_check(&ca_fail_report);
+    assert_eq!(ca_fail_check.status, DoctorCheckStatus::Fail);
+    assert!(ca_fail_check.message.contains("CA certificate"));
+    assert!(!ca_fail_check.message.contains(&doctor_pw));
+
+    // Restore valid CA, then point at an unreachable closed port -> Warn.
+    fs::write(
+        &ca_path,
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+    )
+    .expect("restore doctor ca");
+    let dead_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let dead_port = dead_listener.local_addr().expect("dead addr").port();
+    drop(dead_listener);
+
+    cp.update_settings(DaemonSettingsPatch {
+        proxy: Some(ProxySettingsPatch {
+            url: Some(Some(format!("http://127.0.0.1:{dead_port}"))),
+            username: Some(Some("docuser".to_owned())),
+            password: Some(Some(doctor_pw.clone())),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await
+    .expect("point at unreachable proxy");
+
+    let unreachable_report = cp.doctor(false).await.expect("doctor unreachable");
+    let unreachable_check = find_proxy_check(&unreachable_report);
+    assert_eq!(unreachable_check.status, DoctorCheckStatus::Warn);
+    assert!(unreachable_check.message.contains("unreachable"));
+    assert!(!unreachable_check.message.contains(&doctor_pw));
+
+    // 4. Legacy agy (< 1.5.16) + reachable SOCKS5 proxy -> Warn mentioning 1.5.16 / python-socks.
+    let (socks_port, socks_task) = spawn_mock_socks5_proxy("suser", "spass").await;
+    harness.write_scenario(json!({ "version": "1.5.15" }));
+    cp.update_settings(DaemonSettingsPatch {
+        proxy: Some(ProxySettingsPatch {
+            url: Some(Some(format!("socks5://127.0.0.1:{socks_port}"))),
+            username: Some(Some("suser".to_owned())),
+            password: Some(Some("spass".to_owned())),
+            ca_cert_path: Some(None),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await
+    .expect("configure socks5 proxy");
+
+    let legacy_report = cp.doctor(false).await.expect("doctor legacy socks5");
+    let legacy_check = find_proxy_check(&legacy_report);
+    assert_eq!(legacy_check.status, DoctorCheckStatus::Warn);
+    assert!(
+        legacy_check.message.contains("1.5.16") && legacy_check.message.contains("python-socks"),
+        "expected legacy SOCKS5 warning, got: {}",
+        legacy_check.message
+    );
+    assert!(!legacy_check.message.contains("spass"));
+
+    http_task.abort();
+    socks_task.abort();
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn daemon_spawns_inject_active_proxy_env_in_refresh_models_test_account_and_usage_probes() {
+    let trace_tmp = TempDir::new().expect("trace temp dir");
+    let trace_path = trace_tmp.path().join("mock-agy-trace.ndjson");
+
+    let harness = MockAgyHarness::new(json!({
+        "version": "1.5.24",
+        "trace_file": trace_path.to_string_lossy().to_string(),
+        "default_turn": {
+            "action": "success",
+            "reply": "proxy trace reply ok"
+        }
+    }));
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+    let acct = harness
+        .insert_account(&daemon, "acct-proxy-trace", "Proxy Trace", 0, "tok-trace")
+        .await;
+
+    let ca_path = harness.data_dir.join("trace-ca.pem");
+    fs::write(
+        &ca_path,
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write trace ca");
+
+    let cp = daemon.control_plane();
+    cp.update_settings(DaemonSettingsPatch {
+        proxy: Some(ProxySettingsPatch {
+            enabled: Some(true),
+            url: Some(Some("socks5://127.0.0.1:1080".to_owned())),
+            username: Some(Some("traceuser".to_owned())),
+            password: Some(Some("tracepass".to_owned())),
+            no_proxy: Some(vec![".corp.internal".to_owned()]),
+            ca_cert_path: Some(Some(ca_path.clone())),
+        }),
+        ..Default::default()
+    })
+    .await
+    .expect("enable proxy for trace test");
+
+    // 1. refresh_models spawns `agy acp`.
+    cp.refresh_models(&acct.id)
+        .await
+        .expect("refresh_models with proxy");
+
+    // 2. test_account spawns `agy acp`.
+    let test_res = cp
+        .test_account(
+            &acct.id,
+            AccountTestRequest {
+                model_id: None,
+                prompt: "hello through proxy".to_owned(),
+            },
+        )
+        .await
+        .expect("test_account with proxy");
+    assert!(test_res.ok, "expected test_account ok: {test_res:?}");
+
+    // 3. refresh_quota spawns `agy usage --json`.
+    cp.refresh_quota(Some(&acct.id))
+        .await
+        .expect("refresh_quota with proxy");
+
+    let trace_raw = fs::read_to_string(&trace_path).expect("read mock-agy trace file");
+    let spawns: Vec<serde_json::Value> = trace_raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("parse trace json"))
+        .filter(|val| val.get("event").and_then(|v| v.as_str()) == Some("spawn"))
+        .collect();
+
+    let expected_url = "socks5://traceuser:tracepass@127.0.0.1:1080";
+    let expected_no_proxy = "localhost,127.0.0.1,::1,.corp.internal";
+
+    let acp_spawns: Vec<&serde_json::Value> = spawns
+        .iter()
+        .filter(|e| e.get("mode").and_then(|v| v.as_str()) == Some("acp"))
+        .collect();
+    assert!(
+        acp_spawns.len() >= 2,
+        "expected at least 2 acp spawns (refresh_models + test_account), found {}",
+        acp_spawns.len()
+    );
+
+    let usage_spawns: Vec<&serde_json::Value> = spawns
+        .iter()
+        .filter(|e| e.get("mode").and_then(|v| v.as_str()) == Some("usage"))
+        .collect();
+    assert!(
+        !usage_spawns.is_empty(),
+        "expected at least 1 usage spawn from refresh_quota"
+    );
+
+    for spawn in acp_spawns.iter().chain(usage_spawns.iter()) {
+        let proxy_env = spawn
+            .get("proxy_env")
+            .expect("mock-agy spawn must include proxy_env");
+        assert_eq!(
+            proxy_env.get("HTTP_PROXY").and_then(|v| v.as_str()),
+            Some(expected_url),
+            "HTTP_PROXY mismatch in spawn: {spawn}"
+        );
+        assert_eq!(
+            proxy_env.get("HTTPS_PROXY").and_then(|v| v.as_str()),
+            Some(expected_url),
+            "HTTPS_PROXY mismatch in spawn: {spawn}"
+        );
+        assert_eq!(
+            proxy_env.get("ALL_PROXY").and_then(|v| v.as_str()),
+            Some(expected_url),
+            "ALL_PROXY mismatch in spawn: {spawn}"
+        );
+        assert_eq!(
+            proxy_env.get("NO_PROXY").and_then(|v| v.as_str()),
+            Some(expected_no_proxy),
+            "NO_PROXY mismatch in spawn: {spawn}"
+        );
+        assert!(
+            proxy_env
+                .get("AGY_CA_CERT")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.ends_with("trace-ca.pem")),
+            "AGY_CA_CERT mismatch in spawn: {spawn}"
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                proxy_env.get("http_proxy").and_then(|v| v.as_str()),
+                Some(expected_url)
+            );
+            assert_eq!(
+                proxy_env.get("https_proxy").and_then(|v| v.as_str()),
+                Some(expected_url)
+            );
+            assert_eq!(
+                proxy_env.get("all_proxy").and_then(|v| v.as_str()),
+                Some(expected_url)
+            );
+            assert_eq!(
+                proxy_env.get("no_proxy").and_then(|v| v.as_str()),
+                Some(expected_no_proxy)
+            );
+        }
+    }
+
+    // Offline `--version` probe must NEVER receive proxy credentials.
+    let version_spawns: Vec<&serde_json::Value> = spawns
+        .iter()
+        .filter(|e| e.get("mode").and_then(|v| v.as_str()) == Some("version"))
+        .collect();
+    assert!(
+        !version_spawns.is_empty(),
+        "expected at least 1 version probe spawn"
+    );
+    for vspawn in version_spawns {
+        let proxy_env = vspawn.get("proxy_env").expect("proxy_env present");
+        assert!(
+            proxy_env.get("HTTP_PROXY").is_none_or(|v| v.is_null())
+                || !proxy_env["HTTP_PROXY"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("tracepass"),
+            "--version probe must never receive proxy credentials: {vspawn}"
+        );
+    }
+
+    daemon.shutdown_and_wait().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn tampered_proxy_url_fails_closed_for_runtime_but_allows_draft_test_and_settings_recovery() {
+    let harness = MockAgyHarness::new(json!({ "version": "1.5.24" }));
+    let daemon = DaemonService::start(harness.daemon_config())
+        .await
+        .expect("start daemon");
+    let cp = daemon.control_plane();
+
+    let (http_port, http_task) = spawn_mock_http_connect_proxy(None).await;
+    let valid_url = format!("http://127.0.0.1:{http_port}");
+
+    let (acp_client, mut acp_rx) = IpcClient::connect_duplex(
+        daemon.discovery(),
+        IpcClientConfig::new(IpcClientRole::AcpProxy),
+    )
+    .await
+    .expect("connect AcpProxy client");
+
+    // Manually tamper SQLite to simulate a corrupted active proxy_url.
+    daemon
+        .state()
+        .storage
+        .set_setting_json("proxy_enabled", json!(true))
+        .await
+        .expect("tamper proxy_enabled");
+    daemon
+        .state()
+        .storage
+        .set_setting_json("proxy_url", json!("socks4://127.0.0.1:1080"))
+        .await
+        .expect("tamper proxy_url");
+
+    // (a) GetRuntimeProxyConfig (even from AcpProxy) still fails closed with InvalidRequest.
+    let runtime_resp = acp_client
+        .request(IpcRequest::GetRuntimeProxyConfig)
+        .await
+        .expect("IPC GetRuntimeProxyConfig");
+    assert!(
+        matches!(
+            runtime_resp,
+            IpcResponse::Error {
+                code: IpcErrorCode::InvalidRequest,
+                ..
+            }
+        ),
+        "expected InvalidRequest for tampered active proxy_url, got {runtime_resp:?}"
+    );
+
+    // (b) test_proxy with a valid local draft URL and use_saved_password: false succeeds,
+    //     while use_saved_password: true or empty draft still fails closed.
+    let draft_ok = cp
+        .test_proxy(ProxyTestRequest {
+            url: Some(valid_url.clone()),
+            use_saved_password: false,
+            ..Default::default()
+        })
+        .await
+        .expect("draft proxy test should succeed despite tampered saved URL");
+    assert!(draft_ok.ok, "expected ok: {draft_ok:?}");
+    assert_eq!(draft_ok.scheme, Some(ProxyScheme::Http));
+
+    let saved_pw_err = cp
+        .test_proxy(ProxyTestRequest {
+            url: Some(valid_url.clone()),
+            use_saved_password: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("use_saved_password: true must fail closed when saved proxy_url is tampered");
+    assert!(
+        matches!(saved_pw_err, ControlError::InvalidInput(_)),
+        "expected InvalidInput, got {saved_pw_err:?}"
+    );
+
+    let empty_draft_err = cp
+        .test_proxy(ProxyTestRequest {
+            url: None,
+            use_saved_password: false,
+            ..Default::default()
+        })
+        .await
+        .expect_err("empty draft test_proxy must fail closed when saved proxy_url is tampered");
+    assert!(
+        matches!(empty_draft_err, ControlError::InvalidInput(_)),
+        "expected InvalidInput, got {empty_draft_err:?}"
+    );
+
+    // (c1) An unrelated web_ui_port-only patch is rejected cleanly pre-commit by storage
+    //      validation without mutating web_ui_port or emitting push events.
+    let original_port = cp
+        .get_settings()
+        .await
+        .expect("get original settings")
+        .web_ui_port;
+    let candidate_port = if original_port == 19876 { 19877 } else { 19876 };
+    let cli_client =
+        IpcClient::connect(daemon.discovery(), IpcClientConfig::new(IpcClientRole::Cli))
+            .await
+            .expect("connect CLI client");
+    let unrelated_resp = cli_client
+        .request(IpcRequest::UpdateSettings {
+            patch: DaemonSettingsPatch {
+                web_ui_port: Some(candidate_port),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("IPC UpdateSettings web_ui_port");
+    assert!(
+        matches!(
+            unrelated_resp,
+            IpcResponse::Error {
+                code: IpcErrorCode::InvalidRequest,
+                ..
+            }
+        ),
+        "expected InvalidRequest pre-commit rejection for unrelated patch while proxy_url is tampered, got {unrelated_resp:?}"
+    );
+    assert_eq!(
+        cp.get_settings()
+            .await
+            .expect("get settings after rejected unrelated patch")
+            .web_ui_port,
+        original_port,
+        "rejected unrelated patch must not mutate web_ui_port"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), acp_rx.recv())
+            .await
+            .is_err(),
+        "rejected unrelated patch must not emit push events"
+    );
+    drop(cli_client);
+
+    // (c2) Repairing the corrupted proxy_url succeeds and emits RecycleUpstreams to AcpProxy.
+    let repaired = cp
+        .update_settings(DaemonSettingsPatch {
+            proxy: Some(ProxySettingsPatch {
+                url: Some(Some(valid_url.clone())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("repair tampered proxy_url");
+    assert!(repaired.proxy.enabled);
+    assert_eq!(repaired.proxy.url.as_deref(), Some(valid_url.as_str()));
+
+    let repaired_fp = match acp_client
+        .request(IpcRequest::GetRuntimeProxyConfig)
+        .await
+        .expect("get repaired runtime proxy")
+    {
+        IpcResponse::RuntimeProxyConfig(cfg) => cfg.fingerprint(),
+        other => panic!("expected RuntimeProxyConfig after repair, got {other:?}"),
+    };
+
+    let mut repair_events = Vec::new();
+    for _ in 0..2 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), acp_rx.recv())
+            .await
+            .expect("acp repair recv")
+            .expect("acp repair stream open");
+        repair_events.push(ev);
+    }
+    assert!(repair_events.contains(&IpcPushEvent::CatalogOrSettingsUpdated));
+    assert!(repair_events.contains(&IpcPushEvent::RecycleUpstreams {
+        reason: "proxy_settings_changed".to_owned(),
+        proxy_fingerprint: repaired_fp,
+    }));
+
+    // (c3) Re-tamper and clear (enabled: false, url: None) -> succeeds and emits RecycleUpstreams.
+    daemon
+        .state()
+        .storage
+        .set_setting_json("proxy_url", json!("socks4://127.0.0.1:1080"))
+        .await
+        .expect("re-tamper proxy_url");
+
+    let cleared = cp
+        .update_settings(DaemonSettingsPatch {
+            proxy: Some(ProxySettingsPatch {
+                enabled: Some(false),
+                url: Some(None),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("clear tampered proxy config");
+    assert!(!cleared.proxy.enabled);
+    assert!(cleared.proxy.url.is_none());
+
+    let cleared_fp = match acp_client
+        .request(IpcRequest::GetRuntimeProxyConfig)
+        .await
+        .expect("get cleared runtime proxy")
+    {
+        IpcResponse::RuntimeProxyConfig(cfg) => cfg.fingerprint(),
+        other => panic!("expected RuntimeProxyConfig after clear, got {other:?}"),
+    };
+
+    let mut clear_events = Vec::new();
+    for _ in 0..2 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), acp_rx.recv())
+            .await
+            .expect("acp clear recv")
+            .expect("acp clear stream open");
+        clear_events.push(ev);
+    }
+    assert!(clear_events.contains(&IpcPushEvent::CatalogOrSettingsUpdated));
+    assert!(clear_events.contains(&IpcPushEvent::RecycleUpstreams {
+        reason: "proxy_settings_changed".to_owned(),
+        proxy_fingerprint: cleared_fp,
+    }));
+
+    http_task.abort();
+    drop(acp_client);
     daemon.shutdown_and_wait().await.expect("shutdown daemon");
 }

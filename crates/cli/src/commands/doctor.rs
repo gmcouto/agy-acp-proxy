@@ -8,16 +8,17 @@ use std::path::{Path, PathBuf};
 use agy_proxy_core::{
     AGY_ACP_PROXY_DATA_DIR_ENV, ANTIGRAVITY_APP_DATA_DIR, AccountRecord, DATA_DIR_SIDECAR_FILENAME,
     DaemonSettings, DoctorCheck, DoctorCheckStatus, DoctorReport, IpcClientRole, IpcRequest,
-    IpcResponse, LinkHealthStatus, OAUTH_TOKEN_FILENAME, SENTINEL_TOKEN_CONTENT,
+    IpcResponse, LinkHealthStatus, OAUTH_TOKEN_FILENAME, ProxyScheme, SENTINEL_TOKEN_CONTENT,
     SHARED_ANTIGRAVITY_SUBDIRS, USAGE_SYNC_TEMP_PREFIX, USAGE_TEMP_PREFIX, bin_dir,
-    normalize_path_best_effort, read_sidecar_data_dir, tmp_root,
+    normalize_path_best_effort, read_sidecar_data_dir, redact_proxy_url_for_display, tmp_root,
+    validate_and_normalize_proxy_url,
 };
 use agy_proxy_ipc::{RuntimePaths, is_daemon_lock_held};
 use agy_proxy_runtime::{
     SentinelSyncOutcome, check_not_recursive_env, default_t3_state_dir, default_user_gemini_dir,
-    ensure_canonical_shared_root, inspect_account_home, install_shim, probe_candidate_version_sync,
-    provision_account_home, resolve_agy_binary_with_prober, shim_filename, sweep_orphan_temp_dirs,
-    sync_t3_sentinel,
+    ensure_canonical_shared_root, inspect_account_home, install_shim, parse_agy_version,
+    probe_candidate_version_sync, provision_account_home, resolve_agy_binary_with_prober,
+    shim_filename, sweep_orphan_temp_dirs, sync_t3_sentinel, validate_ca_cert_file,
 };
 use agy_proxy_storage::ReadOnlyStorage;
 use anyhow::Context as _;
@@ -326,6 +327,15 @@ pub fn run_offline_doctor_with(
             &tracked_session_ids,
         ));
     }
+
+    // 7. Local-only application-wide proxy configuration check (zero network I/O offline).
+    checks.push(check_proxy_config_offline(
+        &normalized_data_dir,
+        &settings,
+        env_pairs,
+        agy_version.as_deref(),
+        repair,
+    ));
 
     let overall_status = compute_overall_status(&checks);
 
@@ -1160,6 +1170,225 @@ fn check_sessions_consistency_offline(shared_root: &Path, session_ids: &[String]
     }
 }
 
+/// Validates saved application-wide proxy configuration strictly offline (zero network I/O, zero
+/// daemon auto-start, zero `proxy.db` creation, and zero password disclosure).
+pub fn check_proxy_config_offline(
+    data_dir: &Path,
+    settings: &DaemonSettings,
+    env_pairs: &[(String, String)],
+    agy_version: Option<&str>,
+    repair: bool,
+) -> DoctorCheck {
+    if !settings.proxy.enabled {
+        let mut ambient_keys: Vec<&'static str> = Vec::new();
+        for candidate in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            if env_pairs
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(candidate) && !v.trim().is_empty())
+            {
+                ambient_keys.push(candidate);
+            }
+        }
+        let message = if ambient_keys.is_empty() {
+            "Application-wide proxy disabled (direct connection).".to_owned()
+        } else {
+            format!(
+                "Application-wide proxy disabled (direct connection; ambient host proxy env detected: {}).",
+                ambient_keys.join(", ")
+            )
+        };
+        return DoctorCheck {
+            name: "proxy_config".to_owned(),
+            status: DoctorCheckStatus::Pass,
+            message,
+            repaired: false,
+        };
+    }
+
+    let Some(raw_url) = settings.proxy.url.as_deref() else {
+        return DoctorCheck {
+            name: "proxy_config".to_owned(),
+            status: DoctorCheckStatus::Fail,
+            message: "Application-wide proxy is enabled, but proxy.url is not configured."
+                .to_owned(),
+            repaired: false,
+        };
+    };
+
+    let endpoint = match validate_and_normalize_proxy_url(raw_url) {
+        Ok(ep) => ep,
+        Err(err) => {
+            let redacted = redact_proxy_url_for_display(raw_url);
+            return DoctorCheck {
+                name: "proxy_config".to_owned(),
+                status: DoctorCheckStatus::Fail,
+                message: format!("Configured proxy URL '{redacted}' is invalid: {err}"),
+                repaired: false,
+            };
+        }
+    };
+
+    if let Some(ca_path) = settings.proxy.ca_cert_path.as_deref()
+        && let Err(err) = validate_ca_cert_file(ca_path)
+    {
+        return DoctorCheck {
+            name: "proxy_config".to_owned(),
+            status: DoctorCheckStatus::Fail,
+            message: format!(
+                "Proxy CA certificate validation failed ({}): {err}",
+                endpoint.canonical_url
+            ),
+            repaired: false,
+        };
+    }
+
+    let mut status = DoctorCheckStatus::Pass;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut repaired = false;
+    let mut warnings: Vec<String> = Vec::new();
+
+    if endpoint.scheme == ProxyScheme::Socks5
+        && let Some(ver) = agy_version.and_then(parse_agy_version)
+        && (ver.major < 1
+            || (ver.major == 1
+                && (ver.minor < 5
+                    || (ver.minor == 5
+                        && (ver.patch < 16 || (ver.patch == 16 && !ver.pre.is_empty()))))))
+    {
+        status = DoctorCheckStatus::Warn;
+        warnings.push(
+            "SOCKS5 proxy may fail on agy < 1.5.16 (legacy Python builds lack python-socks); upgrade agy or use an HTTP proxy"
+                .to_owned(),
+        );
+    }
+
+    if settings.proxy.has_password {
+        #[cfg(unix)]
+        {
+            let db_path = data_dir.join("proxy.db");
+            let (perm_warnings, perm_repaired) =
+                check_and_repair_proxy_db_permissions_unix(&db_path, repair);
+            repaired |= perm_repaired;
+            if !perm_warnings.is_empty() {
+                status = DoctorCheckStatus::Warn;
+                warnings.extend(perm_warnings);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = repair;
+            if is_shared_windows_location(&data_dir.to_string_lossy()) {
+                status = DoctorCheckStatus::Warn;
+                warnings.push(
+                    "Proxy credentials are stored under a shared Windows directory; prefer a per-user ACL directory"
+                        .to_owned(),
+                );
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (data_dir, repair);
+        }
+    } else {
+        let _ = (data_dir, repair);
+    }
+
+    let base_message = format!(
+        "Proxy configured ({}; offline check — network reachability skipped)",
+        endpoint.canonical_url
+    );
+    let message = if warnings.is_empty() {
+        base_message
+    } else {
+        format!("{base_message}; {}", warnings.join("; "))
+    };
+
+    DoctorCheck {
+        name: "proxy_config".to_owned(),
+        status,
+        message,
+        repaired,
+    }
+}
+
+#[cfg(unix)]
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn check_and_repair_proxy_db_permissions_unix(db_path: &Path, repair: bool) -> (Vec<String>, bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let candidates = [
+        db_path.to_path_buf(),
+        sqlite_sidecar_path(db_path, "-wal"),
+        sqlite_sidecar_path(db_path, "-shm"),
+    ];
+
+    let mut needs_repair = false;
+    let mut warnings = Vec::new();
+    for path in &candidates {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            warnings.push(format!(
+                "SQLite file '{}' is a symlink; refusing to modify permissions for stored proxy credentials",
+                path.display()
+            ));
+            continue;
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            if repair {
+                needs_repair = true;
+            } else {
+                warnings.push(format!(
+                    "SQLite file '{}' has permissive mode {:04o} while proxy password is saved; run doctor --fix to restrict to 0600",
+                    path.display(),
+                    mode
+                ));
+            }
+        }
+    }
+
+    let mut repaired = false;
+    if repair && needs_repair {
+        match agy_proxy_storage::enforce_db_file_permissions_unix(db_path) {
+            Ok(()) => {
+                repaired = true;
+                for path in &candidates {
+                    let Ok(meta) = fs::symlink_metadata(path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let mode = meta.permissions().mode() & 0o777;
+                    if (mode & 0o077) != 0 {
+                        warnings.push(format!(
+                            "SQLite file '{}' still has permissive mode {:04o} after chmod 0600",
+                            path.display(),
+                            mode
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "Failed to enforce 0600 permissions on SQLite files for '{}': {err}",
+                    db_path.display()
+                ));
+            }
+        }
+    }
+
+    (warnings, repaired)
+}
+
 fn purge_stale_usage_home_tokens(account_home: &Path) -> io::Result<()> {
     let cli_dir = account_home
         .join("usage-home")
@@ -1834,5 +2063,181 @@ mod tests {
         assert_eq!(shim_check.status, DoctorCheckStatus::Warn);
         assert!(shim_check.message.contains("T3 Drop-In configured"));
         assert!(shim_check.message.contains("missing or empty sidecar"));
+    }
+
+    #[test]
+    fn offline_proxy_config_check_validates_url_ca_legacy_socks5_and_ambient_env() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("pool");
+        fs::create_dir_all(&data_dir).expect("mkdir");
+
+        // 1. Disabled without ambient env -> Pass.
+        let mut settings = DaemonSettings::with_defaults(&data_dir);
+        let disabled = check_proxy_config_offline(&data_dir, &settings, &[], Some("1.5.24"), false);
+        assert_eq!(disabled.name, "proxy_config");
+        assert_eq!(disabled.status, DoctorCheckStatus::Pass);
+        assert!(disabled.message.contains("disabled"));
+
+        // 2. Disabled with ambient env -> Pass noting only key names (never values).
+        let env_pairs = vec![(
+            "HTTPS_PROXY".to_owned(),
+            "http://secretuser:topsecret@127.0.0.1:8080".to_owned(),
+        )];
+        let ambient =
+            check_proxy_config_offline(&data_dir, &settings, &env_pairs, Some("1.5.24"), false);
+        assert_eq!(ambient.status, DoctorCheckStatus::Pass);
+        assert!(ambient.message.contains("HTTPS_PROXY"));
+        assert!(!ambient.message.contains("topsecret"));
+
+        // 3. Enabled without URL -> Fail.
+        settings.proxy.enabled = true;
+        settings.proxy.url = None;
+        let missing_url =
+            check_proxy_config_offline(&data_dir, &settings, &[], Some("1.5.24"), false);
+        assert_eq!(missing_url.status, DoctorCheckStatus::Fail);
+
+        // 4. Enabled with invalid URL containing secret -> Fail with redacted message.
+        settings.proxy.url = Some("socks4://alice:leaked-pw@127.0.0.1:1080".to_owned());
+        let bad_url = check_proxy_config_offline(&data_dir, &settings, &[], Some("1.5.24"), false);
+        assert_eq!(bad_url.status, DoctorCheckStatus::Fail);
+        assert!(!bad_url.message.contains("leaked-pw"));
+
+        // 5. Enabled with valid SOCKS5 URL + missing CA cert -> Fail.
+        settings.proxy.url = Some("socks5://127.0.0.1:1080".to_owned());
+        settings.proxy.ca_cert_path = Some(tmp.path().join("missing-ca.pem"));
+        let bad_ca = check_proxy_config_offline(&data_dir, &settings, &[], Some("1.5.24"), false);
+        assert_eq!(bad_ca.status, DoctorCheckStatus::Fail);
+
+        // 6. Valid PEM CA cert + legacy agy < 1.5.16 SOCKS5 -> Warn.
+        let ca_path = tmp.path().join("corp-ca.pem");
+        fs::write(
+            &ca_path,
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write ca");
+        settings.proxy.ca_cert_path = Some(ca_path);
+        let legacy = check_proxy_config_offline(&data_dir, &settings, &[], Some("1.5.15"), false);
+        assert_eq!(legacy.status, DoctorCheckStatus::Warn);
+        assert!(legacy.message.contains("python-socks"));
+
+        // 7. Modern agy >= 1.5.16 + valid CA cert -> Pass (zero network I/O even on unreachable port).
+        let modern = check_proxy_config_offline(&data_dir, &settings, &[], Some("1.5.16"), false);
+        assert_eq!(modern.status, DoctorCheckStatus::Pass);
+        assert!(modern.message.contains("socks5://127.0.0.1:1080"));
+        assert!(!data_dir.join("proxy.db").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_proxy_config_check_warns_on_shared_windows_location_when_password_saved() {
+        let shared_dir = Path::new(r"C:\Users\Public\agy-acp-proxy-test");
+        let private_dir = Path::new(r"C:\Users\TestUser\AppData\Local\agy-acp-proxy-test");
+
+        let mut settings = DaemonSettings::with_defaults(shared_dir);
+        settings.proxy.enabled = true;
+        settings.proxy.url = Some("http://127.0.0.1:8080".to_owned());
+        settings.proxy.has_password = true;
+
+        let shared_warn =
+            check_proxy_config_offline(shared_dir, &settings, &[], Some("1.5.24"), false);
+        assert_eq!(shared_warn.status, DoctorCheckStatus::Warn);
+        assert!(!shared_warn.repaired);
+        assert!(
+            shared_warn.message.contains("shared Windows directory"),
+            "expected shared Windows directory warning, got: {}",
+            shared_warn.message
+        );
+
+        let private_pass =
+            check_proxy_config_offline(private_dir, &settings, &[], Some("1.5.24"), false);
+        assert_eq!(private_pass.status, DoctorCheckStatus::Pass);
+        assert!(!private_pass.repaired);
+
+        // Without a saved password, shared location check is not emitted by proxy_config.
+        settings.proxy.has_password = false;
+        let no_pw = check_proxy_config_offline(shared_dir, &settings, &[], Some("1.5.24"), false);
+        assert_eq!(no_pw.status, DoctorCheckStatus::Pass);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_proxy_config_check_warns_and_repairs_db_permissions_when_password_saved_unix() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("pool");
+        fs::create_dir_all(&data_dir).expect("mkdir");
+
+        let db_path = data_dir.join("proxy.db");
+        let wal_path = data_dir.join("proxy.db-wal");
+        fs::write(&db_path, b"").expect("write db");
+        fs::write(&wal_path, b"").expect("write wal");
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).expect("chmod db 0644");
+        fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o644)).expect("chmod wal 0644");
+
+        let mut settings = DaemonSettings::with_defaults(&data_dir);
+        settings.proxy.enabled = true;
+        settings.proxy.url = Some("http://127.0.0.1:8080".to_owned());
+        settings.proxy.has_password = true;
+
+        // Without --fix: warns on permissive 0o644 permissions and leaves mode untouched.
+        let warn = check_proxy_config_offline(&data_dir, &settings, &[], Some("1.5.24"), false);
+        assert_eq!(warn.status, DoctorCheckStatus::Warn);
+        assert!(!warn.repaired);
+        assert!(warn.message.contains("0644"), "message: {}", warn.message);
+        assert_eq!(
+            fs::symlink_metadata(&db_path)
+                .expect("meta db")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        // With --fix: repairs regular DB and sidecar files to 0o600.
+        let fixed = check_proxy_config_offline(&data_dir, &settings, &[], Some("1.5.24"), true);
+        assert_eq!(fixed.status, DoctorCheckStatus::Pass);
+        assert!(fixed.repaired);
+        assert_eq!(
+            fs::symlink_metadata(&db_path)
+                .expect("meta db")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&wal_path)
+                .expect("meta wal")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Symlinked sidecar must NOT have its target's permissions modified even with --fix.
+        let external_target = tmp.path().join("external-target");
+        fs::write(&external_target, b"").expect("write target");
+        fs::set_permissions(&external_target, fs::Permissions::from_mode(0o644))
+            .expect("chmod target 0644");
+        let shm_link = data_dir.join("proxy.db-shm");
+        symlink(&external_target, &shm_link).expect("symlink shm");
+
+        let symlink_warn =
+            check_proxy_config_offline(&data_dir, &settings, &[], Some("1.5.24"), true);
+        assert_eq!(symlink_warn.status, DoctorCheckStatus::Warn);
+        assert!(
+            symlink_warn.message.contains("symlink"),
+            "message: {}",
+            symlink_warn.message
+        );
+        assert_eq!(
+            fs::symlink_metadata(&external_target)
+                .expect("meta target")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
     }
 }

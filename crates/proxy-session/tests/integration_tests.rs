@@ -10,8 +10,9 @@ use agy_proxy_acp_protocol::{
     AUTH_REQUIRED, JsonRpcId, JsonRpcMessage, JsonRpcResponse, REQUEST_CANCELLED, methods,
 };
 use agy_proxy_core::{
-    AccountId, AuthStatus, CooldownReason, CooldownScope, DaemonSettingsPatch,
-    SENTINEL_TOKEN_CONTENT, SwitchReason, test_support::resolve_mock_agy_bin,
+    AccountId, AuthStatus, CooldownReason, CooldownScope, DaemonSettingsPatch, IpcClientRole,
+    IpcErrorCode, ProxySettingsPatch, SENTINEL_TOKEN_CONTENT, SwitchReason,
+    test_support::resolve_mock_agy_bin,
 };
 use agy_proxy_runtime::{DiscoveredAgyBinary, resolve_agy_binary, shim_filename};
 use agy_proxy_session::{AcpProxyLaunchArgs, run_acp_login_with_streams};
@@ -3399,5 +3400,1184 @@ async fn session_delete_cleans_all_artifacts_refuses_junction_and_session_list_s
     );
 
     client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+fn spawn_events(trace_path: &Path) -> Vec<Value> {
+    count_trace_events(trace_path)
+        .into_iter()
+        .filter(|e| e.get("event").and_then(Value::as_str) == Some("spawn"))
+        .collect()
+}
+
+fn assert_proxy_env_matches(
+    spawn_entry: &Value,
+    expected_url: &str,
+    expected_no_proxy: &str,
+    expected_ca_cert: Option<&str>,
+) {
+    let proxy_env = spawn_entry
+        .get("proxy_env")
+        .expect("spawn entry must include proxy_env");
+    assert_eq!(
+        proxy_env.get("HTTP_PROXY").and_then(Value::as_str),
+        Some(expected_url)
+    );
+    assert_eq!(
+        proxy_env.get("HTTPS_PROXY").and_then(Value::as_str),
+        Some(expected_url)
+    );
+    assert_eq!(
+        proxy_env.get("ALL_PROXY").and_then(Value::as_str),
+        Some(expected_url)
+    );
+    assert_eq!(
+        proxy_env.get("NO_PROXY").and_then(Value::as_str),
+        Some(expected_no_proxy)
+    );
+    if cfg!(windows) {
+        for lower in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+            assert_eq!(
+                proxy_env.get(lower).and_then(Value::as_str),
+                None,
+                "Windows spawn must not duplicate lowercase {lower}"
+            );
+        }
+    } else {
+        for lower in ["http_proxy", "https_proxy", "all_proxy"] {
+            assert_eq!(
+                proxy_env.get(lower).and_then(Value::as_str),
+                Some(expected_url),
+                "Unix spawn must set lowercase {lower}"
+            );
+        }
+        assert_eq!(
+            proxy_env.get("no_proxy").and_then(Value::as_str),
+            Some(expected_no_proxy)
+        );
+    }
+    if let Some(ca) = expected_ca_cert {
+        assert_eq!(
+            proxy_env.get("AGY_CA_CERT").and_then(Value::as_str),
+            Some(ca)
+        );
+    }
+}
+
+async fn wait_for_idle_recycle(daemon: &TestDaemon, sid: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let leases_empty = daemon.state.active_leases.read().await.is_empty();
+            let pid_cleared = daemon
+                .state
+                .upstream_pids
+                .read()
+                .await
+                .get(sid)
+                .copied()
+                .flatten()
+                .is_none();
+            if leases_empty && pid_cleared {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for idle proxy recycle");
+}
+
+#[tokio::test]
+async fn proxy_env_propagates_across_new_load_resume_list_failover_and_cold_login() {
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt as _;
+
+    let daemon = TestDaemon::start(true).await;
+    let ws = workspace_dir(&daemon);
+    let ca_cert = daemon.data_dir.join("corp-ca.pem");
+    fs::write(
+        &ca_cert,
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let expected_ca =
+        dunce::simplified(&agy_proxy_core::normalize_path_best_effort(&ca_cert).unwrap())
+            .to_string_lossy()
+            .into_owned();
+
+    daemon
+        .update_proxy_patch(ProxySettingsPatch {
+            enabled: Some(true),
+            url: Some(Some("socks5h://127.0.0.1:1080".to_owned())),
+            username: Some(Some("alice".to_owned())),
+            password: Some(Some("p@ss:word".to_owned())),
+            no_proxy: Some(vec![".corp.local".to_owned(), "10.0.0.0/8".to_owned()]),
+            ca_cert_path: Some(Some(ca_cert.clone())),
+        })
+        .await;
+
+    let expected_url = "socks5://alice:p%40ss%3Aword@127.0.0.1:1080";
+    let expected_no_proxy = "localhost,127.0.0.1,::1,.corp.local,10.0.0.0/8";
+
+    // Role enforcement check: `Cli` clients must be rejected with `IpcErrorCode::Forbidden`.
+    let (cli_bridge, _cli_push) = daemon.connect_bridge_with_role(IpcClientRole::Cli).await;
+    let role_err = cli_bridge
+        .get_runtime_proxy_config()
+        .await
+        .expect_err("Cli role must not fetch runtime proxy secrets");
+    assert!(matches!(
+        role_err,
+        agy_proxy_session::ProxySessionError::DaemonRejected {
+            code: IpcErrorCode::Forbidden,
+            ..
+        }
+    ));
+
+    // 1. 0-account cold-start `acp --login`: first verify fail-closed when daemon rejects config fetch.
+    let (login_bridge, _login_push) = daemon.connect_bridge().await;
+    let agy_bin = discover_mock_bin(&daemon);
+    let settings = login_bridge.get_settings().await.unwrap();
+    let login_trace = daemon.data_dir.join("trace-login.ndjson");
+    *daemon.state.staged_login_scenario.write().await = Some(json!({
+        "trace_file": login_trace,
+    }));
+
+    daemon
+        .state
+        .fail_runtime_proxy_config
+        .store(true, Ordering::Relaxed);
+    let (mut fail_stdin_tx, fail_stdin_rx) = tokio::io::duplex(4096);
+    fail_stdin_tx.write_all(b"4/0unused\n").await.unwrap();
+    drop(fail_stdin_tx);
+    let mut fail_out = Vec::new();
+    let mut fail_err = Vec::new();
+    let login_fail = run_acp_login_with_streams(
+        &AcpProxyLaunchArgs {
+            login: true,
+            ..AcpProxyLaunchArgs::default()
+        },
+        &login_bridge,
+        &agy_bin,
+        &settings,
+        fail_stdin_rx,
+        &mut fail_out,
+        &mut fail_err,
+    )
+    .await
+    .expect_err("login must fail closed if GetRuntimeProxyConfig fails");
+    assert!(login_fail.to_string().contains("runtime proxy config"));
+    assert!(
+        spawn_events(&login_trace).is_empty(),
+        "fail-closed login must NOT spawn agy without proxy"
+    );
+    assert_eq!(daemon.state.aborted_staged.lock().await.len(), 1);
+    daemon
+        .state
+        .fail_runtime_proxy_config
+        .store(false, Ordering::Relaxed);
+
+    // Now succeed cold-start `acp --login` and assert proxy env on the `"login"` spawn trace!
+    let (mut stdin_tx, stdin_rx) = tokio::io::duplex(4096);
+    stdin_tx.write_all(b"4/0valid-proxy-login\n").await.unwrap();
+    drop(stdin_tx);
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    run_acp_login_with_streams(
+        &AcpProxyLaunchArgs {
+            login: true,
+            ..AcpProxyLaunchArgs::default()
+        },
+        &login_bridge,
+        &agy_bin,
+        &settings,
+        stdin_rx,
+        &mut stdout_buf,
+        &mut stderr_buf,
+    )
+    .await
+    .expect("cold-start --login succeeds");
+
+    let login_spawns = spawn_events(&login_trace);
+    assert_eq!(login_spawns.len(), 1);
+    assert_eq!(
+        login_spawns[0].get("mode").and_then(Value::as_str),
+        Some("login")
+    );
+    assert_proxy_env_matches(
+        &login_spawns[0],
+        expected_url,
+        expected_no_proxy,
+        Some(&expected_ca),
+    );
+
+    // Remove the login-committed account so our two scripted accounts control exact routing.
+    for acc in daemon.storage.list_accounts().await.unwrap() {
+        daemon.storage.delete_account(&acc.id).await.unwrap();
+    }
+
+    // 2. `session/new`, failover (`acc-1` -> `acc-2`), `session/list`, `session/load`, `session/resume`.
+    let trace_acc1 = daemon.data_dir.join("trace-proxy-acc1.ndjson");
+    let trace_acc2 = daemon.data_dir.join("trace-proxy-acc2.ndjson");
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "trace_file": trace_acc1,
+                "turns": [
+                    { "action": "quota_exhausted_refusal", "reset_delay": "300s" }
+                ]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini 3 Pro",
+                true,
+                &[],
+            )],
+        )
+        .await;
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({
+                "trace_file": trace_acc2,
+                "turns": [
+                    { "action": "success", "reply": "Failover succeeded via proxy!" }
+                ],
+                "repeat_last_turn": true
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-2",
+                "gemini-3-pro",
+                "Gemini 3 Pro",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client1 = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client1
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+
+    // `session/new` on acc-1
+    let (new_res, _) = client1
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let acc1_spawns = spawn_events(&trace_acc1);
+    assert_eq!(acc1_spawns.len(), 1);
+    assert_proxy_env_matches(
+        &acc1_spawns[0],
+        expected_url,
+        expected_no_proxy,
+        Some(&expected_ca),
+    );
+
+    // Failover from acc-1 to acc-2
+    let (prompt_res, side) = client1
+        .call(
+            methods::SESSION_PROMPT,
+            Some(
+                json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "trigger failover" }] }),
+            ),
+        )
+        .await;
+    assert_eq!(prompt_res.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&side).contains("Failover succeeded via proxy!"));
+    let acc2_spawns_after_failover = spawn_events(&trace_acc2);
+    assert_eq!(acc2_spawns_after_failover.len(), 1);
+    assert_proxy_env_matches(
+        &acc2_spawns_after_failover[0],
+        expected_url,
+        expected_no_proxy,
+        Some(&expected_ca),
+    );
+
+    // `session/list`
+    let before_list_acc1 = spawn_events(&trace_acc1).len();
+    let before_list_acc2 = spawn_events(&trace_acc2).len();
+    let (list_res, _) = client1.call(methods::SESSION_LIST, Some(json!({}))).await;
+    assert!(list_res.is_ok());
+    let after_list_acc1 = spawn_events(&trace_acc1);
+    let after_list_acc2 = spawn_events(&trace_acc2);
+    assert_eq!(
+        (after_list_acc1.len() - before_list_acc1) + (after_list_acc2.len() - before_list_acc2),
+        1,
+        "session/list must spawn exactly one transient agy child"
+    );
+    let list_spawn = if after_list_acc2.len() > before_list_acc2 {
+        after_list_acc2.last().unwrap()
+    } else {
+        after_list_acc1.last().unwrap()
+    };
+    assert_proxy_env_matches(
+        list_spawn,
+        expected_url,
+        expected_no_proxy,
+        Some(&expected_ca),
+    );
+
+    client1.close_and_wait().await;
+
+    // `session/load` in a fresh proxy client
+    let before_load_acc2 = spawn_events(&trace_acc2).len();
+    let mut client2 = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client2
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (load_res, _) = client2
+        .call(
+            methods::SESSION_LOAD,
+            Some(json!({ "sessionId": sid, "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    assert!(load_res.is_ok());
+    let after_load_acc2 = spawn_events(&trace_acc2);
+    assert_eq!(after_load_acc2.len(), before_load_acc2 + 1);
+    assert_proxy_env_matches(
+        after_load_acc2.last().unwrap(),
+        expected_url,
+        expected_no_proxy,
+        Some(&expected_ca),
+    );
+    client2.close_and_wait().await;
+
+    // `session/resume` in a fresh proxy client
+    let before_resume_acc2 = spawn_events(&trace_acc2).len();
+    let mut client3 = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client3
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (resume_res, _) = client3
+        .call(
+            methods::SESSION_RESUME,
+            Some(json!({ "sessionId": sid, "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    assert!(resume_res.is_ok());
+    let after_resume_acc2 = spawn_events(&trace_acc2);
+    assert_eq!(after_resume_acc2.len(), before_resume_acc2 + 1);
+    assert_proxy_env_matches(
+        after_resume_acc2.last().unwrap(),
+        expected_url,
+        expected_no_proxy,
+        Some(&expected_ca),
+    );
+
+    client3.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn proxy_enable_change_and_disable_recycle_idle_child_keeping_lock_and_releasing_lease() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+    let trace_acc1 = daemon.data_dir.join("trace-recycle-idle.ndjson");
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "trace_file": trace_acc1,
+                "turns": [{ "action": "success", "reply": "ok" }],
+                "repeat_last_turn": true
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini 3 Pro",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    // Prompt 1 with proxy disabled
+    let (p1, _) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "turn 1" }] })),
+        )
+        .await;
+    assert_eq!(p1.unwrap()["stopReason"], json!("end_turn"));
+    let spawns1 = spawn_events(&trace_acc1);
+    assert_eq!(spawns1.len(), 1);
+    let pid1 = spawns1[0]["pid"].as_u64().unwrap();
+    assert!(daemon.state.session_locks.read().await.contains_key(&sid));
+    assert_eq!(daemon.state.active_leases.read().await.len(), 1);
+
+    // 1. Enable proxy -> idle child recycles immediately (lease released, lock KEPT!)
+    daemon
+        .update_proxy_patch(ProxySettingsPatch {
+            enabled: Some(true),
+            url: Some(Some("http://127.0.0.1:8111".to_owned())),
+            no_proxy: Some(vec![".one.local".to_owned()]),
+            ..ProxySettingsPatch::default()
+        })
+        .await;
+    wait_for_idle_recycle(&daemon, &sid).await;
+    assert!(
+        daemon.state.session_locks.read().await.contains_key(&sid),
+        "idle proxy recycle MUST keep session_lock held"
+    );
+
+    // Prompt 2 spawns a new child with proxy #1
+    let (p2, _) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "turn 2" }] })),
+        )
+        .await;
+    assert_eq!(p2.unwrap()["stopReason"], json!("end_turn"));
+    let spawns2 = spawn_events(&trace_acc1);
+    assert_eq!(spawns2.len(), 2);
+    let pid2 = spawns2[1]["pid"].as_u64().unwrap();
+    assert_ne!(pid1, pid2);
+    assert_proxy_env_matches(
+        &spawns2[1],
+        "http://127.0.0.1:8111",
+        "localhost,127.0.0.1,::1,.one.local",
+        None,
+    );
+
+    // 2. Change proxy -> idle child recycles again (lease released, lock KEPT)
+    daemon
+        .update_proxy_patch(ProxySettingsPatch {
+            url: Some(Some("socks5://127.0.0.1:1081".to_owned())),
+            no_proxy: Some(vec![".two.local".to_owned()]),
+            ..ProxySettingsPatch::default()
+        })
+        .await;
+    wait_for_idle_recycle(&daemon, &sid).await;
+    assert!(daemon.state.session_locks.read().await.contains_key(&sid));
+
+    let (p3, _) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "turn 3" }] })),
+        )
+        .await;
+    assert_eq!(p3.unwrap()["stopReason"], json!("end_turn"));
+    let spawns3 = spawn_events(&trace_acc1);
+    assert_eq!(spawns3.len(), 3);
+    let pid3 = spawns3[2]["pid"].as_u64().unwrap();
+    assert_ne!(pid2, pid3);
+    assert_proxy_env_matches(
+        &spawns3[2],
+        "socks5://127.0.0.1:1081",
+        "localhost,127.0.0.1,::1,.two.local",
+        None,
+    );
+
+    // 3. Disable proxy -> idle child recycles again (lease released, lock KEPT)
+    daemon
+        .update_proxy_patch(ProxySettingsPatch {
+            enabled: Some(false),
+            ..ProxySettingsPatch::default()
+        })
+        .await;
+    wait_for_idle_recycle(&daemon, &sid).await;
+    assert!(daemon.state.session_locks.read().await.contains_key(&sid));
+
+    let (p4, _) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "turn 4" }] })),
+        )
+        .await;
+    assert_eq!(p4.unwrap()["stopReason"], json!("end_turn"));
+    let spawns4 = spawn_events(&trace_acc1);
+    assert_eq!(spawns4.len(), 4);
+    let pid4 = spawns4[3]["pid"].as_u64().unwrap();
+    assert_ne!(pid3, pid4);
+    assert_ne!(
+        spawns4[3]["proxy_env"]["HTTP_PROXY"].as_str(),
+        Some("socks5://127.0.0.1:1081"),
+        "disabled proxy must not inject previous proxy URL"
+    );
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn proxy_change_defers_recycle_during_active_turn_and_outliving_tools_then_recycles() {
+    // Part A: Active turn completes cleanly before recycling; next prompt launches with new proxy.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+        let trace_acc1 = daemon.data_dir.join("trace-busy-turn.ndjson");
+
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "trace_file": trace_acc1,
+                    "match_turns": [
+                        { "prompt_contains": "slow turn 1", "action": "success", "reply": "Turn 1 finished cleanly", "delay_ms": 400 },
+                        { "prompt_contains": "turn 2", "action": "success", "reply": "Turn 2 via new proxy" }
+                    ]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini 3 Pro",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+        let pid1 = spawn_events(&trace_acc1)[0]["pid"].as_u64().unwrap();
+        let initial_upstream_pid = daemon
+            .state
+            .upstream_pids
+            .read()
+            .await
+            .get(&sid)
+            .copied()
+            .flatten()
+            .expect("initial upstream pid recorded");
+        assert_eq!(initial_upstream_pid, pid1 as u32);
+
+        // Start turn 1 without awaiting yet so we can change proxy mid-turn.
+        let p1_req = agy_proxy_acp_protocol::JsonRpcRequest::new(
+            JsonRpcId::from(701_i64),
+            methods::SESSION_PROMPT,
+            Some(
+                json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "slow turn 1" }] }),
+            ),
+        );
+        client.writer.write_request(&p1_req).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Change proxy while turn 1 is actively running.
+        daemon
+            .update_proxy_patch(ProxySettingsPatch {
+                enabled: Some(true),
+                url: Some(Some("http://127.0.0.1:8222".to_owned())),
+                ..ProxySettingsPatch::default()
+            })
+            .await;
+
+        // Wait for turn 1 response — must complete cleanly on PID 1 without interruption!
+        let mut p1_result = None;
+        let mut p1_side = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while p1_result.is_none() {
+                match client.read_next_message().await {
+                    JsonRpcMessage::Response(resp) if resp.id == JsonRpcId::from(701_i64) => {
+                        p1_result = Some(resp.into_result());
+                    }
+                    other => p1_side.push(other),
+                }
+            }
+        })
+        .await
+        .expect("turn 1 must complete cleanly");
+        assert_eq!(p1_result.unwrap().unwrap()["stopReason"], json!("end_turn"));
+        assert!(collect_streamed_text(&p1_side).contains("Turn 1 finished cleanly"));
+
+        // Immediately after turn 1 settles, stale PID 1 must be recycled while session lock stays held.
+        wait_for_idle_recycle(&daemon, &sid).await;
+        assert!(daemon.state.session_locks.read().await.contains_key(&sid));
+
+        // Turn 2 launches a new child with the new proxy env.
+        let (p2_res, p2_side) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "turn 2" }] })),
+            )
+            .await;
+        assert_eq!(p2_res.unwrap()["stopReason"], json!("end_turn"));
+        assert!(collect_streamed_text(&p2_side).contains("Turn 2 via new proxy"));
+        let spawns = spawn_events(&trace_acc1);
+        assert_eq!(spawns.len(), 2);
+        assert_ne!(spawns[1]["pid"].as_u64().unwrap(), pid1);
+        assert_proxy_env_matches(
+            &spawns[1],
+            "http://127.0.0.1:8222",
+            "localhost,127.0.0.1,::1",
+            None,
+        );
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+
+    // Part B: `has_outliving_tools()` defers recycle across turns until outliving tool finishes.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+        let trace_acc1 = daemon.data_dir.join("trace-outliving-proxy.ndjson");
+
+        daemon
+            .update_settings_patch(DaemonSettingsPatch {
+                agy_binary_path: Some(Some(scripted_wrapper_binary().to_path_buf())),
+                ..DaemonSettingsPatch::default()
+            })
+            .await;
+
+        let acc1 = daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "trace_file": trace_acc1,
+                    "match_turns": [
+                        { "prompt_contains": "start sched", "action": "success", "reply": "started outliving tool" },
+                        { "prompt_contains": "finish sched", "action": "success", "reply": "completed outliving tool" },
+                        { "prompt_contains": "turn 3", "action": "success", "reply": "after recycle via proxy" }
+                    ]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini 3 Pro",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+        write_wrapper_directives(
+            &acc1.gemini_home,
+            &[
+                r#"ON_PROMPT_BEFORE_RESPONSE|start sched|{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$SID","update":{"sessionUpdate":"tool_call","toolCallId":"sched-proxy-1","title":"Run schedule","kind":"other","status":"in_progress"}}}"#.to_owned(),
+                r#"ON_PROMPT_BEFORE_RESPONSE|finish sched|{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$SID","update":{"sessionUpdate":"tool_call_update","toolCallId":"sched-proxy-1","status":"completed"}}}"#.to_owned(),
+            ],
+        );
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+        let pid1 = spawn_events(&trace_acc1)[0]["pid"].as_u64().unwrap();
+        let initial_upstream_pid = daemon
+            .state
+            .upstream_pids
+            .read()
+            .await
+            .get(&sid)
+            .copied()
+            .flatten()
+            .expect("initial upstream pid recorded");
+
+        // Turn 1 starts an outliving tool (`"Run schedule"`).
+        let (p1, _) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(
+                    json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "start sched" }] }),
+                ),
+            )
+            .await;
+        assert_eq!(p1.unwrap()["stopReason"], json!("end_turn"));
+
+        // Update proxy while `"Run schedule"` is still active — MUST NOT recycle yet!
+        daemon
+            .update_proxy_patch(ProxySettingsPatch {
+                enabled: Some(true),
+                url: Some(Some("http://127.0.0.1:8333".to_owned())),
+                ..ProxySettingsPatch::default()
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            daemon.state.active_leases.read().await.len(),
+            1,
+            "outliving tool must defer proxy recycle"
+        );
+        assert_eq!(
+            daemon
+                .state
+                .upstream_pids
+                .read()
+                .await
+                .get(&sid)
+                .copied()
+                .flatten(),
+            Some(initial_upstream_pid),
+            "upstream PID must remain alive while outliving tool runs"
+        );
+
+        // Turn 2 runs on the SAME PID (pre-turn switch deferred while outliving tool active)
+        // and finishes `"Run schedule"` (`status: "completed"`).
+        let (p2, _) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(
+                    json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "finish sched" }] }),
+                ),
+            )
+            .await;
+        assert_eq!(p2.unwrap()["stopReason"], json!("end_turn"));
+        assert_eq!(
+            spawn_events(&trace_acc1).len(),
+            1,
+            "turn 2 must still execute on original child before outliving tool completes"
+        );
+
+        // Once the outliving tool finishes and turn 2 settles, stale PID 1 MUST recycle cleanly!
+        wait_for_idle_recycle(&daemon, &sid).await;
+        assert!(daemon.state.session_locks.read().await.contains_key(&sid));
+
+        // Turn 3 spawns PID 2 with the updated proxy env.
+        let (p3, _) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "turn 3" }] })),
+            )
+            .await;
+        assert_eq!(p3.unwrap()["stopReason"], json!("end_turn"));
+        let spawns = spawn_events(&trace_acc1);
+        assert_eq!(spawns.len(), 2);
+        assert_ne!(spawns[1]["pid"].as_u64().unwrap(), pid1);
+        assert_proxy_env_matches(
+            &spawns[1],
+            "http://127.0.0.1:8333",
+            "localhost,127.0.0.1,::1",
+            None,
+        );
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn proxy_change_during_session_new_bootstrap_recycles_on_actor_entry() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+    let trace_acc1 = daemon.data_dir.join("trace-mid-bootstrap.ndjson");
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "trace_file": trace_acc1,
+                "initialize_delay_ms": 400,
+                "turns": [{ "action": "success", "reply": "post-bootstrap proxy reply" }],
+                "repeat_last_turn": true
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini 3 Pro",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+
+    // Issue `session/new` without awaiting immediately; update proxy while `initialize` is delayed
+    // and BEFORE the session actor is registered in `ProxyState.sessions`.
+    let new_req = agy_proxy_acp_protocol::JsonRpcRequest::new(
+        JsonRpcId::from(801_i64),
+        methods::SESSION_NEW,
+        Some(json!({ "cwd": ws, "mcpServers": [] })),
+    );
+    client.writer.write_request(&new_req).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    daemon
+        .update_proxy_patch(ProxySettingsPatch {
+            enabled: Some(true),
+            url: Some(Some("http://127.0.0.1:8444".to_owned())),
+            ..ProxySettingsPatch::default()
+        })
+        .await;
+
+    let mut new_result = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while new_result.is_none() {
+            if let JsonRpcMessage::Response(resp) = client.read_next_message().await
+                && resp.id == JsonRpcId::from(801_i64)
+            {
+                new_result = Some(resp.into_result());
+            }
+        }
+    })
+    .await
+    .expect("session/new must complete");
+    let sid = new_result.unwrap().unwrap()["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // `SessionActor::run` entry check (and post-register check) MUST recycle the stale bootstrap child!
+    wait_for_idle_recycle(&daemon, &sid).await;
+    assert!(daemon.state.session_locks.read().await.contains_key(&sid));
+
+    let spawns_before_prompt = spawn_events(&trace_acc1);
+    assert_eq!(spawns_before_prompt.len(), 1);
+    let bootstrap_pid = spawns_before_prompt[0]["pid"].as_u64().unwrap();
+
+    // Next prompt spawns a fresh child carrying the new proxy env.
+    let (p_res, p_side) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "hello" }] })),
+        )
+        .await;
+    assert_eq!(p_res.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&p_side).contains("post-bootstrap proxy reply"));
+
+    let spawns_after_prompt = spawn_events(&trace_acc1);
+    assert_eq!(spawns_after_prompt.len(), 2);
+    assert_ne!(
+        spawns_after_prompt[1]["pid"].as_u64().unwrap(),
+        bootstrap_pid
+    );
+    assert_proxy_env_matches(
+        &spawns_after_prompt[1],
+        "http://127.0.0.1:8444",
+        "localhost,127.0.0.1,::1",
+        None,
+    );
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn unreachable_proxy_rpc_32000_and_step_17_preserve_pool_auth_cooldowns_and_sentinel() {
+    let daemon = TestDaemon::start(true).await;
+    let ws = workspace_dir(&daemon);
+
+    // 1. JSON-RPC `-32000` with `proxyconnect` on `session/prompt`: must fail cleanly without
+    //    unauthenticating `acc-1`, adding cooldowns, failing over, or wiping the T3 sentinel.
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "auth_error": {
+                    "code": -32000,
+                    "message": "Post \"https://oauth2.googleapis.com/token\": proxyconnect tcp: dial tcp 127.0.0.1:1: connect: connection refused",
+                    "on": "prompt"
+                }
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini 3 Pro",
+                true,
+                &[],
+            )],
+        )
+        .await;
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({
+                "turns": [{
+                    "action": "rate_limited_429_end_turn",
+                    "error_text": "Post \"https://generativelanguage.googleapis.com/v1\": proxyconnect tcp: dial tcp 127.0.0.1:1: connect: connection refused"
+                }]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-2",
+                "gemini-3-pro",
+                "Gemini 3 Pro",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    // Seed the T3 Drop-In sentinel so we can prove proxy failures never wipe it.
+    let (bridge, _push) = daemon.connect_bridge().await;
+    bridge.sync_drop_in_sentinel().await.unwrap();
+    let sentinel_path = daemon
+        .t3_profile_dir
+        .as_ref()
+        .unwrap()
+        .join("antigravity-acp")
+        .join("antigravity-oauth-token");
+    assert_eq!(
+        fs::read_to_string(&sentinel_path).unwrap(),
+        SENTINEL_TOKEN_CONTENT
+    );
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    let (prompt_err_res, _) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "proxy down" }] })),
+        )
+        .await;
+    let rpc_err = prompt_err_res.expect_err("unreachable proxy -32000 must surface error");
+    assert_eq!(rpc_err.code, AUTH_REQUIRED);
+    assert!(rpc_err.message.contains("proxyconnect"));
+
+    let acc1 = daemon
+        .storage
+        .get_account(&AccountId::from("acc-1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(acc1.auth_status, AuthStatus::Authenticated);
+    assert!(
+        daemon
+            .storage
+            .list_active_cooldowns(Utc::now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        daemon
+            .storage
+            .list_failover_events(20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(&sentinel_path).unwrap(),
+        SENTINEL_TOKEN_CONTENT
+    );
+
+    client.close_and_wait().await;
+
+    // 2. `step_type = 17` with `proxyconnect` text on `acc-2` (disable acc-1 so acc-2 runs):
+    //    must settle cleanly without cooling down or unauthenticating `acc-2`.
+    let _ = daemon
+        .storage
+        .update_account(
+            &acc1.id,
+            agy_proxy_core::AccountPatch {
+                enabled: Some(false),
+                ..agy_proxy_core::AccountPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut client2 = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client2
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res2, _) = client2
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid2 = new_res2.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    let (p2_res, _) = client2
+        .call(
+            methods::SESSION_PROMPT,
+            Some(
+                json!({ "sessionId": sid2, "prompt": [{ "type": "text", "text": "step 17 proxy error" }] }),
+            ),
+        )
+        .await;
+    assert_eq!(p2_res.unwrap()["stopReason"], json!("end_turn"));
+
+    let acc2 = daemon
+        .storage
+        .get_account(&AccountId::from("acc-2"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(acc2.auth_status, AuthStatus::Authenticated);
+    assert!(
+        daemon
+            .storage
+            .list_active_cooldowns(Utc::now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        daemon
+            .storage
+            .list_failover_events(20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(&sentinel_path).unwrap(),
+        SENTINEL_TOKEN_CONTENT
+    );
+
+    client2.close_and_wait().await;
+
+    // 3. JSON-RPC `-32000` with `socks connect` on `authenticate` during `session/new`:
+    //    must fail cleanly without unauthenticating `acc-3` or failing over.
+    let _ = daemon
+        .storage
+        .update_account(
+            &acc2.id,
+            agy_proxy_core::AccountPatch {
+                enabled: Some(false),
+                ..agy_proxy_core::AccountPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    daemon
+        .add_account(
+            "acc-3",
+            3,
+            json!({
+                "auth_error": {
+                    "code": -32000,
+                    "message": "Get \"https://play.googleapis.com\": socks connect tcp 127.0.0.1:1080->play.googleapis.com:443: connect: connection refused",
+                    "on": "authenticate"
+                }
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-3",
+                "gemini-3-pro",
+                "Gemini 3 Pro",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut client3 = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client3
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_err_res, _) = client3
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let auth_rpc_err = new_err_res.expect_err("unreachable socks5 -32000 must surface error");
+    assert_eq!(auth_rpc_err.code, AUTH_REQUIRED);
+    assert!(auth_rpc_err.message.contains("socks connect"));
+
+    let acc3 = daemon
+        .storage
+        .get_account(&AccountId::from("acc-3"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(acc3.auth_status, AuthStatus::Authenticated);
+    assert!(
+        daemon
+            .storage
+            .list_active_cooldowns(Utc::now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        daemon
+            .storage
+            .list_failover_events(20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(&sentinel_path).unwrap(),
+        SENTINEL_TOKEN_CONTENT
+    );
+
+    client3.close_and_wait().await;
     daemon.shutdown().await;
 }

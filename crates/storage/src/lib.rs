@@ -15,7 +15,7 @@ mod queries;
 
 pub use agy_proxy_core as core;
 pub use error::{StorageError, StorageResult};
-pub use handle::{ReadOnlyStorage, StorageHandle};
+pub use handle::{ReadOnlyStorage, StorageHandle, enforce_db_file_permissions_unix};
 pub use queries::NewFailoverEvent;
 
 #[cfg(test)]
@@ -25,8 +25,9 @@ mod tests {
     use agy_proxy_core::{
         AccountId, AccountPatch, AccountRecord, AuthStatus, CachedBinaryKey, CooldownReason,
         CooldownRecord, CooldownScope, DaemonSettingsPatch, ModelEntitlement, ModelGroupOverride,
-        PersistedSessionState, QuotaBucketSnapshot, QuotaSource, QuotaWindowKind, SelectChoice,
-        SwitchReason, ThoughtLevelOption, normalize_path_best_effort,
+        PersistedSessionState, ProxyRuntimeConfig, ProxySettings, ProxySettingsPatch,
+        QuotaBucketSnapshot, QuotaSource, QuotaWindowKind, SelectChoice, SwitchReason,
+        ThoughtLevelOption, normalize_path_best_effort,
     };
     use chrono::{Duration, TimeZone, Utc};
     use serde_json::{Map, json};
@@ -1117,5 +1118,1124 @@ mod tests {
             1
         );
         assert!(storage.list_sessions().await.expect("empty").is_empty());
+    }
+
+    #[tokio::test]
+    async fn proxy_settings_roundtrip_redaction_and_runtime_config() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let db_path = data_dir.join("proxy.db");
+        let ca_path = tmp.path().join("certs").join("corp-ca.pem");
+        let storage = StorageHandle::open(&db_path).await.expect("open");
+
+        let secret = "super-secret-proxy-pass-!@#";
+        let patched = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(true),
+                        url: Some(Some("HTTP://PROXY.CORP.LOCAL:8080/".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        password: Some(Some(secret.to_owned())),
+                        no_proxy: Some(vec![
+                            " .corp.local ".to_owned(),
+                            "[::1]".to_owned(),
+                            "LOCALHOST".to_owned(),
+                            ".CORP.LOCAL".to_owned(),
+                        ]),
+                        ca_cert_path: Some(Some(ca_path.clone())),
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("apply proxy patch");
+
+        assert!(patched.proxy.enabled);
+        assert_eq!(
+            patched.proxy.url.as_deref(),
+            Some("http://proxy.corp.local:8080")
+        );
+        assert_eq!(patched.proxy.username.as_deref(), Some("alice"));
+        assert!(patched.proxy.has_password);
+        assert_eq!(patched.proxy.no_proxy, vec![".corp.local".to_owned()]);
+        assert_eq!(
+            patched.proxy.ca_cert_path,
+            Some(normalize_path_best_effort(&ca_path).expect("norm ca"))
+        );
+
+        let serialized = serde_json::to_string(&patched).expect("serialize settings");
+        assert!(!serialized.contains(secret));
+        let debug_rendered = format!("{patched:?}");
+        assert!(!debug_rendered.contains(secret));
+
+        let loaded = storage.get_settings(&data_dir).await.expect("get_settings");
+        assert_eq!(loaded, patched);
+        assert!(loaded.proxy.has_password);
+
+        let runtime = storage
+            .get_proxy_runtime_config()
+            .await
+            .expect("get_proxy_runtime_config");
+        assert!(runtime.enabled);
+        assert_eq!(runtime.url.as_deref(), Some("http://proxy.corp.local:8080"));
+        assert_eq!(runtime.username.as_deref(), Some("alice"));
+        assert_eq!(runtime.password.as_deref(), Some(secret));
+        assert_eq!(runtime.no_proxy, vec![".corp.local".to_owned()]);
+        assert_eq!(
+            runtime.ca_cert_path,
+            Some(normalize_path_best_effort(&ca_path).expect("norm ca"))
+        );
+
+        // ReadOnlyStorage blocks raw access to proxy_password while still hydrating has_password.
+        let ro = ReadOnlyStorage::open(&db_path).expect("open ro");
+        let ro_err = ro
+            .get_setting_json("proxy_password")
+            .expect_err("proxy_password must be blocked in ReadOnlyStorage");
+        assert!(matches!(
+            ro_err,
+            StorageError::InvalidInput(ref msg) if msg == "restricted setting key"
+        ));
+        let ro_settings = ro.get_settings(&data_dir).expect("ro get_settings");
+        assert!(ro_settings.proxy.has_password);
+        assert_eq!(ro_settings, patched);
+        assert!(
+            !serde_json::to_string(&ro_settings)
+                .expect("json")
+                .contains(secret)
+        );
+        enforce_db_file_permissions_unix(&db_path).expect("enforce db perms");
+    }
+
+    #[tokio::test]
+    async fn proxy_patch_preserves_password_on_non_pivot_and_blocks_exfiltration_pivots() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let storage = StorageHandle::open(data_dir.join("proxy.db"))
+            .await
+            .expect("open");
+
+        let secret = "corp-saved-pw-42";
+        storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(true),
+                        url: Some(Some("http://proxy.corp:8080".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        password: Some(Some(secret.to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("seed proxy");
+
+        // Non-pivot proxy update (no_proxy + enabled + re-sending identical canonical URL/username)
+        // preserves existing password when patch.password is None.
+        let after_non_pivot = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(false),
+                        url: Some(Some("HTTP://PROXY.CORP:8080/".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        password: None,
+                        no_proxy: Some(vec![".internal.corp".to_owned()]),
+                        ca_cert_path: None,
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("non-pivot patch must preserve password");
+        assert!(!after_non_pivot.proxy.enabled);
+        assert!(after_non_pivot.proxy.has_password);
+        assert_eq!(
+            after_non_pivot.proxy.no_proxy,
+            vec![".internal.corp".to_owned()]
+        );
+        assert_eq!(
+            storage
+                .get_proxy_runtime_config()
+                .await
+                .expect("runtime")
+                .password
+                .as_deref(),
+            Some(secret)
+        );
+
+        // Non-proxy settings patch also preserves saved proxy password untouched.
+        let after_port = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    web_ui_port: Some(4343),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("non-proxy patch");
+        assert_eq!(after_port.web_ui_port, 4343);
+        assert!(after_port.proxy.has_password);
+        assert_eq!(
+            storage
+                .get_proxy_runtime_config()
+                .await
+                .expect("runtime")
+                .password
+                .as_deref(),
+            Some(secret)
+        );
+
+        let expected_pivot_msg = "Changing proxy URL or username while a password is saved requires supplying a new password or explicitly clearing saved credentials.";
+
+        // Pivot 1: Changing URL while password is saved and patch.password is None -> reject.
+        let err_url_pivot = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(Some("http://evil.example:8080".to_owned())),
+                        password: None,
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("URL pivot must fail");
+        assert!(matches!(
+            err_url_pivot,
+            StorageError::InvalidInput(ref msg) if msg == expected_pivot_msg
+        ));
+
+        // Pivot 2: Changing username while password is saved and patch.password is None -> reject.
+        let err_user_pivot = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        username: Some(Some("bob".to_owned())),
+                        password: None,
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("username pivot must fail");
+        assert!(matches!(
+            err_user_pivot,
+            StorageError::InvalidInput(ref msg) if msg == expected_pivot_msg
+        ));
+
+        // Pivot 3: Simultaneous non-inline URL + username change without new password -> reject.
+        let err_combined_pivot = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(Some("http://evil.example:8080".to_owned())),
+                        username: Some(Some("bob".to_owned())),
+                        password: None,
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("combined non-inline URL + username pivot must fail");
+        assert!(matches!(
+            err_combined_pivot,
+            StorageError::InvalidInput(ref msg) if msg == expected_pivot_msg
+        ));
+
+        // State must remain completely unchanged after rejected pivots.
+        let intact = storage.get_proxy_runtime_config().await.expect("intact");
+        assert_eq!(intact.url.as_deref(), Some("http://proxy.corp:8080"));
+        assert_eq!(intact.username.as_deref(), Some("alice"));
+        assert_eq!(intact.password.as_deref(), Some(secret));
+
+        // Explicit new password allows URL + username pivot cleanly.
+        let pivoted = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(true),
+                        url: Some(Some("socks5h://new.corp:1080".to_owned())),
+                        username: Some(Some("bob".to_owned())),
+                        password: Some(Some("new-pw-99".to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("pivot with new password succeeds");
+        assert_eq!(pivoted.proxy.url.as_deref(), Some("socks5://new.corp:1080"));
+        assert_eq!(pivoted.proxy.username.as_deref(), Some("bob"));
+        assert!(pivoted.proxy.has_password);
+        let runtime_after = storage.get_proxy_runtime_config().await.expect("runtime");
+        assert_eq!(runtime_after.password.as_deref(), Some("new-pw-99"));
+    }
+
+    #[tokio::test]
+    async fn proxy_patch_auto_clears_credentials_and_handles_inline_url_creds() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let storage = StorageHandle::open(data_dir.join("proxy.db"))
+            .await
+            .expect("open");
+
+        // Inline URL credentials extract username & password and strip them from canonical_url.
+        let inline_set = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(true),
+                        url: Some(Some(format!(
+                            "{}://{}:{}@{}",
+                            "http", "user%40corp", "p%3Ass%2Fword", "proxy.corp:8080"
+                        ))),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("inline credentials extracted");
+        assert_eq!(
+            inline_set.proxy.url.as_deref(),
+            Some("http://proxy.corp:8080")
+        );
+        assert_eq!(inline_set.proxy.username.as_deref(), Some("user@corp"));
+        assert!(inline_set.proxy.has_password);
+        let rt = storage.get_proxy_runtime_config().await.expect("rt");
+        assert_eq!(rt.password.as_deref(), Some("p:ss/word"));
+
+        // Conflict: inline credentials + explicit username or password in same patch -> reject.
+        let err_conflict_user = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(Some("http://alice:pw@proxy.corp:8080".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("inline + explicit username must conflict");
+        assert!(matches!(err_conflict_user, StorageError::InvalidInput(_)));
+
+        let err_conflict_pass = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(Some("http://alice:pw@proxy.corp:8080".to_owned())),
+                        password: Some(None),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("inline + explicit password clear must conflict");
+        assert!(matches!(err_conflict_pass, StorageError::InvalidInput(_)));
+
+        // Auto-clear BEFORE pivot guard: { url: Some(Some(new)), username: Some(None), password: None } succeeds!
+        let cleared_user_and_pivoted = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(Some("http://noauth.corp:3128".to_owned())),
+                        username: Some(None),
+                        password: None,
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("auto-clear username with new URL must succeed");
+        assert_eq!(
+            cleared_user_and_pivoted.proxy.url.as_deref(),
+            Some("http://noauth.corp:3128")
+        );
+        assert_eq!(cleared_user_and_pivoted.proxy.username, None);
+        assert!(!cleared_user_and_pivoted.proxy.has_password);
+        let rt_cleared = storage
+            .get_proxy_runtime_config()
+            .await
+            .expect("rt cleared");
+        assert_eq!(rt_cleared.password, None);
+
+        // Re-populate creds, then clear URL with enabled=false -> auto-clears username & password.
+        storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(Some(format!(
+                            "{}://{}:{}@{}",
+                            "http", "alice", "secret2", "proxy.corp:8080"
+                        ))),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("re-seed creds");
+
+        // Clearing URL while enabled remains true must be rejected.
+        let err_clear_while_enabled = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(None),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("clearing url while enabled must fail");
+        assert!(matches!(
+            err_clear_while_enabled,
+            StorageError::InvalidInput(_)
+        ));
+
+        let cleared_url = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(false),
+                        url: Some(None),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("clear url while disabling");
+        assert!(!cleared_url.proxy.enabled);
+        assert_eq!(cleared_url.proxy.url, None);
+        assert_eq!(cleared_url.proxy.username, None);
+        assert!(!cleared_url.proxy.has_password);
+        let rt_empty = storage.get_proxy_runtime_config().await.expect("rt empty");
+        assert_eq!(rt_empty.url, None);
+        assert_eq!(rt_empty.username, None);
+        assert_eq!(rt_empty.password, None);
+
+        // Validation edge cases: empty password, SOCKS5 enabled with username-only, control char in ca_cert_path.
+        let err_empty_pw = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(Some("http://proxy.corp:8080".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        password: Some(Some(String::new())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("empty password must fail");
+        assert!(matches!(err_empty_pw, StorageError::InvalidInput(_)));
+
+        let err_socks5_no_pw = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(true),
+                        url: Some(Some("socks5://proxy.corp:1080".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("enabled socks5 with username-only must fail");
+        assert!(matches!(err_socks5_no_pw, StorageError::InvalidInput(_)));
+
+        let err_ctrl_ca = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        ca_cert_path: Some(Some(PathBuf::from("/etc/ssl/bad\ncacert.pem"))),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("control char in ca_cert_path must fail");
+        assert!(matches!(err_ctrl_ca, StorageError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn save_settings_preserves_or_deletes_proxy_password_safely() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let storage = StorageHandle::open(data_dir.join("proxy.db"))
+            .await
+            .expect("open");
+
+        let secret = "do-not-clobber-pw";
+        let seeded = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(true),
+                        url: Some(Some("http://proxy.corp:8080".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        password: Some(Some(secret.to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("seed");
+        assert!(seeded.proxy.has_password);
+
+        // Calling save_settings with has_password == true must NOT clobber the stored password.
+        let mut modified = seeded.clone();
+        modified.web_ui_port = 5252;
+        storage
+            .save_settings(modified.clone())
+            .await
+            .expect("save preserving password");
+        let reloaded = storage.get_settings(&data_dir).await.expect("reloaded");
+        assert_eq!(reloaded.web_ui_port, 5252);
+        assert!(reloaded.proxy.has_password);
+        assert_eq!(
+            storage
+                .get_proxy_runtime_config()
+                .await
+                .expect("rt")
+                .password
+                .as_deref(),
+            Some(secret)
+        );
+
+        // save_settings rejects inline credentials in DaemonSettings.proxy.url.
+        let mut bad_inline = reloaded.clone();
+        bad_inline.proxy.url = Some(format!(
+            "{}://{}:{}@{}",
+            "http", "alice", "leak", "proxy.corp:8080"
+        ));
+        let err_inline = storage
+            .save_settings(bad_inline)
+            .await
+            .expect_err("inline creds in DaemonSettings must fail");
+        assert!(matches!(err_inline, StorageError::InvalidInput(_)));
+
+        // Calling save_settings with has_password == false deletes SETTING_PROXY_PASSWORD.
+        let mut clear_pw = reloaded.clone();
+        clear_pw.proxy.has_password = false;
+        storage
+            .save_settings(clear_pw)
+            .await
+            .expect("save deleting password");
+        let after_clear = storage.get_settings(&data_dir).await.expect("after clear");
+        assert!(!after_clear.proxy.has_password);
+        assert_eq!(
+            storage
+                .get_proxy_runtime_config()
+                .await
+                .expect("rt")
+                .password,
+            None
+        );
+
+        // Re-seed password, then clear username via save_settings (even if has_password still true) -> deletes password.
+        let reseeded = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        password: Some(Some(secret.to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("reseed");
+        assert!(reseeded.proxy.has_password);
+        let mut clear_user = reseeded;
+        clear_user.proxy.username = None;
+        storage
+            .save_settings(clear_user)
+            .await
+            .expect("save clearing username");
+        let after_user_clear = storage
+            .get_settings(&data_dir)
+            .await
+            .expect("after user clear");
+        assert!(!after_user_clear.proxy.has_password);
+        assert_eq!(
+            storage
+                .get_proxy_runtime_config()
+                .await
+                .expect("rt")
+                .password,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_patch_rejects_password_without_url_initial_and_simultaneous_clear() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let storage = StorageHandle::open(data_dir.join("proxy.db"))
+            .await
+            .expect("open");
+
+        let expected_msg = "proxy.url must be set before saving proxy.password";
+
+        // 1. Initial url == None with password == Some(Some(...)) must be rejected.
+        let err_initial = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        username: Some(Some("alice".to_owned())),
+                        password: Some(Some("orphan-secret".to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("password without initial url must fail");
+        assert!(matches!(
+            err_initial,
+            StorageError::InvalidInput(ref msg) if msg == expected_msg
+        ));
+        assert!(
+            !storage
+                .get_settings(&data_dir)
+                .await
+                .expect("get_settings")
+                .proxy
+                .has_password
+        );
+        assert_eq!(
+            storage
+                .get_proxy_runtime_config()
+                .await
+                .expect("runtime")
+                .password,
+            None
+        );
+
+        // Seed a valid disabled proxy with saved credentials.
+        storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(false),
+                        url: Some(Some("http://proxy.corp:8080".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        password: Some(Some("saved-pw".to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("seed proxy");
+
+        // 2. Simultaneous url: Some(None) + password: Some(Some(...)) must be rejected.
+        let err_simultaneous = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(None),
+                        password: Some(Some("new-orphan-secret".to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("simultaneous url clear and password save must fail");
+        assert!(matches!(
+            err_simultaneous,
+            StorageError::InvalidInput(ref msg) if msg == expected_msg
+        ));
+
+        // Previous valid proxy configuration must remain intact after rollback.
+        let intact = storage.get_proxy_runtime_config().await.expect("intact");
+        assert_eq!(intact.url.as_deref(), Some("http://proxy.corp:8080"));
+        assert_eq!(intact.username.as_deref(), Some("alice"));
+        assert_eq!(intact.password.as_deref(), Some("saved-pw"));
+    }
+
+    #[tokio::test]
+    async fn save_settings_roundtrips_enabled_socks5_with_saved_password() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let storage = StorageHandle::open(data_dir.join("proxy.db"))
+            .await
+            .expect("open");
+
+        let secret = "socks5-saved-secret";
+        let seeded = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(true),
+                        url: Some(Some("socks5://socks.corp:1080".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        password: Some(Some(secret.to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("seed socks5");
+        assert!(seeded.proxy.enabled);
+        assert_eq!(
+            seeded.proxy.url.as_deref(),
+            Some("socks5://socks.corp:1080")
+        );
+        assert_eq!(seeded.proxy.username.as_deref(), Some("alice"));
+        assert!(seeded.proxy.has_password);
+
+        let mut updated = seeded;
+        updated.web_ui_port = 5353;
+        storage
+            .save_settings(updated.clone())
+            .await
+            .expect("save_settings socks5 roundtrip");
+
+        let reloaded = storage.get_settings(&data_dir).await.expect("reloaded");
+        assert_eq!(reloaded, updated);
+        assert!(reloaded.proxy.enabled);
+        assert_eq!(
+            reloaded.proxy.url.as_deref(),
+            Some("socks5://socks.corp:1080")
+        );
+        assert_eq!(reloaded.proxy.username.as_deref(), Some("alice"));
+        assert!(reloaded.proxy.has_password);
+
+        let runtime = storage
+            .get_proxy_runtime_config()
+            .await
+            .expect("runtime config");
+        assert!(runtime.enabled);
+        assert_eq!(runtime.url.as_deref(), Some("socks5://socks.corp:1080"));
+        assert_eq!(runtime.username.as_deref(), Some("alice"));
+        assert_eq!(runtime.password.as_deref(), Some(secret));
+    }
+
+    #[tokio::test]
+    async fn proxy_password_preserves_leading_and_trailing_whitespace() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let storage = StorageHandle::open(data_dir.join("proxy.db"))
+            .await
+            .expect("open");
+
+        let padded_secret = "   secret   ";
+        let patched = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(true),
+                        url: Some(Some("http://proxy.corp:8080".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        password: Some(Some(padded_secret.to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("apply padded password");
+
+        assert!(patched.proxy.has_password);
+        let runtime = storage
+            .get_proxy_runtime_config()
+            .await
+            .expect("runtime config");
+        assert_eq!(runtime.password.as_deref(), Some(padded_secret));
+    }
+
+    #[tokio::test]
+    async fn proxy_inline_user_only_url_clears_saved_password_while_non_inline_pivots_reject() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let storage = StorageHandle::open(data_dir.join("proxy.db"))
+            .await
+            .expect("open");
+
+        let secret = "saved-pivot-secret";
+        storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(true),
+                        url: Some(Some("http://a:8080".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        password: Some(Some(secret.to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("seed proxy");
+
+        let expected_pivot_msg = "Changing proxy URL or username while a password is saved requires supplying a new password or explicitly clearing saved credentials.";
+
+        // Direct non-inline URL change with password: None STILL fails the anti-exfiltration pivot guard.
+        let err_url_pivot = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(Some("http://b:8080".to_owned())),
+                        password: None,
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("non-inline URL pivot must fail");
+        assert!(matches!(
+            err_url_pivot,
+            StorageError::InvalidInput(ref msg) if msg == expected_pivot_msg
+        ));
+
+        // Direct explicit username change with password: None STILL fails the anti-exfiltration pivot guard.
+        let err_user_pivot = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        username: Some(Some("bob".to_owned())),
+                        password: None,
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("explicit username pivot must fail");
+        assert!(matches!(
+            err_user_pivot,
+            StorageError::InvalidInput(ref msg) if msg == expected_pivot_msg
+        ));
+
+        // Empty explicit username must still be rejected.
+        let err_empty_username = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        username: Some(Some(String::new())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect_err("empty username must fail");
+        assert!(matches!(err_empty_username, StorageError::InvalidInput(_)));
+
+        // Saved credentials remain completely intact after rejected attempts.
+        let intact = storage.get_proxy_runtime_config().await.expect("intact");
+        assert_eq!(intact.url.as_deref(), Some("http://a:8080"));
+        assert_eq!(intact.username.as_deref(), Some("alice"));
+        assert_eq!(intact.password.as_deref(), Some(secret));
+
+        // Inline user-only URL (`http://bob@host:8080`) clears any previously stored password cleanly.
+        let after_inline_bob = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(Some("http://bob@host:8080".to_owned())),
+                        password: None,
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("inline user-only URL must clear old password cleanly");
+        assert_eq!(
+            after_inline_bob.proxy.url.as_deref(),
+            Some("http://host:8080")
+        );
+        assert_eq!(after_inline_bob.proxy.username.as_deref(), Some("bob"));
+        assert!(!after_inline_bob.proxy.has_password);
+        let rt_bob = storage.get_proxy_runtime_config().await.expect("rt bob");
+        assert_eq!(rt_bob.url.as_deref(), Some("http://host:8080"));
+        assert_eq!(rt_bob.username.as_deref(), Some("bob"));
+        assert_eq!(rt_bob.password, None);
+
+        // Re-seed saved password on http://a:8080 for alice, then switch via inline same-user
+        // changed-host URL (`http://alice@b:8080`): clears old password cleanly with zero leak risk.
+        storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(Some("http://a:8080".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        password: Some(Some(secret.to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("re-seed proxy");
+
+        let after_inline_host = storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        url: Some(Some("http://alice@b:8080".to_owned())),
+                        password: None,
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("inline same-user changed-host URL must clear old password cleanly");
+        assert_eq!(
+            after_inline_host.proxy.url.as_deref(),
+            Some("http://b:8080")
+        );
+        assert_eq!(after_inline_host.proxy.username.as_deref(), Some("alice"));
+        assert!(!after_inline_host.proxy.has_password);
+        let rt_host = storage.get_proxy_runtime_config().await.expect("rt host");
+        assert_eq!(rt_host.url.as_deref(), Some("http://b:8080"));
+        assert_eq!(rt_host.username.as_deref(), Some("alice"));
+        assert_eq!(rt_host.password, None);
+    }
+
+    #[tokio::test]
+    async fn get_proxy_runtime_config_fails_closed_on_tampered_invalid_proxy_url() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let db_path = data_dir.join("proxy.db");
+        let storage = StorageHandle::open(&db_path).await.expect("open");
+
+        // Seed a valid active proxy configuration first, then close and manually tamper on disk.
+        storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(true),
+                        url: Some(Some("http://proxy.corp:8080".to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("seed valid proxy");
+        storage.close().await.expect("close before tamper");
+
+        let raw_secret = "tampered-inline-secret";
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite open");
+            let tampered_json =
+                serde_json::to_string(&Some("socks4://127.0.0.1:1080")).expect("json");
+            conn.execute(
+                "UPDATE daemon_settings SET value_json = ?1 WHERE key = 'proxy_url'",
+                [tampered_json],
+            )
+            .expect("tamper proxy_url");
+        }
+
+        let reopened = StorageHandle::open(&db_path).await.expect("reopen");
+        let err = reopened
+            .get_proxy_runtime_config()
+            .await
+            .expect_err("active tampered socks4 proxy_url must fail closed");
+        assert!(matches!(
+            err,
+            StorageError::InvalidInput(ref msg) if msg == "stored proxy_url is invalid"
+        ));
+
+        // Verify raw URL/secrets are never echoed in the error even if tampered with inline creds.
+        reopened
+            .set_setting_json(
+                "proxy_url",
+                json!(format!("socks4://alice:{raw_secret}@127.0.0.1:1080")),
+            )
+            .await
+            .expect("set tampered secret url");
+        let err_secret = reopened
+            .get_proxy_runtime_config()
+            .await
+            .expect_err("tampered inline-cred socks4 proxy_url must fail closed");
+        let err_display = err_secret.to_string();
+        assert!(matches!(
+            err_secret,
+            StorageError::InvalidInput(ref msg) if msg == "stored proxy_url is invalid"
+        ));
+        assert!(!err_display.contains("socks4"));
+        assert!(!err_display.contains(raw_secret));
+
+        // Inactive (proxy_enabled = false) does not fail closed and allows recovery.
+        reopened
+            .set_setting_json("proxy_enabled", json!(false))
+            .await
+            .expect("disable proxy");
+        let inactive = reopened
+            .get_proxy_runtime_config()
+            .await
+            .expect("inactive tampered proxy should not error");
+        assert!(!inactive.is_active());
+    }
+
+    #[tokio::test]
+    async fn legacy_settings_blob_ignores_proxy_keys_consistently() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let db_path = data_dir.join("proxy.db");
+        let storage = StorageHandle::open(&db_path).await.expect("open");
+
+        storage
+            .set_setting_json(
+                "daemon_settings",
+                json!({
+                    "web_ui_port": 6666,
+                    "proxy_enabled": true,
+                    "proxy_url": "http://legacy-proxy.invalid:8080",
+                    "proxy_username": "legacy-user",
+                    "proxy_password": "legacy-secret-password",
+                    "proxy_no_proxy": [".legacy.local"],
+                    "proxy_ca_cert_path": "/etc/ssl/legacy-ca.pem"
+                }),
+            )
+            .await
+            .expect("seed legacy blob with proxy keys");
+
+        let settings = storage.get_settings(&data_dir).await.expect("get_settings");
+        assert_eq!(settings.web_ui_port, 6666);
+        assert_eq!(settings.proxy, ProxySettings::default());
+        assert!(!settings.proxy.has_password);
+
+        let runtime = storage
+            .get_proxy_runtime_config()
+            .await
+            .expect("get_proxy_runtime_config");
+        assert_eq!(runtime, ProxyRuntimeConfig::default());
+
+        let ro = ReadOnlyStorage::open(&db_path).expect("open ro");
+        let ro_settings = ro.get_settings(&data_dir).expect("ro get_settings");
+        assert_eq!(ro_settings, settings);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_db_and_wal_shm_files_enforce_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let db_path = data_dir.join("proxy.db");
+        let storage = StorageHandle::open(&db_path).await.expect("open");
+
+        let check_mode = |path: &std::path::Path| {
+            let meta = std::fs::symlink_metadata(path).expect("metadata");
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o600,
+                "expected 0o600 on {}",
+                path.display()
+            );
+        };
+
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+
+        let mut shm_os = db_path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let shm_path = PathBuf::from(shm_os);
+
+        check_mode(&db_path);
+        if wal_path.exists() {
+            check_mode(&wal_path);
+        }
+        if shm_path.exists() {
+            check_mode(&shm_path);
+        }
+
+        // Loosen permissions intentionally, then apply a proxy patch and verify 0o600 is restored.
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen db");
+        if wal_path.exists() {
+            std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen wal");
+        }
+        if shm_path.exists() {
+            std::fs::set_permissions(&shm_path, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen shm");
+        }
+
+        storage
+            .apply_settings_patch(
+                &data_dir,
+                DaemonSettingsPatch {
+                    proxy: Some(ProxySettingsPatch {
+                        enabled: Some(true),
+                        url: Some(Some("http://proxy.corp:8080".to_owned())),
+                        username: Some(Some("alice".to_owned())),
+                        password: Some(Some("unix-secret".to_owned())),
+                        ..ProxySettingsPatch::default()
+                    }),
+                    ..DaemonSettingsPatch::default()
+                },
+            )
+            .await
+            .expect("apply proxy patch");
+
+        check_mode(&db_path);
+        assert!(wal_path.exists(), "expected WAL file after write");
+        assert!(shm_path.exists(), "expected SHM file after write");
+        check_mode(&wal_path);
+        check_mode(&shm_path);
     }
 }

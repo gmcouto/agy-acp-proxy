@@ -9,7 +9,8 @@ use crate::domain::{
     AccountHomeInspection, AccountId, AccountPatch, AccountSummary, AccountTestRequest,
     AccountTestResult, ActiveSessionSummary, ControlError, DaemonSettings, DaemonSettingsPatch,
     DoctorReport, FailoverEventRecord, LoginFlowState, MergedModelEntry, ModelGroupOverride,
-    PoolOverview, RoutingDecision, RoutingError, StartLoginRequest, UiEvent,
+    PoolOverview, ProxyTestRequest, ProxyTestResult, RoutingDecision, RoutingError,
+    StartLoginRequest, UiEvent,
 };
 
 /// Selects eligible backend Antigravity accounts and exposes the merged union model catalog.
@@ -118,6 +119,9 @@ pub trait ControlPlane: Send + Sync {
         &self,
         patch: DaemonSettingsPatch,
     ) -> Result<DaemonSettings, ControlError>;
+
+    /// Tests connectivity to the saved or draft application-wide network proxy.
+    async fn test_proxy(&self, request: ProxyTestRequest) -> Result<ProxyTestResult, ControlError>;
 
     /// Runs diagnostic health checks (and repairs shared/config links when `repair_links` is true).
     async fn doctor(&self, repair_links: bool) -> Result<DoctorReport, ControlError>;

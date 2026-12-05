@@ -824,9 +824,12 @@ pub fn probe_candidate_version_sync_with_timeout(
 ) -> Result<VersionProbeOutput, RuntimeError> {
     let tmp_base = agy_proxy_core::tmp_root(data_dir);
     let temp = IsolatedTempDir::create(&tmp_base)?;
-    let env = build_spawn_env_from_process(EnvMode::VersionProbe {
-        temp_dir: temp.path(),
-    });
+    let env = build_spawn_env_from_process(
+        EnvMode::VersionProbe {
+            temp_dir: temp.path(),
+        },
+        None,
+    );
 
     let mut cmd = Command::new(candidate);
     cmd.arg("--version")

@@ -38,6 +38,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 512;
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_VERSION_OUTPUT_BYTES: usize = 64 * 1024;
 const QUOTA_CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const PROXY_TEST_CONCURRENCY: usize = 2;
 
 /// Live IPC client entry tracked by the daemon for push dispatch and active demand sensing.
 #[derive(Debug, Clone)]
@@ -286,6 +287,8 @@ pub struct DaemonState {
     pub leases: LeaseManager,
     /// Bounded semaphore governing all background `agy` invocations.
     pub background_semaphore: BackgroundAgySemaphore,
+    /// Bounded semaphore limiting concurrent `test_proxy` connectivity probes (2 permits).
+    pub proxy_test_semaphore: Arc<Semaphore>,
     /// Tiered proactive quota probe tracker & planner.
     pub quota_scheduler: QuotaScheduler,
     /// Base scheduler cadence parameters (overlayed dynamically with `DaemonSettings`).
@@ -381,6 +384,7 @@ impl DaemonState {
             router,
             leases: LeaseManager::new(),
             background_semaphore,
+            proxy_test_semaphore: Arc::new(Semaphore::new(PROXY_TEST_CONCURRENCY)),
             quota_scheduler,
             base_scheduler_config: scheduler_cfg,
             event_tx,
@@ -472,6 +476,28 @@ impl DaemonState {
         for sender in senders {
             if let Err(err) = sender.send_push(event.clone()).await {
                 tracing::debug!(conn_id = %sender.conn_id(), error = %err, "skipping closed IPC push target");
+            }
+        }
+    }
+
+    /// Pushes an unsolicited [`IpcPushEvent`] strictly to connected IPC clients with matching `role`.
+    pub async fn push_to_role(&self, role: IpcClientRole, event: IpcPushEvent) {
+        let senders: Vec<IpcConnectionSender> = {
+            let guard = self.ipc_connections.read().await;
+            guard
+                .values()
+                .filter(|c| c.info.client_role == role)
+                .map(|c| c.sender.clone())
+                .collect()
+        };
+        for sender in senders {
+            if let Err(err) = sender.send_push(event.clone()).await {
+                tracing::debug!(
+                    conn_id = %sender.conn_id(),
+                    role = ?role,
+                    error = %err,
+                    "skipping closed IPC push target"
+                );
             }
         }
     }
@@ -978,6 +1004,7 @@ fn probe_candidate_version_with_env(
         EnvMode::VersionProbe {
             temp_dir: temp.path(),
         },
+        None,
         cfg!(target_os = "linux"),
         cfg!(windows),
         |p| p.exists(),

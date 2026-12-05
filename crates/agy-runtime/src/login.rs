@@ -9,7 +9,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use agy_proxy_core::{
-    ANTIGRAVITY_APP_DATA_DIR, AuthorizationUrlKind, ParsedGoogleOAuthUrl,
+    ANTIGRAVITY_APP_DATA_DIR, AuthorizationUrlKind, ParsedGoogleOAuthUrl, ProxyRuntimeConfig,
     parse_google_oauth_authorization_url, validate_oauth_submission_for_flow,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -87,9 +87,17 @@ pub fn spawn_login_process(
     gemini_home: &Path,
     tmp_root: &Path,
     extra_args: &[OsString],
+    proxy: Option<&ProxyRuntimeConfig>,
 ) -> Result<LoginProcessHandle, RuntimeError> {
     let base_env: Vec<(String, String)> = std::env::vars().collect();
-    spawn_login_process_with_env(executable, gemini_home, tmp_root, &base_env, extra_args)
+    spawn_login_process_with_env(
+        executable,
+        gemini_home,
+        tmp_root,
+        &base_env,
+        extra_args,
+        proxy,
+    )
 }
 
 /// Spawns `agy acp --gemini-dir <home> --app-data-dir antigravity-acp --login` using an explicit
@@ -101,6 +109,7 @@ pub fn spawn_login_process_with_env(
     tmp_root: &Path,
     base_env: &[(String, String)],
     extra_args: &[OsString],
+    proxy: Option<&ProxyRuntimeConfig>,
 ) -> Result<LoginProcessHandle, RuntimeError> {
     let isolated_temp = IsolatedTempDir::create(tmp_root)?;
     let env = build_spawn_env_for_platform(
@@ -109,6 +118,7 @@ pub fn spawn_login_process_with_env(
             gemini_home,
             temp_dir: isolated_temp.path(),
         },
+        proxy,
         cfg!(target_os = "linux"),
         cfg!(windows),
         |p| p.exists(),
@@ -648,10 +658,13 @@ mod tests {
             },
         )
         .unwrap();
-        let env = build_spawn_env_from_process(EnvMode::Login {
-            gemini_home: &work_dir,
-            temp_dir: iso.path(),
-        });
+        let env = build_spawn_env_from_process(
+            EnvMode::Login {
+                gemini_home: &work_dir,
+                temp_dir: iso.path(),
+            },
+            None,
+        );
 
         #[cfg(windows)]
         let (exe, args): (&str, Vec<&str>) = (
@@ -727,10 +740,13 @@ mod tests {
         )
         .unwrap();
         let iso_path = iso.path().to_path_buf();
-        let env = build_spawn_env_from_process(EnvMode::Login {
-            gemini_home: &work_dir,
-            temp_dir: &iso_path,
-        });
+        let env = build_spawn_env_from_process(
+            EnvMode::Login {
+                gemini_home: &work_dir,
+                temp_dir: &iso_path,
+            },
+            None,
+        );
 
         #[cfg(windows)]
         let (exe, args): (&str, Vec<&str>) = (
@@ -807,10 +823,13 @@ mod tests {
         )
         .expect("create isolated temp");
         let iso_path = iso.path().to_path_buf();
-        let env = build_spawn_env_from_process(EnvMode::Login {
-            gemini_home: &work_dir,
-            temp_dir: &iso_path,
-        });
+        let env = build_spawn_env_from_process(
+            EnvMode::Login {
+                gemini_home: &work_dir,
+                temp_dir: &iso_path,
+            },
+            None,
+        );
 
         let cwd = iso_path.clone();
         let mut process =

@@ -63,6 +63,12 @@ static RESETS_IN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\bResets in ((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)").ok());
 static GO_DURATION_PART_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)").ok());
+static PROXY_407_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\bhttp(?:/\d(?:\.\d)?)?\s+407\b|\b(?:status(?:\s+code)?|code|error)\s*[:=\s]\s*407\b|\b407\s+proxy\b|\(407\))",
+    )
+    .ok()
+});
 
 /// File identity captured on `<shared_root>/conversations/<sessionId>.db` to verify continuity
 /// across a turn without accepting swapped or linked session DB files.
@@ -427,14 +433,57 @@ pub fn classify_step_and_stop_reason(
     }
 }
 
+const PROXY_OR_TRANSPORT_MARKERS: &[&str] = &[
+    "proxyconnect",
+    "socks connect",
+    "socks5",
+    "proxy authentication required",
+    "bad proxy",
+    "unsupported proxy",
+    "connectex",
+    "connection refused",
+    "connection reset by peer",
+    "forcibly closed by the remote host",
+    "no route to host",
+    "network is unreachable",
+    "i/o timeout",
+    "unexpected eof",
+    "dial tcp",
+    "tls handshake timeout",
+    "x509:",
+    "failed to verify certificate",
+    "no such host",
+];
+
+/// Returns `true` when `message` indicates a proxy or network-transport error rather than an
+/// upstream Google account authentication failure.
+///
+/// Guards [`classify_rpc_auth_error`] so JSON-RPC `-32000` errors caused by an unreachable,
+/// misconfigured, or auth-failing proxy never mark pool accounts `Unauthenticated` or remove the
+/// T3 Drop-In sentinel.
+pub fn is_proxy_or_transport_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if PROXY_OR_TRANSPORT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    PROXY_407_RE.as_ref().is_some_and(|re| re.is_match(message))
+}
+
 /// Classifies upstream JSON-RPC error `(code, message)` responses for sign-in / subscription errors
 /// (`-32000`, `-32603` starting with `"No browser is available here"`, or containing
-/// `"SUBSCRIPTION_REQUIRED"`).
+/// `"SUBSCRIPTION_REQUIRED"`), excluding proxy and network-transport failures detected by
+/// [`is_proxy_or_transport_error`].
 pub fn classify_rpc_auth_error(code: i64, message: &str) -> Option<TurnOutcomeClassification> {
     if message.contains("SUBSCRIPTION_REQUIRED") {
         return Some(TurnOutcomeClassification::AccountAuthFailed {
             subscription_required: true,
         });
+    }
+    if is_proxy_or_transport_error(message) {
+        return None;
     }
     if code == -32000 || (code == -32603 && message.starts_with("No browser is available here")) {
         return Some(TurnOutcomeClassification::AccountAuthFailed {
@@ -1507,5 +1556,89 @@ mod tests {
             inspect_turn_outcome(&shared, &base_present, Some("end_turn"), false, None),
             Err(QuotaError::UntrustedSessionPath(_))
         ));
+    }
+
+    #[test]
+    fn classify_rpc_auth_error_ignores_proxy_and_transport_failures_while_keeping_real_auth_errors()
+    {
+        let transport_messages = [
+            "Post \"https://oauth2.googleapis.com/token\": proxyconnect tcp: dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it.",
+            "socks connect tcp 127.0.0.1:1080->oauth2.googleapis.com:443: EOF",
+            "SOCKS5 handshake failed: authentication rejected",
+            "Proxy Authentication Required (407)",
+            "HTTP 407 from upstream proxy",
+            "HTTP/1.1 407",
+            "status=407",
+            "(407)",
+            "407 Proxy error",
+            "Bad Proxy response during tunnel setup",
+            "connectex: No connection could be made",
+            "dial tcp 127.0.0.1:3128: connection refused",
+            "dial tcp 10.0.0.5:8080: no route to host",
+            "dial tcp 127.0.0.1:8080: i/o timeout",
+            "read tcp 127.0.0.1:8080: unexpected EOF",
+            "net/http: TLS handshake timeout",
+            "dial tcp: network is unreachable",
+            "x509: certificate signed by unknown authority",
+            "tls: failed to verify certificate",
+            "wsarecv: An existing connection was forcibly closed by the remote host.",
+        ];
+
+        for msg in transport_messages {
+            assert!(
+                is_proxy_or_transport_error(msg),
+                "expected transport/proxy error detection for: {msg}"
+            );
+            assert_eq!(
+                classify_rpc_auth_error(-32000, msg),
+                None,
+                "proxy/transport -32000 must NOT mark account unauthenticated: {msg}"
+            );
+        }
+
+        // Incidental `407` tokens or numeric substrings containing `407` must not false-positive.
+        for non_proxy_407_msg in [
+            "Authentication required (request 40721)",
+            "Authentication required (req_407)",
+            "Authentication required at 12:34:56.407 UTC",
+        ] {
+            assert!(
+                !is_proxy_or_transport_error(non_proxy_407_msg),
+                "incidental 407 must NOT trigger proxy error detection: {non_proxy_407_msg}"
+            );
+            assert_eq!(
+                classify_rpc_auth_error(-32000, non_proxy_407_msg),
+                Some(TurnOutcomeClassification::AccountAuthFailed {
+                    subscription_required: false,
+                }),
+                "incidental 407 must still classify as AccountAuthFailed: {non_proxy_407_msg}"
+            );
+        }
+
+        // Real auth and subscription errors continue classifying identically.
+        assert_eq!(
+            classify_rpc_auth_error(-32000, "Authentication required"),
+            Some(TurnOutcomeClassification::AccountAuthFailed {
+                subscription_required: false,
+            })
+        );
+        assert_eq!(
+            classify_rpc_auth_error(-32603, "No browser is available here"),
+            Some(TurnOutcomeClassification::AccountAuthFailed {
+                subscription_required: false,
+            })
+        );
+        assert_eq!(
+            classify_rpc_auth_error(-32000, "SUBSCRIPTION_REQUIRED: upgrade plan"),
+            Some(TurnOutcomeClassification::AccountAuthFailed {
+                subscription_required: true,
+            })
+        );
+        assert_eq!(
+            classify_rpc_auth_error(-32603, "SUBSCRIPTION_REQUIRED: plan expired"),
+            Some(TurnOutcomeClassification::AccountAuthFailed {
+                subscription_required: true,
+            })
+        );
     }
 }

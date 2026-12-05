@@ -4,6 +4,7 @@ pub mod constants;
 pub mod domain;
 pub mod ipc_dto;
 pub mod paths;
+pub mod proxy;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod traits;
@@ -758,5 +759,683 @@ mod tests {
     fn test_support_resolves_mock_agy_binary() {
         let bin = resolve_mock_agy_bin().expect("resolve mock-agy");
         assert!(bin.is_file(), "expected mock-agy at {}", bin.display());
+    }
+
+    #[test]
+    fn debug_impls_redact_proxy_passwords_and_inline_userinfo() {
+        let explicit_secret = "explicit-super-secret-proxy-pw-9876";
+        let inline_secret = "inline-super-secret-proxy-pw-4321";
+        let inline_url = format!("http://alice:{inline_secret}@proxy.corp.local:8080");
+        let malformed_inline_url = format!("socks4://bob:{inline_secret}@bad host:1080");
+
+        let parsed = validate_and_normalize_proxy_url(&inline_url).expect("parse inline proxy url");
+        let rendered_parsed = format!("{parsed:?}");
+        assert!(!rendered_parsed.contains(inline_secret));
+        assert!(rendered_parsed.contains("Some(\"[REDACTED]\")"));
+
+        let patch = ProxySettingsPatch {
+            enabled: Some(true),
+            url: Some(Some(inline_url.clone())),
+            username: Some(Some("alice".to_owned())),
+            password: Some(Some(explicit_secret.to_owned())),
+            no_proxy: Some(vec![".corp.local".to_owned()]),
+            ca_cert_path: Some(Some(PathBuf::from("/etc/ssl/corp.pem"))),
+        };
+        let rendered_patch = format!("{patch:?}");
+        assert!(!rendered_patch.contains(explicit_secret));
+        assert!(!rendered_patch.contains(inline_secret));
+        assert!(rendered_patch.contains("[REDACTED]"));
+
+        let malformed_patch = ProxySettingsPatch {
+            url: Some(Some(malformed_inline_url.clone())),
+            password: Some(Some(explicit_secret.to_owned())),
+            ..Default::default()
+        };
+        let rendered_malformed_patch = format!("{malformed_patch:?}");
+        assert!(!rendered_malformed_patch.contains(explicit_secret));
+        assert!(!rendered_malformed_patch.contains(inline_secret));
+        assert!(rendered_malformed_patch.contains("[REDACTED]"));
+
+        let runtime_cfg = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some(inline_url.clone()),
+            username: Some("alice".to_owned()),
+            password: Some(explicit_secret.to_owned()),
+            no_proxy: vec![".corp.local".to_owned()],
+            ca_cert_path: Some(PathBuf::from("/etc/ssl/corp.pem")),
+        };
+        let rendered_runtime = format!("{runtime_cfg:?}");
+        assert!(!rendered_runtime.contains(explicit_secret));
+        assert!(!rendered_runtime.contains(inline_secret));
+        assert!(rendered_runtime.contains("[REDACTED]"));
+
+        let test_req = ProxyTestRequest {
+            url: Some(inline_url.clone()),
+            username: Some("alice".to_owned()),
+            password: Some(explicit_secret.to_owned()),
+            use_saved_password: false,
+            ca_cert_path: None,
+        };
+        let rendered_test_req = format!("{test_req:?}");
+        assert!(!rendered_test_req.contains(explicit_secret));
+        assert!(!rendered_test_req.contains(inline_secret));
+        assert!(rendered_test_req.contains("[REDACTED]"));
+
+        let ipc_update = IpcRequest::UpdateSettings {
+            patch: DaemonSettingsPatch {
+                proxy: Some(patch),
+                ..Default::default()
+            },
+        };
+        let rendered_ipc_update = format!("{ipc_update:?}");
+        assert!(!rendered_ipc_update.contains(explicit_secret));
+        assert!(!rendered_ipc_update.contains(inline_secret));
+        assert!(rendered_ipc_update.contains("UpdateSettings"));
+        assert!(rendered_ipc_update.contains("[REDACTED]"));
+
+        let ipc_test = IpcRequest::TestProxy { request: test_req };
+        let rendered_ipc_test = format!("{ipc_test:?}");
+        assert!(!rendered_ipc_test.contains(explicit_secret));
+        assert!(!rendered_ipc_test.contains(inline_secret));
+        assert!(rendered_ipc_test.contains("TestProxy"));
+        assert!(rendered_ipc_test.contains("[REDACTED]"));
+
+        let ipc_resp = IpcResponse::RuntimeProxyConfig(runtime_cfg);
+        let rendered_ipc_resp = format!("{ipc_resp:?}");
+        assert!(!rendered_ipc_resp.contains(explicit_secret));
+        assert!(!rendered_ipc_resp.contains(inline_secret));
+        assert!(rendered_ipc_resp.contains("RuntimeProxyConfig"));
+        assert!(rendered_ipc_resp.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn proxy_url_validation_normalizes_schemes_hosts_ports_and_userinfo() {
+        // Default ports & case normalization
+        let http = validate_and_normalize_proxy_url("  HTTP://PROXY.CORP.LOCAL  ")
+            .expect("valid http default port");
+        assert_eq!(http.scheme, ProxyScheme::Http);
+        assert_eq!(http.host, "proxy.corp.local");
+        assert_eq!(http.port, 80);
+        assert_eq!(http.canonical_url, "http://proxy.corp.local:80");
+        assert!(!http.normalized_from_socks5h);
+        assert_eq!(http.extracted_username, None);
+        assert_eq!(http.extracted_password, None);
+
+        let https = validate_and_normalize_proxy_url("https://Proxy.Corp:8443/")
+            .expect("valid https trailing slash");
+        assert_eq!(https.scheme, ProxyScheme::Https);
+        assert_eq!(https.host, "proxy.corp");
+        assert_eq!(https.port, 8443);
+        assert_eq!(https.canonical_url, "https://proxy.corp:8443");
+
+        let https_default =
+            validate_and_normalize_proxy_url("https://proxy.corp").expect("valid https default");
+        assert_eq!(https_default.port, 443);
+        assert_eq!(https_default.canonical_url, "https://proxy.corp:443");
+
+        // socks5h normalization + IPv6 single-bracketing
+        let socks5h =
+            validate_and_normalize_proxy_url("SOCKS5H://[::1]").expect("valid socks5h ipv6");
+        assert_eq!(socks5h.scheme, ProxyScheme::Socks5);
+        assert_eq!(socks5h.host, "::1");
+        assert_eq!(socks5h.port, 1080);
+        assert_eq!(socks5h.canonical_url, "socks5://[::1]:1080");
+        assert!(socks5h.normalized_from_socks5h);
+
+        // Non-special socks5 domain lowercasing
+        let socks5_upper = validate_and_normalize_proxy_url("socks5://PROXY.EXAMPLE.COM:1081")
+            .expect("valid socks5 upper host");
+        assert_eq!(socks5_upper.scheme, ProxyScheme::Socks5);
+        assert_eq!(socks5_upper.host, "proxy.example.com");
+        assert_eq!(socks5_upper.port, 1081);
+        assert_eq!(
+            socks5_upper.canonical_url,
+            "socks5://proxy.example.com:1081"
+        );
+        assert!(!socks5_upper.normalized_from_socks5h);
+
+        // RFC 3986 percent-decode + encode round-trip without double-encoding
+        let encoded_inline = format!(
+            "{}://{}:{}@{}",
+            "http", "user%40corp", "p%3As%25w%2Fd%3Fa%23b%20%5Bx%5D", "proxy.corp:3128"
+        );
+        let ep = validate_and_normalize_proxy_url(&encoded_inline).expect("valid encoded creds");
+        assert_eq!(ep.canonical_url, "http://proxy.corp:3128");
+        assert_eq!(ep.extracted_username.as_deref(), Some("user@corp"));
+        assert_eq!(ep.extracted_password.as_deref(), Some("p:s%w/d?a#b [x]"));
+
+        let cfg = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some(ep.canonical_url.clone()),
+            username: ep.extracted_username.clone(),
+            password: ep.extracted_password.clone(),
+            no_proxy: Vec::new(),
+            ca_cert_path: None,
+        };
+        assert_eq!(
+            cfg.effective_env_url().as_deref(),
+            Some(encoded_inline.as_str())
+        );
+        let reparsed =
+            validate_and_normalize_proxy_url(cfg.effective_env_url().as_deref().expect("env url"))
+                .expect("reparse effective url");
+        assert_eq!(reparsed.extracted_username, ep.extracted_username);
+        assert_eq!(reparsed.extracted_password, ep.extracted_password);
+
+        // IPv6 with credentials never double-brackets
+        let ipv6_cfg = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some("socks5://[::1]:1080".to_owned()),
+            username: Some("alice".to_owned()),
+            password: Some("p@ss".to_owned()),
+            no_proxy: Vec::new(),
+            ca_cert_path: None,
+        };
+        assert_eq!(
+            ipv6_cfg.effective_env_url().as_deref(),
+            Some("socks5://alice:p%40ss@[::1]:1080")
+        );
+
+        // Reject socks4 / socks4a with specific guidance
+        for s4 in ["socks4://127.0.0.1:1080", "socks4a://proxy.corp:1080"] {
+            let err = validate_and_normalize_proxy_url(s4).expect_err("socks4 rejected");
+            assert!(err.contains("SOCKS4/SOCKS4a"), "unexpected err: {err}");
+        }
+
+        // Reject invalid schemes, non-special opaque hosts, port 0, paths, queries, fragments,
+        // control chars, whitespace, bad percent-encoding, and bad inline credentials.
+        for invalid in [
+            "",
+            "   ",
+            "ftp://proxy.corp:21",
+            "http://proxy.corp:0",
+            "socks5://proxy.corp:0",
+            "http://proxy.corp:8080/path",
+            "socks5://proxy.corp:1080/sub",
+            "http://proxy.corp:8080?a=1",
+            "http://proxy.corp:8080?",
+            "http://proxy.corp:8080#frag",
+            "http://proxy.corp:8080#",
+            "socks5://a%20b:1080",
+            "socks5://[fe80::1%25eth0]:1080",
+            "socks5://bad!host:1080",
+            "socks5://-bad.corp:1080",
+            "socks5://bad..corp:1080",
+            "socks5:proxy.corp:1080",
+            "http:proxy.corp:8080",
+            "http:///proxy.corp:8080",
+            "http://\\proxy.corp:8080",
+            "http:@proxy.corp:8080",
+            "socks5://proxy.corp\\:1080",
+            "http://proxy.corp:8080\r\n",
+            "http://proxy.corp:8080\n",
+            "http://proxy.corp:8080\t",
+            "http://proxy.corp:8080\0",
+            "http://proxy corp:8080",
+            "http://user%ZZ:pass@proxy.corp:8080",
+            "http://user:pass%2@proxy.corp:8080",
+            "http://user:pass%FF@proxy.corp:8080",
+            "http://user:@proxy.corp:8080",
+            "http://:pass@proxy.corp:8080",
+            "http://user%3Acolon:pass@proxy.corp:8080",
+            "http://user:p%0D%0Aass@proxy.corp:8080",
+        ] {
+            let err = validate_and_normalize_proxy_url(invalid)
+                .expect_err(&format!("expected rejection for {invalid:?}"));
+            assert!(
+                !err.contains("pass%2") && !err.contains("p%0D%0Aass"),
+                "error leaked raw secret: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_credential_validation_enforces_scheme_and_length_rules() {
+        // Valid cases
+        assert!(validate_proxy_credentials(Some(ProxyScheme::Http), None, None, true).is_ok());
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Http), Some("alice"), None, true).is_ok()
+        );
+        assert!(
+            validate_proxy_credentials(
+                Some(ProxyScheme::Socks5),
+                Some("alice:domain"),
+                Some("secret"),
+                true
+            )
+            .is_ok()
+        );
+        // Staging SOCKS5 username while disabled is allowed
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Socks5), Some("alice"), None, false)
+                .is_ok()
+        );
+
+        // Password without username always rejected
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Http), None, Some("secret"), false)
+                .is_err()
+        );
+        // Enabled SOCKS5 username without password rejected
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Socks5), Some("alice"), None, true)
+                .is_err()
+        );
+        // Empty username or empty password rejected
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Http), Some(""), None, false).is_err()
+        );
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Http), Some("alice"), Some(""), false)
+                .is_err()
+        );
+        // Colon banned in HTTP/HTTPS username
+        assert!(
+            validate_proxy_credentials(
+                Some(ProxyScheme::Http),
+                Some("alice:bob"),
+                Some("secret"),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_proxy_credentials(
+                Some(ProxyScheme::Https),
+                Some("alice:bob"),
+                Some("secret"),
+                true
+            )
+            .is_err()
+        );
+        // Control characters rejected
+        assert!(
+            validate_proxy_credentials(
+                Some(ProxyScheme::Http),
+                Some("alice\r\n"),
+                Some("secret"),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_proxy_credentials(
+                Some(ProxyScheme::Socks5),
+                Some("alice"),
+                Some("sec\0ret"),
+                true
+            )
+            .is_err()
+        );
+
+        // Length caps: SOCKS5 = 255 bytes, HTTP/HTTPS = 1024 bytes
+        let s255 = "a".repeat(MAX_SOCKS5_PROXY_CRED_BYTES);
+        let s256 = "a".repeat(MAX_SOCKS5_PROXY_CRED_BYTES + 1);
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Socks5), Some(&s255), Some(&s255), true)
+                .is_ok()
+        );
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Socks5), Some(&s256), Some("pw"), true)
+                .is_err()
+        );
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Socks5), Some("u"), Some(&s256), true)
+                .is_err()
+        );
+
+        let h1024 = "b".repeat(MAX_HTTP_PROXY_CRED_BYTES);
+        let h1025 = "b".repeat(MAX_HTTP_PROXY_CRED_BYTES + 1);
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Http), Some(&h1024), Some(&h1024), true)
+                .is_ok()
+        );
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Http), Some(&h1025), Some("pw"), true)
+                .is_err()
+        );
+        assert!(
+            validate_proxy_credentials(Some(ProxyScheme::Https), Some("u"), Some(&h1025), true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn no_proxy_normalization_dedups_and_enforces_bounds() {
+        let entries = vec![
+            " LOCALHOST ".to_owned(),
+            "127.0.0.1".to_owned(),
+            "[::1]".to_owned(),
+            "::1".to_owned(),
+            "  ".to_owned(),
+            ".internal.corp".to_owned(),
+            ".INTERNAL.CORP".to_owned(),
+            "10.0.0.0/8".to_owned(),
+        ];
+        let normalized = normalize_no_proxy_entries(&entries).expect("valid no_proxy");
+        assert_eq!(normalized, vec![".internal.corp", "10.0.0.0/8"]);
+
+        let cfg = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some("http://proxy.corp:8080".to_owned()),
+            no_proxy: vec![
+                "[::1]".to_owned(),
+                "LOCALHOST".to_owned(),
+                ".internal.corp".to_owned(),
+                ".INTERNAL.CORP".to_owned(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.effective_no_proxy(),
+            "localhost,127.0.0.1,::1,.internal.corp"
+        );
+
+        // Max entry count (128 allowed, 129 rejected)
+        let ok_128: Vec<String> = (0..MAX_NO_PROXY_ENTRIES)
+            .map(|i| format!("host-{i}.internal"))
+            .collect();
+        assert_eq!(
+            normalize_no_proxy_entries(&ok_128)
+                .expect("128 entries ok")
+                .len(),
+            MAX_NO_PROXY_ENTRIES
+        );
+        let too_many: Vec<String> = (0..=MAX_NO_PROXY_ENTRIES)
+            .map(|i| format!("host-{i}.internal"))
+            .collect();
+        assert!(normalize_no_proxy_entries(&too_many).is_err());
+
+        // Max entry length (255 allowed, 256 rejected)
+        let len_255 = vec!["a".repeat(MAX_NO_PROXY_ENTRY_LEN)];
+        assert!(normalize_no_proxy_entries(&len_255).is_ok());
+        let len_256 = vec!["a".repeat(MAX_NO_PROXY_ENTRY_LEN + 1)];
+        assert!(normalize_no_proxy_entries(&len_256).is_err());
+
+        // Reject delimiters, whitespace, control chars
+        for bad in ["a,b", "a;b", "a b", "a\tb", "a\nb", "a\r\n", "a\0b"] {
+            assert!(
+                normalize_no_proxy_entries(&[bad.to_owned()]).is_err(),
+                "expected rejection for no_proxy entry {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_runtime_fingerprint_is_deterministic_secret_free_and_sensitive() {
+        let disabled_a = ProxyRuntimeConfig::default();
+        let disabled_b = ProxyRuntimeConfig {
+            enabled: false,
+            url: Some("http://proxy.corp:8080".to_owned()),
+            username: Some("alice".to_owned()),
+            password: Some("draft-secret".to_owned()),
+            no_proxy: vec![".corp".to_owned()],
+            ca_cert_path: Some(PathBuf::from("/etc/ssl/ca.pem")),
+        };
+        assert!(!disabled_a.is_active());
+        assert!(!disabled_b.is_active());
+        assert_eq!(disabled_a.effective_env_url(), None);
+        assert_eq!(disabled_b.effective_env_url(), None);
+        assert_eq!(disabled_a.fingerprint(), disabled_b.fingerprint());
+
+        let active_a = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some("socks5h://PROXY.CORP:1080".to_owned()),
+            username: Some("alice".to_owned()),
+            password: Some("my-secret-pw".to_owned()),
+            no_proxy: vec!["[::1]".to_owned(), ".corp".to_owned()],
+            ca_cert_path: None,
+        };
+        let active_equiv = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some("socks5://proxy.corp:1080".to_owned()),
+            username: Some("alice".to_owned()),
+            password: Some("my-secret-pw".to_owned()),
+            no_proxy: vec![".corp".to_owned()],
+            ca_cert_path: None,
+        };
+        let fp_a = active_a.fingerprint();
+        assert_eq!(fp_a.len(), 64);
+        assert!(
+            fp_a.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert!(!fp_a.contains("my-secret-pw"));
+        assert_eq!(fp_a, active_equiv.fingerprint());
+        assert_ne!(fp_a, disabled_a.fingerprint());
+
+        // Changing password, no_proxy, or ca_cert_path changes fingerprint
+        let mut diff_pw = active_equiv.clone();
+        diff_pw.password = Some("other-secret-pw".to_owned());
+        assert_ne!(fp_a, diff_pw.fingerprint());
+
+        let mut diff_no_proxy = active_equiv.clone();
+        diff_no_proxy.no_proxy.push("10.0.0.0/8".to_owned());
+        assert_ne!(fp_a, diff_no_proxy.fingerprint());
+
+        let mut diff_ca = active_equiv.clone();
+        diff_ca.ca_cert_path = Some(PathBuf::from("/etc/ssl/corp.pem"));
+        assert_ne!(fp_a, diff_ca.fingerprint());
+
+        // Redacted projection hides password
+        let redacted = active_a.to_redacted_settings();
+        assert!(redacted.enabled);
+        assert_eq!(redacted.url.as_deref(), Some("socks5://proxy.corp:1080"));
+        assert_eq!(redacted.username.as_deref(), Some("alice"));
+        assert!(redacted.has_password);
+    }
+
+    #[test]
+    fn proxy_ipc_envelopes_and_settings_defaults_roundtrip() {
+        let recycle = IpcEnvelope {
+            id: 0,
+            payload: IpcMessageKind::Push(IpcPushEvent::RecycleUpstreams {
+                reason: "proxy_settings_changed".to_owned(),
+                proxy_fingerprint: "deadbeef".to_owned(),
+            }),
+        };
+        let encoded = serde_json::to_string(&recycle).expect("serialize recycle push");
+        let decoded: IpcEnvelope = serde_json::from_str(&encoded).expect("deserialize recycle");
+        assert_eq!(decoded, recycle);
+
+        let get_proxy = IpcEnvelope {
+            id: 7,
+            payload: IpcMessageKind::Request(IpcRequest::GetRuntimeProxyConfig),
+        };
+        let decoded_req: IpcEnvelope =
+            serde_json::from_str(&serde_json::to_string(&get_proxy).expect("ser")).expect("de");
+        assert_eq!(decoded_req, get_proxy);
+
+        let test_proxy = IpcEnvelope {
+            id: 8,
+            payload: IpcMessageKind::Request(IpcRequest::TestProxy {
+                request: ProxyTestRequest {
+                    url: Some("http://127.0.0.1:8080".to_owned()),
+                    use_saved_password: true,
+                    ..Default::default()
+                },
+            }),
+        };
+        let decoded_test: IpcEnvelope =
+            serde_json::from_str(&serde_json::to_string(&test_proxy).expect("ser")).expect("de");
+        assert_eq!(decoded_test, test_proxy);
+
+        let test_resp = IpcEnvelope {
+            id: 8,
+            payload: IpcMessageKind::Response(IpcResponse::ProxyTest(ProxyTestResult {
+                ok: true,
+                scheme: Some(ProxyScheme::Http),
+                redacted_url: "http://127.0.0.1:8080".to_owned(),
+                latency_ms: 12,
+                stage: "ok".to_owned(),
+                message: "HTTP CONNECT tunnel established".to_owned(),
+            })),
+        };
+        let decoded_resp: IpcEnvelope =
+            serde_json::from_str(&serde_json::to_string(&test_resp).expect("ser")).expect("de");
+        assert_eq!(decoded_resp, test_resp);
+
+        let err_forbidden = IpcEnvelope {
+            id: 9,
+            payload: IpcMessageKind::Response(IpcResponse::Error {
+                code: IpcErrorCode::Forbidden,
+                message: "forbidden".to_owned(),
+            }),
+        };
+        let decoded_err: IpcEnvelope =
+            serde_json::from_str(&serde_json::to_string(&err_forbidden).expect("ser")).expect("de");
+        assert_eq!(decoded_err, err_forbidden);
+
+        let defaults = DaemonSettings::with_defaults(std::path::Path::new("/tmp/agy-data"));
+        assert_eq!(defaults.proxy, ProxySettings::default());
+        assert!(!defaults.proxy.enabled);
+        assert!(!defaults.proxy.has_password);
+    }
+
+    #[test]
+    fn proxy_settings_patch_double_options_roundtrip_none_some_none_and_some_some() {
+        let cases = [
+            ProxySettingsPatch::default(),
+            ProxySettingsPatch {
+                enabled: Some(false),
+                url: Some(None),
+                username: Some(None),
+                password: Some(None),
+                no_proxy: Some(Vec::new()),
+                ca_cert_path: Some(None),
+            },
+            ProxySettingsPatch {
+                enabled: Some(true),
+                url: Some(Some("http://proxy.corp:8080".to_owned())),
+                username: Some(Some("alice".to_owned())),
+                password: Some(Some("s3cr3t".to_owned())),
+                no_proxy: Some(vec![".corp".to_owned()]),
+                ca_cert_path: Some(Some(PathBuf::from("/etc/ssl/corp.pem"))),
+            },
+            // Mixed None, Some(None), and Some(Some(...)) in one patch
+            ProxySettingsPatch {
+                enabled: None,
+                url: None,
+                username: Some(Some("bob".to_owned())),
+                password: Some(None),
+                no_proxy: None,
+                ca_cert_path: Some(None),
+            },
+        ];
+
+        for patch in cases {
+            let encoded = serde_json::to_string(&patch).expect("serialize proxy patch");
+            let decoded: ProxySettingsPatch =
+                serde_json::from_str(&encoded).expect("deserialize proxy patch");
+            assert_eq!(decoded, patch);
+
+            let ipc_req = IpcEnvelope {
+                id: 42,
+                payload: IpcMessageKind::Request(IpcRequest::UpdateSettings {
+                    patch: DaemonSettingsPatch {
+                        proxy: Some(patch.clone()),
+                        ..Default::default()
+                    },
+                }),
+            };
+            let encoded_ipc = serde_json::to_string(&ipc_req).expect("serialize ipc update");
+            let decoded_ipc: IpcEnvelope =
+                serde_json::from_str(&encoded_ipc).expect("deserialize ipc update");
+            assert_eq!(decoded_ipc, ipc_req);
+        }
+
+        // Verify exact wire representation distinguishes omitted (None) vs explicit null (Some(None)).
+        let clear_pw = ProxySettingsPatch {
+            password: Some(None),
+            ..Default::default()
+        };
+        let wire = serde_json::to_string(&clear_pw).expect("serialize clear_pw");
+        assert_eq!(wire, r#"{"password":null}"#);
+        let parsed: ProxySettingsPatch = serde_json::from_str(&wire).expect("parse clear_pw");
+        assert_eq!(parsed.password, Some(None));
+        assert_eq!(parsed.url, None);
+        assert_eq!(parsed.username, None);
+        assert_eq!(parsed.ca_cert_path, None);
+    }
+
+    #[test]
+    fn redact_proxy_url_never_leaks_passwords_with_delimiters_or_without_scheme() {
+        let leaky_cases = [
+            ("http://alice:my/secret@proxy.corp:8080", "my/secret"),
+            ("http://alice:p?w@proxy.corp:8080", "p?w"),
+            ("http://alice:p#w@proxy.corp:8080", "p#w"),
+            ("http://alice:p@ss/word@proxy.corp:8080", "p@ss/word"),
+            ("http://alice:p\\w@proxy.corp:8080", "p\\w"),
+            ("alice:secret@proxy:8080", "secret"),
+            ("http:alice:secret@proxy:8080", "secret"),
+            ("user:secret@http://proxy.corp:8080", "secret"),
+        ];
+
+        for (raw, secret) in leaky_cases {
+            let redacted = redact_proxy_url_for_display(raw);
+            assert!(
+                !redacted.contains(secret)
+                    && !redacted.contains("alice")
+                    && !redacted.contains("word"),
+                "redacted output leaked secret for {raw:?}: {redacted:?}"
+            );
+            assert!(
+                redacted.contains("[REDACTED]"),
+                "expected [REDACTED] marker for {raw:?}, got {redacted:?}"
+            );
+        }
+
+        // Safe malformed URL with '@' strictly in authority still preserves host/suffix.
+        assert_eq!(
+            redact_proxy_url_for_display("socks4://bob:inline-secret@bad host:1080"),
+            "socks4://[REDACTED]@bad host:1080"
+        );
+    }
+
+    #[test]
+    fn effective_env_url_does_not_mix_explicit_and_inline_credentials() {
+        let explicit_user_only = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some("http://alice:oldpw@proxy:8080".to_owned()),
+            username: Some("bob".to_owned()),
+            password: None,
+            no_proxy: Vec::new(),
+            ca_cert_path: None,
+        };
+        let env_url = explicit_user_only
+            .effective_env_url()
+            .expect("effective env url");
+        assert_eq!(env_url, "http://bob@proxy:8080");
+        assert!(!env_url.contains("oldpw"));
+        assert!(!env_url.contains("alice"));
+
+        let explicit_pw_only = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some("http://alice:oldpw@proxy:8080".to_owned()),
+            username: None,
+            password: Some("newpw".to_owned()),
+            no_proxy: Vec::new(),
+            ca_cert_path: None,
+        };
+        let env_url_pw_only = explicit_pw_only
+            .effective_env_url()
+            .expect("effective env url");
+        assert_eq!(env_url_pw_only, "http://proxy:8080");
+        assert!(!env_url_pw_only.contains("oldpw"));
+        assert!(!env_url_pw_only.contains("alice"));
+        assert!(!env_url_pw_only.contains("newpw"));
+
+        let inline_fallback = ProxyRuntimeConfig {
+            enabled: true,
+            url: Some("http://alice:oldpw@proxy:8080".to_owned()),
+            username: None,
+            password: None,
+            no_proxy: Vec::new(),
+            ca_cert_path: None,
+        };
+        assert_eq!(
+            inline_fallback.effective_env_url().as_deref(),
+            Some("http://alice:oldpw@proxy:8080")
+        );
     }
 }

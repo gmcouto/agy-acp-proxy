@@ -7,6 +7,7 @@ pub mod error;
 pub mod home;
 pub mod login;
 pub mod process;
+pub mod proxy_test;
 pub mod shim;
 pub mod t3_settings;
 pub mod temp_dir;
@@ -37,6 +38,7 @@ pub use login::{
     extract_oauth_url_from_login_line, spawn_login_process, spawn_login_process_with_env,
 };
 pub use process::{DEFAULT_SHUTDOWN_GRACE, ManagedAgyProcess, SpawnProcessConfig};
+pub use proxy_test::{DEFAULT_PROXY_TEST_TIMEOUT, test_proxy_connectivity, validate_ca_cert_file};
 pub use shim::{
     ShimInstallResult, ShimLinkKind, T3ProfileSelection, default_t3_state_dir,
     default_t3_state_dir_with, detect_installed_t3_state_dir, detect_installed_t3_state_dir_with,

@@ -102,10 +102,13 @@ where
         client_init: Arc::new(RwLock::new(None)),
         negotiated_gen: Arc::new(RwLock::new(None)),
         new_session_gate: Arc::new(Mutex::new(())),
+        config_refresh_gate: Arc::new(Mutex::new(())),
+        proxy_refresh_gate: Arc::new(Mutex::new(())),
     });
 
     let mut reader = AcpReader::new(BufReader::new(stdin));
     let mut response_tasks: JoinSet<()> = JoinSet::new();
+    let mut push_tasks: JoinSet<()> = JoinSet::new();
     let mut idle_interval = tokio::time::interval(IDLE_TICK_INTERVAL);
     idle_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut push_closed = false;
@@ -140,7 +143,7 @@ where
                 match maybe_push {
                     Some(push) => {
                         let push_state = Arc::clone(&state);
-                        response_tasks.spawn(async move {
+                        push_tasks.spawn(async move {
                             handle_daemon_push(push_state, push).await;
                         });
                     }
@@ -166,14 +169,19 @@ where
                 }
             }
             Some(_) = response_tasks.join_next(), if !response_tasks.is_empty() => {}
+            Some(_) = push_tasks.join_next(), if !push_tasks.is_empty() => {}
         }
     }
 
-    // Clean teardown on stdin EOF: drain every active/idle session actor, finish any
-    // in-flight response tasks, re-drain any actors spawned concurrently before EOF, and
-    // await all session actor join handles before closing stdout.
+    // Clean teardown on stdin EOF: cancel queued background push refreshes (they are unneeded
+    // once stdin closes and `shutdown_all_sessions` drains every upstream child), drain every
+    // active/idle session actor, finish any in-flight client response tasks, re-drain any actors
+    // spawned concurrently before EOF, and await all session actor join handles before closing
+    // stdout.
+    push_tasks.abort_all();
     shutdown_all_sessions(&state).await;
     while response_tasks.join_next().await.is_some() {}
+    while push_tasks.join_next().await.is_some() {}
     shutdown_all_sessions(&state).await;
     drop(state);
     let _ = writer_task.await;
@@ -187,15 +195,109 @@ struct ProxyState {
     client_init: Arc<RwLock<Option<InitializeRequest>>>,
     negotiated_gen: Arc<RwLock<Option<AcpGeneration>>>,
     new_session_gate: Arc<Mutex<()>>,
+    config_refresh_gate: Arc<Mutex<()>>,
+    proxy_refresh_gate: Arc<Mutex<()>>,
+}
+
+async fn dispatch_proxy_recycle(state: &Arc<ProxyState>, reason: &str) {
+    let handles: Vec<SessionActorHandle> = state.sessions.read().await.values().cloned().collect();
+    for handle in handles {
+        let cmd = SessionCommand::RecycleIfStaleProxy {
+            reason: reason.to_owned(),
+        };
+        match handle.tx.try_send(cmd) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                let tx = handle.tx.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, tx.send(cmd)).await;
+                });
+            }
+        }
+    }
 }
 
 async fn handle_daemon_push(state: Arc<ProxyState>, push: IpcPushEvent) {
     match push {
         IpcPushEvent::CatalogOrSettingsUpdated => {
-            let mut cfg = state.ctx.config.write().await;
-            if let Err(err) = cfg.refresh(&state.ctx.bridge).await {
-                tracing::warn!(error = %err, "failed refreshing cached union catalog after push");
+            let _gate = state.config_refresh_gate.lock().await;
+            match tokio::try_join!(
+                state.ctx.bridge.get_settings(),
+                state.ctx.bridge.get_cached_initialize(None),
+                state.ctx.bridge.get_union_model_catalog(),
+            ) {
+                Ok((mut settings, init_snap, catalog)) => {
+                    // Fetch runtime proxy config under `proxy_refresh_gate` AFTER the potentially
+                    // slow `get_cached_initialize` finishes so an older catalog push can never
+                    // clobber a newer `RecycleUpstreams` update.
+                    let _proxy_gate = state.proxy_refresh_gate.lock().await;
+                    match state.ctx.bridge.get_runtime_proxy_config().await {
+                        Ok(runtime_proxy) => {
+                            let proxy_fingerprint = runtime_proxy.fingerprint();
+                            settings.proxy = runtime_proxy.to_redacted_settings();
+                            let proxy_changed = {
+                                let mut cfg = state.ctx.config.write().await;
+                                let changed = cfg.proxy_fingerprint != proxy_fingerprint;
+                                cfg.cached_initialize_json = init_snap.initialize_json;
+                                cfg.agy_version = init_snap.agy_version;
+                                cfg.authenticated_accounts = init_snap.authenticated_accounts;
+                                cfg.settings = settings;
+                                cfg.runtime_proxy = runtime_proxy;
+                                cfg.proxy_fingerprint = proxy_fingerprint;
+                                cfg.catalog = catalog;
+                                changed
+                            };
+                            drop(_proxy_gate);
+                            if proxy_changed {
+                                dispatch_proxy_recycle(&state, "proxy_settings_changed").await;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed refreshing runtime proxy config after catalog push"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed refreshing cached union catalog after push"
+                    );
+                }
             }
+        }
+        IpcPushEvent::RecycleUpstreams {
+            reason,
+            proxy_fingerprint,
+        } => {
+            // Fast path: only fetch runtime proxy config (pure SQLite read; never waits on
+            // `get_cached_initialize` or `config_refresh_gate`) so idle upstreams recycle promptly.
+            let _proxy_gate = state.proxy_refresh_gate.lock().await;
+            let already_current =
+                state.ctx.config.read().await.proxy_fingerprint == proxy_fingerprint;
+            if !already_current {
+                match state.ctx.bridge.get_runtime_proxy_config().await {
+                    Ok(runtime_proxy) => {
+                        let new_fp = runtime_proxy.fingerprint();
+                        let redacted = runtime_proxy.to_redacted_settings();
+                        let mut cfg = state.ctx.config.write().await;
+                        cfg.settings.proxy = redacted;
+                        cfg.runtime_proxy = runtime_proxy;
+                        cfg.proxy_fingerprint = new_fp;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            reason = %reason,
+                            "failed refreshing runtime proxy config before recycle"
+                        );
+                    }
+                }
+            }
+            drop(_proxy_gate);
+            dispatch_proxy_recycle(&state, &reason).await;
         }
         IpcPushEvent::EvictAccountLease { account_id, reason } => {
             let handles: Vec<SessionActorHandle> =
@@ -808,13 +910,17 @@ async fn handle_session_new(
             let account = decision.account;
             guard.track_account_lease(&temp_lease_id, account.id.clone());
 
-            let settings = state.ctx.config.read().await.settings.clone();
+            let (settings, runtime_proxy) = {
+                let cfg = state.ctx.config.read().await;
+                (cfg.settings.clone(), cfg.runtime_proxy.clone())
+            };
             let agy_bin = state.ctx.resolve_agy_binary().await?;
 
             let up = match LiveUpstream::spawn_and_init_expected(
                 &agy_bin,
                 &state.ctx.launch_args,
                 &settings,
+                &runtime_proxy,
                 state.ctx.bridge.data_dir(),
                 &account,
                 &cwd_buf,
@@ -1051,8 +1157,11 @@ async fn handle_session_new(
                 .sessions
                 .write()
                 .await
-                .insert(native_id.clone(), handle);
+                .insert(native_id.clone(), handle.clone());
             state.session_joins.lock().await.insert(native_id, join);
+            let _ = handle.tx.try_send(SessionCommand::RecycleIfStaleProxy {
+                reason: "post_register_proxy_check".to_owned(),
+            });
 
             return Ok(resp_val);
         }
@@ -1134,12 +1243,17 @@ async fn handle_session_load_or_resume(
                 .sessions
                 .write()
                 .await
-                .insert(session_id.clone(), spawned_handle);
+                .insert(session_id.clone(), spawned_handle.clone());
             state
                 .session_joins
                 .lock()
                 .await
                 .insert(session_id, spawned_join);
+            let _ = spawned_handle
+                .tx
+                .try_send(SessionCommand::RecycleIfStaleProxy {
+                    reason: "post_register_proxy_check".to_owned(),
+                });
             Ok(val)
         }
         Err(err) => {
@@ -1255,13 +1369,17 @@ async fn bootstrap_session_load_or_resume(
                 let account = decision.account;
                 guard.track_account_lease(session_id, account.id.clone());
 
-                let settings = state.ctx.config.read().await.settings.clone();
+                let (settings, runtime_proxy) = {
+                    let cfg = state.ctx.config.read().await;
+                    (cfg.settings.clone(), cfg.runtime_proxy.clone())
+                };
                 let agy_bin = state.ctx.resolve_agy_binary().await?;
 
                 let up = match LiveUpstream::spawn_and_init_expected(
                     &agy_bin,
                     &state.ctx.launch_args,
                     &settings,
+                    &runtime_proxy,
                     state.ctx.bridge.data_dir(),
                     &account,
                     &cwd_buf,
@@ -1488,8 +1606,14 @@ async fn handle_session_list(
     ensure_authenticated_accounts(state).await?;
 
     let list_lease_id = format!("list-{}", Uuid::new_v4());
-    let settings = state.ctx.config.read().await.settings.clone();
-    let max_hops = settings.max_failovers_per_turn.max(1);
+    let max_hops = state
+        .ctx
+        .config
+        .read()
+        .await
+        .settings
+        .max_failovers_per_turn
+        .max(1);
     let mut excluded: Vec<AccountId> = Vec::new();
     let client_init = effective_client_init(state).await;
     let expected_gen = *state.negotiated_gen.read().await;
@@ -1521,12 +1645,17 @@ async fn handle_session_list(
             let account = decision.account;
             guard.track_account_lease(&list_lease_id, account.id.clone());
 
+            let (settings, runtime_proxy) = {
+                let cfg = state.ctx.config.read().await;
+                (cfg.settings.clone(), cfg.runtime_proxy.clone())
+            };
             let agy_bin = state.ctx.resolve_agy_binary().await?;
 
             let up = match LiveUpstream::spawn_and_init_expected(
                 &agy_bin,
                 &state.ctx.launch_args,
                 &settings,
+                &runtime_proxy,
                 state.ctx.bridge.data_dir(),
                 &account,
                 &fallback_cwd,
@@ -1646,9 +1775,15 @@ async fn handle_session_list(
 
     // Prune externally deleted sessions whose `<shared_root>/conversations/<id>.db` vanished.
     // Skip pruning whenever `read_dir` encounters a non-`NotFound` I/O / permission error.
-    if let Some(existing_ids) =
-        collect_existing_conversation_ids(&settings.canonical_shared_root).await
-    {
+    let canonical_shared_root = state
+        .ctx
+        .config
+        .read()
+        .await
+        .settings
+        .canonical_shared_root
+        .clone();
+    if let Some(existing_ids) = collect_existing_conversation_ids(&canonical_shared_root).await {
         let _ = state.ctx.bridge.prune_missing_sessions(existing_ids).await;
     }
 
@@ -1692,6 +1827,9 @@ async fn handle_session_fork(
             .lock()
             .await
             .insert(req.session_id.clone(), join);
+        let _ = h.tx.try_send(SessionCommand::RecycleIfStaleProxy {
+            reason: "post_register_proxy_check".to_owned(),
+        });
         h
     };
 
