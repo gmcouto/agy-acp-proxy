@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use agy_proxy_core::{DEFAULT_CLIENT_DRAIN_TIMEOUT_SECS, MAX_CLIENT_DRAIN_TIMEOUT_SECS};
 use clap::{Args, Parser, Subcommand};
 
 /// Top-level CLI parser for `agy-acp-proxy`.
@@ -105,8 +106,31 @@ pub enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Gracefully stop the running daemon via IPC Shutdown.
-    Stop,
+    /// Gracefully stop the running daemon via IPC (draining connected ACP clients by default).
+    Stop {
+        /// Explicitly drain connected `agy-acp-proxy acp` clients before stopping (default behavior).
+        #[arg(long = "drain-clients", conflicts_with = "no_drain_clients")]
+        drain_clients: bool,
+
+        /// Stop only the daemon without draining connected `agy-acp-proxy acp` clients
+        /// (allows same-binary ACP workers to reconnect seamlessly after a fast daemon restart).
+        #[arg(long = "no-drain-clients", conflicts_with = "drain_clients")]
+        no_drain_clients: bool,
+
+        /// Maximum seconds to wait for connected ACP clients to drain cleanly before stopping (0..=120).
+        #[arg(
+            long = "drain-timeout",
+            value_name = "SECS",
+            default_value_t = DEFAULT_CLIENT_DRAIN_TIMEOUT_SECS,
+            value_parser = clap::value_parser!(u64).range(0..=MAX_CLIENT_DRAIN_TIMEOUT_SECS),
+        )]
+        drain_timeout: u64,
+
+        /// After the graceful drain timeout elapses, terminate any remaining daemon-tracked
+        /// `agy-acp-proxy acp` processes verified by PID start time and executable name.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 /// Arguments accepted by `agy-acp-proxy ui`.
@@ -563,10 +587,77 @@ mod tests {
                 .expect("daemon stop")
                 .command,
             Commands::Daemon(DaemonArgs {
-                action: Some(DaemonCommand::Stop),
+                action: Some(DaemonCommand::Stop {
+                    drain_clients: false,
+                    no_drain_clients: false,
+                    drain_timeout: DEFAULT_CLIENT_DRAIN_TIMEOUT_SECS,
+                    force: false,
+                }),
                 ..
             })
         ));
+
+        assert!(matches!(
+            Cli::try_parse_from([
+                "agy-acp-proxy",
+                "daemon",
+                "stop",
+                "--drain-clients",
+                "--drain-timeout",
+                "0",
+                "--force",
+            ])
+            .expect("daemon stop --drain-clients --drain-timeout 0 --force")
+            .command,
+            Commands::Daemon(DaemonArgs {
+                action: Some(DaemonCommand::Stop {
+                    drain_clients: true,
+                    no_drain_clients: false,
+                    drain_timeout: 0,
+                    force: true,
+                }),
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            Cli::try_parse_from([
+                "agy-acp-proxy",
+                "daemon",
+                "stop",
+                "--no-drain-clients",
+                "--drain-timeout",
+                "120",
+            ])
+            .expect("daemon stop --no-drain-clients --drain-timeout 120")
+            .command,
+            Commands::Daemon(DaemonArgs {
+                action: Some(DaemonCommand::Stop {
+                    drain_clients: false,
+                    no_drain_clients: true,
+                    drain_timeout: 120,
+                    force: false,
+                }),
+                ..
+            })
+        ));
+
+        assert!(
+            Cli::try_parse_from(["agy-acp-proxy", "daemon", "stop", "--drain-timeout", "121"])
+                .is_err(),
+            "--drain-timeout above MAX_CLIENT_DRAIN_TIMEOUT_SECS must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agy-acp-proxy",
+                "daemon",
+                "stop",
+                "--drain-clients",
+                "--no-drain-clients",
+            ])
+            .is_err(),
+            "--drain-clients and --no-drain-clients must conflict"
+        );
     }
 
     #[test]

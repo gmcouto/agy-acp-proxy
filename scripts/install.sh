@@ -438,6 +438,41 @@ configure_t3_provider() {
     fi
 }
 
+stop_running_proxy() {
+    candidate_bin="$1"
+    existing_bin="$2"
+
+    if [ -n "${AGY_ACP_PROXY_ACTIVE:-}" ]; then
+        return
+    fi
+
+    help_out="$("${candidate_bin}" daemon stop --help 2>/dev/null || true)"
+    case "$help_out" in
+        *--drain-clients*)
+            if ! "${candidate_bin}" daemon stop --drain-clients --force; then
+                warn "Best-effort stop of running agy-acp-proxy failed; continuing installation."
+            fi
+            return
+            ;;
+    esac
+
+    if [ -x "${existing_bin}" ]; then
+        old_help_out="$("${existing_bin}" daemon stop --help 2>/dev/null || true)"
+        case "$old_help_out" in
+            *--drain-clients*)
+                if ! "${existing_bin}" daemon stop --drain-clients --force; then
+                    warn "Best-effort stop of running agy-acp-proxy failed; continuing installation."
+                fi
+                ;;
+            *)
+                if ! "${existing_bin}" daemon stop; then
+                    warn "Best-effort stop of running agy-acp-proxy failed; continuing installation."
+                fi
+                ;;
+        esac
+    fi
+}
+
 main() {
     parse_args "$@"
     need_cmd uname
@@ -473,6 +508,9 @@ main() {
 
     extracted_bin="${TMP_DIR}/${pkg_dir}/${BIN_NAME}"
     [ -f "$extracted_bin" ] || die "Expected binary not found in archive: ${pkg_dir}/${BIN_NAME}"
+    chmod 755 "$extracted_bin"
+
+    stop_running_proxy "$extracted_bin" "${INSTALL_DIR}/${BIN_NAME}"
 
     mkdir -p "$INSTALL_DIR"
     staging_bin="${INSTALL_DIR}/.${BIN_NAME}.tmp.$$"

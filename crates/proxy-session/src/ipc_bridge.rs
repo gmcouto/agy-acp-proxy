@@ -2,17 +2,23 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use agy_proxy_core::{
     AccountId, AccountRecord, AuthStatus, CachedBinaryKey, CooldownReason, CooldownScope,
-    DaemonSettings, IpcClientRole, IpcPushEvent, IpcRequest, IpcResponse, ModelEntitlement,
-    PersistedSessionState, ProxyRuntimeConfig, QUOTA_GROUP_CLAUDE_GPT, QUOTA_GROUP_GEMINI,
-    RoutingDecision, SwitchReason, TurnOutcomeClassification, UnionModelCatalog,
+    DaemonSettings, ExecutableIdentity, IpcClientRole, IpcPushEvent, IpcRequest, IpcResponse,
+    ModelEntitlement, PROXY_BINARY_VERSION, PersistedSessionState, ProxyRuntimeConfig,
+    QUOTA_GROUP_CLAUDE_GPT, QUOTA_GROUP_GEMINI, RoutingDecision, SwitchReason,
+    TurnOutcomeClassification, UnionModelCatalog, current_executable_identity,
 };
-use agy_proxy_ipc::{BootstrapOptions, IpcClient, RuntimePaths, ensure_daemon_connected_duplex};
+use agy_proxy_ipc::{
+    BootstrapOptions, IpcClient, IpcError, RuntimePaths, ensure_daemon_connected_duplex,
+};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::error::ProxySessionError;
 
@@ -54,20 +60,78 @@ pub struct FailoverLeaseParams {
     pub detail: Option<String>,
 }
 
-/// Thin async wrapper around a duplex [`IpcClient`] talking to `agy-acp-proxy daemon`.
+/// Configuration enabling bounded same-binary daemon reconnect on unexpected IPC disconnect.
+#[derive(Debug, Clone)]
+pub struct ReconnectConfig {
+    /// `$HOME`-independent runtime paths (`daemon.lock`, `daemon.json`, socket/pipe).
+    pub runtime_paths: RuntimePaths,
+    /// Client role used during `Hello` handshake.
+    pub role: IpcClientRole,
+    /// Total time window to poll for a restarting daemon (never auto-spawns a new daemon).
+    pub retry_window: Duration,
+    /// Initial backoff between reconnect attempts.
+    pub initial_backoff: Duration,
+    /// Maximum backoff cap between reconnect attempts.
+    pub max_backoff: Duration,
+    /// Expected `PROXY_BINARY_VERSION` string.
+    pub expected_binary_version: String,
+    /// Startup executable identity for on-disk change & `HelloAck.binary_fingerprint` verification.
+    pub startup_identity: Option<ExecutableIdentity>,
+}
+
+impl ReconnectConfig {
+    /// Builds default same-binary reconnect configuration anchored at `runtime_paths`.
+    pub fn new(runtime_paths: RuntimePaths, role: IpcClientRole) -> Self {
+        Self {
+            runtime_paths,
+            role,
+            retry_window: Duration::from_secs(6),
+            initial_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(250),
+            expected_binary_version: PROXY_BINARY_VERSION.to_owned(),
+            startup_identity: current_executable_identity().cloned(),
+        }
+    }
+}
+
+struct BridgeConnection {
+    client: IpcClient,
+    web_ui_url: Option<String>,
+    conn_gen: u64,
+    last_endpoint: Option<String>,
+    last_auth_token: Option<String>,
+}
+
+struct DaemonBridgeInner {
+    data_dir: PathBuf,
+    conn: RwLock<BridgeConnection>,
+    reconnect_config: Option<ReconnectConfig>,
+    retired: AtomicBool,
+    disconnect_notify: Notify,
+}
+
+/// Thin async wrapper around a reconnectable duplex [`IpcClient`] talking to `agy-acp-proxy daemon`.
 #[derive(Clone)]
 pub struct DaemonBridge {
-    client: IpcClient,
-    data_dir: PathBuf,
-    web_ui_url: Option<String>,
+    inner: Arc<DaemonBridgeInner>,
 }
 
 impl std::fmt::Debug for DaemonBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (web_ui_url, connected, conn_gen) = {
+            let guard = read_bridge_conn(&self.inner.conn);
+            (
+                guard.web_ui_url.clone(),
+                guard.client.is_connected(),
+                guard.conn_gen,
+            )
+        };
         f.debug_struct("DaemonBridge")
-            .field("data_dir", &self.data_dir)
-            .field("web_ui_url", &self.web_ui_url)
-            .field("connected", &self.client.is_connected())
+            .field("data_dir", &self.inner.data_dir)
+            .field("web_ui_url", &web_ui_url)
+            .field("connected", &connected)
+            .field("conn_gen", &conn_gen)
+            .field("retired", &self.is_retired())
             .finish()
     }
 }
@@ -83,6 +147,9 @@ impl DaemonBridge {
             Some(dir) => RuntimePaths::resolve(dir)?,
             None => RuntimePaths::from_env_or_default()?,
         };
+        // Prime the OnceLock startup executable fingerprint off Tokio worker threads.
+        let _ = tokio::task::spawn_blocking(current_executable_identity).await;
+
         let exe_path = std::env::current_exe()?;
         let spawn_args = vec![
             OsString::from("daemon"),
@@ -92,7 +159,7 @@ impl DaemonBridge {
         ];
 
         let bootstrap_options = BootstrapOptions {
-            client_request_timeout: std::time::Duration::from_secs(90),
+            client_request_timeout: Duration::from_secs(90),
             ..BootstrapOptions::default()
         };
         let (connected, push_rx) = ensure_daemon_connected_duplex(
@@ -105,11 +172,26 @@ impl DaemonBridge {
         )
         .await?;
 
+        let web_ui_url =
+            (!connected.discovery.web_ui_url.is_empty()).then_some(connected.discovery.web_ui_url);
+        let data_dir = runtime_paths.data_dir.clone();
+        let reconnect_config = ReconnectConfig::new(runtime_paths, role);
+
         Ok((
             Self {
-                client: connected.client,
-                data_dir: runtime_paths.data_dir,
-                web_ui_url: Some(connected.discovery.web_ui_url),
+                inner: Arc::new(DaemonBridgeInner {
+                    data_dir,
+                    conn: RwLock::new(BridgeConnection {
+                        client: connected.client,
+                        web_ui_url,
+                        conn_gen: 1,
+                        last_endpoint: Some(connected.discovery.ipc_endpoint),
+                        last_auth_token: Some(connected.discovery.auth_token),
+                    }),
+                    reconnect_config: Some(reconnect_config),
+                    retired: AtomicBool::new(false),
+                    disconnect_notify: Notify::new(),
+                }),
             },
             push_rx,
         ))
@@ -118,29 +200,134 @@ impl DaemonBridge {
     /// Constructs a bridge directly from an already-authenticated [`IpcClient`] (for tests).
     pub fn from_parts(client: IpcClient, data_dir: PathBuf, web_ui_url: Option<String>) -> Self {
         Self {
-            client,
-            data_dir,
-            web_ui_url,
+            inner: Arc::new(DaemonBridgeInner {
+                data_dir,
+                conn: RwLock::new(BridgeConnection {
+                    client,
+                    web_ui_url,
+                    conn_gen: 1,
+                    last_endpoint: None,
+                    last_auth_token: None,
+                }),
+                reconnect_config: None,
+                retired: AtomicBool::new(false),
+                disconnect_notify: Notify::new(),
+            }),
+        }
+    }
+
+    /// Constructs a bridge with explicit reconnect configuration for deterministic reconnect tests.
+    pub fn from_parts_with_reconnect(
+        client: IpcClient,
+        web_ui_url: Option<String>,
+        last_endpoint: Option<String>,
+        last_auth_token: Option<String>,
+        reconnect_config: ReconnectConfig,
+    ) -> Self {
+        let data_dir = reconnect_config.runtime_paths.data_dir.clone();
+        Self {
+            inner: Arc::new(DaemonBridgeInner {
+                data_dir,
+                conn: RwLock::new(BridgeConnection {
+                    client,
+                    web_ui_url,
+                    conn_gen: 1,
+                    last_endpoint,
+                    last_auth_token,
+                }),
+                reconnect_config: Some(reconnect_config),
+                retired: AtomicBool::new(false),
+                disconnect_notify: Notify::new(),
+            }),
         }
     }
 
     /// Returns the resolved `<data_dir>` for this daemon connection.
     pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+        &self.inner.data_dir
     }
 
     /// Returns the loopback Web UI base URL (`http://127.0.0.1:<port>`, never containing `#token=`).
-    pub fn web_ui_url(&self) -> Option<&str> {
-        self.web_ui_url.as_deref()
+    pub fn web_ui_url(&self) -> Option<String> {
+        read_bridge_conn(&self.inner.conn).web_ui_url.clone()
     }
 
-    /// Returns `true` while the underlying duplex IPC transport remains open.
+    /// Returns `true` while the bridge is not retired and the underlying duplex IPC transport is open.
     pub fn is_connected(&self) -> bool {
-        self.client.is_connected()
+        !self.is_retired() && read_bridge_conn(&self.inner.conn).client.is_connected()
+    }
+
+    /// Returns `true` once the proxy has decided to retire and stop reconnecting.
+    pub fn is_retired(&self) -> bool {
+        self.inner.retired.load(Ordering::Acquire)
+    }
+
+    /// Permanently marks this bridge as retired so no further reconnect attempts run.
+    pub fn mark_retired(&self) {
+        self.inner.retired.store(true, Ordering::Release);
+    }
+
+    /// Returns the current monotonic connection generation (incremented on every `swap_connection`).
+    pub fn connection_generation(&self) -> u64 {
+        read_bridge_conn(&self.inner.conn).conn_gen
+    }
+
+    /// Fires the disconnect notifier ONLY when `expected_gen` still matches the active connection
+    /// generation (preventing stale disconnect wakeups after a successful reconnect).
+    pub fn notify_disconnect_if_generation(&self, expected_gen: u64) {
+        let current_gen = read_bridge_conn(&self.inner.conn).conn_gen;
+        if current_gen == expected_gen {
+            self.inner.disconnect_notify.notify_one();
+        }
+    }
+
+    /// Returns a future resolved whenever an IPC call on the active connection generation observes
+    /// `IpcError::Disconnected`.
+    pub fn disconnect_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.inner.disconnect_notify.notified()
+    }
+
+    /// Atomically swaps in a freshly connected [`IpcClient`] and advances `conn_gen`.
+    pub fn swap_connection(
+        &self,
+        new_client: IpcClient,
+        new_web_ui_url: Option<String>,
+        new_endpoint: String,
+        new_auth_token: String,
+    ) {
+        let mut guard = write_bridge_conn(&self.inner.conn);
+        guard.client = new_client;
+        guard.web_ui_url = new_web_ui_url;
+        guard.last_endpoint = Some(new_endpoint);
+        guard.last_auth_token = Some(new_auth_token);
+        guard.conn_gen = guard.conn_gen.saturating_add(1);
+    }
+
+    /// Returns `(last_endpoint, last_auth_token)` for skipping stale `daemon.json` entries during
+    /// reconnect polling.
+    pub fn last_connection_identity(&self) -> (Option<String>, Option<String>) {
+        let guard = read_bridge_conn(&self.inner.conn);
+        (guard.last_endpoint.clone(), guard.last_auth_token.clone())
+    }
+
+    /// Returns the configured [`ReconnectConfig`], if reconnect is enabled.
+    pub fn reconnect_config(&self) -> Option<&ReconnectConfig> {
+        self.inner.reconnect_config.as_ref()
     }
 
     async fn send(&self, request: IpcRequest) -> Result<IpcResponse, ProxySessionError> {
-        let resp = self.client.request(request).await?;
+        let (client, conn_gen) = {
+            let guard = read_bridge_conn(&self.inner.conn);
+            (guard.client.clone(), guard.conn_gen)
+        };
+        let resp = match client.request(request).await {
+            Ok(resp) => resp,
+            Err(IpcError::Disconnected) => {
+                self.notify_disconnect_if_generation(conn_gen);
+                return Err(ProxySessionError::Ipc(IpcError::Disconnected));
+            }
+            Err(err) => return Err(ProxySessionError::Ipc(err)),
+        };
         match resp {
             IpcResponse::Error { code, message } => {
                 Err(ProxySessionError::DaemonRejected { code, message })
@@ -500,6 +687,19 @@ fn matches_token_prefix(model: &str, prefix: &str) -> bool {
             .strip_prefix(prefix)
             .and_then(|rest| rest.chars().next())
             .is_some_and(|ch| matches!(ch, '-' | '_' | '.' | ':' | '/'))
+}
+
+fn read_bridge_conn(
+    lock: &RwLock<BridgeConnection>,
+) -> std::sync::RwLockReadGuard<'_, BridgeConnection> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_bridge_conn(
+    lock: &RwLock<BridgeConnection>,
+) -> std::sync::RwLockWriteGuard<'_, BridgeConnection> {
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn expect_ok(resp: IpcResponse) -> Result<(), ProxySessionError> {

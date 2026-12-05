@@ -24,6 +24,9 @@ pub struct DaemonDiscoveryInfo {
     pub protocol_version: u32,
     /// Running `agy-acp-proxy` version string.
     pub binary_version: String,
+    /// SHA-256 hex fingerprint of the running daemon executable (for same-binary reconnect checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_fingerprint: Option<String>,
     /// Daemon process ID.
     pub pid: u32,
     /// Canonical resolved `<data_dir>`.
@@ -48,6 +51,7 @@ impl fmt::Debug for DaemonDiscoveryInfo {
         f.debug_struct("DaemonDiscoveryInfo")
             .field("protocol_version", &self.protocol_version)
             .field("binary_version", &self.binary_version)
+            .field("binary_fingerprint", &self.binary_fingerprint)
             .field("pid", &self.pid)
             .field("data_dir", &self.data_dir)
             .field("data_dir_hash", &self.data_dir_hash)
@@ -114,6 +118,14 @@ pub enum IpcPushEvent {
         /// Effective runtime proxy fingerprint that triggered recycling.
         proxy_fingerprint: String,
     },
+    /// Instructs connected `AcpProxy` workers to stop accepting new turns, allow any active work
+    /// a bounded grace period to complete, shut down child `agy` process trees cleanly, and exit.
+    DrainAndExit {
+        /// Human-readable drain reason (e.g., `"daemon stopping"`, `"upgrade"`).
+        reason: String,
+        /// Total drain grace window in milliseconds.
+        grace_ms: u64,
+    },
 }
 
 /// Persisted session metadata synchronized between `proxy-session` and `daemon`.
@@ -165,6 +177,22 @@ pub enum IpcRequest {
     Ping,
     /// Requests graceful daemon shutdown.
     Shutdown,
+    /// Broadcasts [`IpcPushEvent::DrainAndExit`] to all connected `AcpProxy` clients and waits
+    /// up to `timeout_ms` for them to close their IPC connections and exit cleanly.
+    DrainClients {
+        /// Human-readable drain reason logged by clients.
+        reason: String,
+        /// Maximum milliseconds to wait for connected `AcpProxy` clients to exit cleanly.
+        timeout_ms: u64,
+        /// When `true`, marks the daemon as shutting down before pushing (rejecting/draining
+        /// latecomers) and triggers graceful daemon shutdown immediately before returning.
+        #[serde(default)]
+        shutdown_after: bool,
+        /// When `true`, after `timeout_ms` elapses, verifies PID-reuse identity (`start_time_secs`
+        /// + fail-closed `proc.exe()` match) and terminates remaining daemon-tracked `AcpProxy` PIDs.
+        #[serde(default)]
+        force_kill_after_timeout: bool,
+    },
     /// Fetches current daemon settings.
     GetSettings,
     /// Applies partial daemon settings update.
@@ -497,6 +525,35 @@ pub enum IpcErrorCode {
     Internal,
 }
 
+/// Identity of a daemon-tracked `AcpProxy` client that remained active past drain timeout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemainingClientInfo {
+    /// Server-assigned connection identifier.
+    pub conn_id: u64,
+    /// Client OS PID reported in `Hello`.
+    pub pid: u32,
+    /// Process start timestamp (Unix seconds) observed at `Hello` registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time_secs: Option<u64>,
+}
+
+/// Outcome returned by [`IpcRequest::DrainClients`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainClientsReport {
+    /// Number of connected `AcpProxy` clients sent `DrainAndExit`.
+    pub notified_clients: usize,
+    /// Number of notified clients that exited cleanly within the drain window.
+    pub drained_clients: usize,
+    /// Tracked client PIDs forcefully terminated after timeout (only when `force_kill_after_timeout` is `true`).
+    #[serde(default)]
+    pub force_terminated_pids: Vec<u32>,
+    /// Tracked clients still active when `DrainClients` returned.
+    #[serde(default)]
+    pub remaining_clients: Vec<RemainingClientInfo>,
+    /// `true` if `timeout_ms` elapsed while one or more tracked clients were still active.
+    pub timed_out: bool,
+}
+
 /// Responses sent from `daemon` to `proxy-session` / `cli`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
@@ -511,7 +568,15 @@ pub enum IpcResponse {
         daemon_pid: u32,
         /// Daemon binary version string.
         binary_version: String,
+        /// SHA-256 hex fingerprint of the running daemon executable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binary_fingerprint: Option<String>,
+        /// Backwards-compatible IPC capability tokens advertised by the daemon.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
     },
+    /// Outcome of [`IpcRequest::DrainClients`].
+    ClientsDrained(DrainClientsReport),
     /// Current daemon settings.
     Settings(DaemonSettings),
     /// Full runtime proxy configuration delivered strictly to `IpcClientRole::AcpProxy` workers.

@@ -4581,3 +4581,1321 @@ async fn unreachable_proxy_rpc_32000_and_step_17_preserve_pool_auth_cooldowns_an
     client3.close_and_wait().await;
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn drain_and_exit_while_idle_shuts_down_upstream_and_reaps_temp_dir() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "turns": [{ "action": "success", "reply": "Warm reply" }]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let (mut client, _bridge) = daemon
+        .spawn_acp_client_with_reconnect(
+            AcpProxyLaunchArgs::default(),
+            daemon.default_reconnect_config(),
+            agy_proxy_session::ProxyRuntimeOptions::default(),
+        )
+        .await;
+
+    let (init_res, _) = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    assert!(init_res.is_ok());
+
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    let (turn_res, _) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "hi" }] })),
+        )
+        .await;
+    assert_eq!(turn_res.unwrap()["stopReason"], json!("end_turn"));
+
+    let upstream_pid = daemon
+        .state
+        .upstream_pids
+        .read()
+        .await
+        .get(&sid)
+        .copied()
+        .flatten()
+        .expect("live upstream pid");
+    assert!(agy_proxy_ipc::is_pid_alive(upstream_pid));
+
+    // Push DrainAndExit while idle -> proxy exits cleanly without waiting for stdin EOF.
+    daemon.push_drain_and_exit("daemon stopping", 5_000).await;
+
+    // Downstream stdout closes cleanly with zero stray non-JSON-RPC frames.
+    let eof = tokio::time::timeout(Duration::from_secs(5), client.reader.read_message())
+        .await
+        .expect("read eof timeout")
+        .expect("valid framing until EOF");
+    assert!(eof.is_none());
+
+    client
+        .wait_for_exit(Duration::from_secs(5))
+        .await
+        .expect("proxy exited Ok(())");
+
+    // Upstream child process must have exited cleanly and temp dir must be reaped.
+    assert!(!agy_proxy_ipc::is_pid_alive(upstream_pid));
+    let tmp_base = agy_proxy_core::tmp_root(&daemon.data_dir);
+    let remaining_tmps: Vec<_> = fs::read_dir(&tmp_base)
+        .map(|rd| rd.filter_map(Result::ok).collect())
+        .unwrap_or_default();
+    assert!(
+        remaining_tmps.is_empty(),
+        "expected isolated temp dir to be reaped, found: {remaining_tmps:?}"
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn drain_and_exit_during_active_turn_rejects_new_prompts_with_32800_and_delivers_gen1_response()
+ {
+    // Part A: Active turn with permission callback completes within grace window and delivers Gen 1 PromptResponse.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "turns": [{
+                        "action": "success",
+                        "reply": "Completed after permission during drain!",
+                        "permission": {
+                            "title": "Allow test command?",
+                            "kind": "execute",
+                            "options": [
+                                { "option_id": "allow", "name": "Allow", "kind": "allow_once" }
+                            ]
+                        }
+                    }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let (mut client, _bridge) = daemon
+            .spawn_acp_client_with_reconnect(
+                AcpProxyLaunchArgs::default(),
+                daemon.default_reconnect_config(),
+                agy_proxy_session::ProxyRuntimeOptions::default(),
+            )
+            .await;
+
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        // Start turn 1 which pauses awaiting `session/request_permission`.
+        let p1_id = client
+            .send_request(
+                methods::SESSION_PROMPT,
+                Some(
+                    json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "run perm" }] }),
+                ),
+            )
+            .await;
+
+        // Wait until downstream receives the Agent->Client permission request.
+        let perm_req_id = loop {
+            match client.read_next_message().await {
+                JsonRpcMessage::Request(req)
+                    if req.method == methods::SESSION_REQUEST_PERMISSION =>
+                {
+                    break req.id;
+                }
+                _ => {}
+            }
+        };
+
+        // Push DrainAndExit with 5s grace window while turn 1 is active.
+        daemon.push_drain_and_exit("upgrade", 5_000).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // A new `session/prompt` arriving during drain MUST be rejected with -32800 (NEVER -32000).
+        let (rejected_new_prompt, _) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(
+                    json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "blocked" }] }),
+                ),
+            )
+            .await;
+        let rej_err = rejected_new_prompt.expect_err("new prompt during drain must be rejected");
+        assert_eq!(rej_err.code, REQUEST_CANCELLED);
+        assert_ne!(rej_err.code, AUTH_REQUIRED);
+
+        // Answer the permission callback -> MUST still route cleanly during DrainingForExit!
+        client
+            .writer
+            .write_response(&agy_proxy_acp_protocol::JsonRpcResponse::result(
+                perm_req_id,
+                json!({ "outcome": { "outcome": "selected", "optionId": "allow" } }),
+            ))
+            .await
+            .expect("write permission response");
+
+        // Turn 1 MUST deliver its Gen 1 PromptResponse cleanly before proxy exits!
+        let (p1_res, side) = client.wait_for_response(p1_id).await;
+        assert_eq!(p1_res.expect("turn 1 ok")["stopReason"], json!("end_turn"));
+        assert!(collect_streamed_text(&side).contains("Completed after permission during drain!"));
+
+        client
+            .wait_for_exit(Duration::from_secs(5))
+            .await
+            .expect("proxy exits cleanly after delivering turn 1");
+        daemon.shutdown().await;
+    }
+
+    // Part B: Active turn exceeding drain grace budget exits cleanly within bounded time.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "turns": [{ "action": "success", "reply": "too slow", "delay_ms": 10_000 }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let (mut client, _bridge) = daemon
+            .spawn_acp_client_with_reconnect(
+                AcpProxyLaunchArgs::default(),
+                daemon.default_reconnect_config(),
+                agy_proxy_session::ProxyRuntimeOptions {
+                    shutdown_drain_timeout: Duration::from_secs(2),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let _ = client
+            .send_request(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "slow" }] })),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let started = std::time::Instant::now();
+        // grace_ms = 1700 => turn_wait_ms = 200ms, teardown budget <= 1700ms.
+        daemon.push_drain_and_exit("short grace", 1_700).await;
+        client
+            .wait_for_exit(Duration::from_secs(4))
+            .await
+            .expect("bounded drain exit");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "drain exceeded bounded time: {:?}",
+            started.elapsed()
+        );
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn fast_eof_drain_and_exit_and_queued_drain_on_new_push_rx_retire_immediately() {
+    // (a) Fast-EOF: daemon pushes DrainAndExit { grace_ms: 0 } and immediately drops IPC socket.
+    {
+        let mut daemon = TestDaemon::start(false).await;
+        let mut reconnect_cfg = daemon.default_reconnect_config();
+        reconnect_cfg.retry_window = Duration::from_secs(6);
+
+        let (mut client, _bridge) = daemon
+            .spawn_acp_client_with_reconnect(
+                AcpProxyLaunchArgs::default(),
+                reconnect_cfg,
+                agy_proxy_session::ProxyRuntimeOptions::default(),
+            )
+            .await;
+
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+
+        let started = std::time::Instant::now();
+        daemon.push_drain_and_exit("fast eof upgrade", 0).await;
+        daemon.stop_server_only(true).await;
+
+        client
+            .wait_for_exit(Duration::from_secs(2))
+            .await
+            .expect("fast-EOF drain exits immediately");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "must NOT stall for 6s retry_window, elapsed={:?}",
+            started.elapsed()
+        );
+        daemon.shutdown().await;
+    }
+
+    // (b) Replacement daemon already has `draining_for_shutdown == true`: buffered request during
+    //     Recovering MUST be rejected with -32800 (NEVER -32000) and proxy exits cleanly.
+    {
+        let mut daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({ "turns": [{ "action": "success", "reply": "ok" }] }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let mut reconnect_cfg = daemon.default_reconnect_config();
+        reconnect_cfg.retry_window = Duration::from_secs(5);
+
+        let (mut client, bridge) = daemon
+            .spawn_acp_client_with_reconnect(
+                AcpProxyLaunchArgs::default(),
+                reconnect_cfg,
+                agy_proxy_session::ProxyRuntimeOptions::default(),
+            )
+            .await;
+
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+
+        // Stop daemon and wait until the client IPC bridge observes disconnect (entering
+        // Recovering) before sending the buffered request.
+        daemon.stop_server_only(true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_connected() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("bridge observes disconnect");
+
+        let buffered_id = client
+            .send_request(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Restart replacement daemon with `draining_for_shutdown = true` -> immediately pushes
+        // `DrainAndExit { grace_ms: 0 }` on connect!
+        daemon
+            .restart_with_config(agy_proxy_ipc::IpcServerConfig::default(), true)
+            .await;
+
+        let (res, _) = client.wait_for_response(buffered_id).await;
+        let err =
+            res.expect_err("buffered request must be rejected on draining replacement daemon");
+        assert_eq!(err.code, REQUEST_CANCELLED);
+        assert_ne!(err.code, AUTH_REQUIRED);
+
+        client
+            .wait_for_exit(Duration::from_secs(3))
+            .await
+            .expect("proxy exits cleanly after draining replacement daemon");
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn same_binary_daemon_restart_while_idle_reconnects_and_continues_session_seamlessly() {
+    let mut daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "repeat_last_turn": true,
+                "turns": [
+                    { "action": "success", "reply": "Turn 1 before restart" },
+                    { "action": "success", "reply": "Turn 2 after restart!" }
+                ]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let (mut client, bridge) = daemon
+        .spawn_acp_client_with_reconnect(
+            AcpProxyLaunchArgs::default(),
+            daemon.default_reconnect_config(),
+            agy_proxy_session::ProxyRuntimeOptions::default(),
+        )
+        .await;
+
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    let (t1, s1) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "turn 1" }] })),
+        )
+        .await;
+    assert_eq!(t1.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&s1).contains("Turn 1 before restart"));
+    let old_gen = bridge.connection_generation();
+
+    // Restart daemon with fresh auth_token and matching binary version/fingerprint.
+    daemon
+        .restart_with_config(agy_proxy_ipc::IpcServerConfig::default(), false)
+        .await;
+
+    // Wait for automatic reconnect and session lock/lease/PID re-registration.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if bridge.connection_generation() > old_gen
+                && daemon.state.session_locks.read().await.contains_key(&sid)
+                && daemon
+                    .state
+                    .upstream_pids
+                    .read()
+                    .await
+                    .get(&sid)
+                    .copied()
+                    .flatten()
+                    .is_some()
+                && !daemon.state.active_leases.read().await.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("proxy must reconnect and re-register lock, lease, and upstream_pid");
+
+    // Stale disconnect wakeup from old connection generation MUST NOT trigger a false disconnect!
+    bridge.notify_disconnect_if_generation(old_gen);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(bridge.is_connected());
+    assert_eq!(bridge.connection_generation(), old_gen + 1);
+
+    // Turn 2 on the same session succeeds seamlessly with zero -32603 errors!
+    let (t2, s2) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "turn 2" }] })),
+        )
+        .await;
+    assert_eq!(
+        t2.expect("turn 2 must succeed")["stopReason"],
+        json!("end_turn")
+    );
+    assert!(collect_streamed_text(&s2).contains("Turn 2 after restart!"));
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn same_binary_daemon_restart_during_active_turn_and_pre_lock_session_new_recovers_cleanly() {
+    // (a) Active turn finishes cleanly on live mock-agy child -> reconnects -> turn 2 succeeds.
+    {
+        let mut daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "turns": [
+                        { "action": "success", "reply": "Slow turn 1 finished!", "delay_ms": 500 },
+                        { "action": "success", "reply": "Turn 2 after mid-turn restart!" }
+                    ]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let (mut client, bridge) = daemon
+            .spawn_acp_client_with_reconnect(
+                AcpProxyLaunchArgs::default(),
+                daemon.default_reconnect_config(),
+                agy_proxy_session::ProxyRuntimeOptions::default(),
+            )
+            .await;
+
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+        let old_gen = bridge.connection_generation();
+
+        let t1_id = client
+            .send_request(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "slow 1" }] })),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Restart daemon right in the middle of active turn 1.
+        daemon
+            .restart_with_config(agy_proxy_ipc::IpcServerConfig::default(), false)
+            .await;
+
+        let (t1_res, t1_side) = client.wait_for_response(t1_id).await;
+        assert_eq!(t1_res.expect("turn 1 ok")["stopReason"], json!("end_turn"));
+        assert!(collect_streamed_text(&t1_side).contains("Slow turn 1 finished!"));
+
+        // Wait for reconnect after ActiveWorkGuard dropped.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bridge.connection_generation() == old_gen {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("reconnect after turn 1");
+
+        let (t2_res, t2_side) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "turn 2" }] })),
+            )
+            .await;
+        assert_eq!(t2_res.expect("turn 2 ok")["stopReason"], json!("end_turn"));
+        assert!(collect_streamed_text(&t2_side).contains("Turn 2 after mid-turn restart!"));
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+
+    // (b) Pre-lock setup (`session/new` mid-spawn before `acquire_session_lock`): fails cleanly on
+    //     dead IPC call, tears down child, reconnects immediately, and retry `session/new` succeeds!
+    {
+        let mut daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "initialize_delay_ms": 400,
+                    "turns": [{ "action": "success", "reply": "After retry session/new" }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let (mut client, bridge) = daemon
+            .spawn_acp_client_with_reconnect(
+                AcpProxyLaunchArgs::default(),
+                daemon.default_reconnect_config(),
+                agy_proxy_session::ProxyRuntimeOptions::default(),
+            )
+            .await;
+
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let old_gen = bridge.connection_generation();
+
+        let new1_id = client
+            .send_request(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Restart daemon while `session/new` is waiting for `mock-agy` initialize (pre-lock).
+        daemon
+            .restart_with_config(agy_proxy_ipc::IpcServerConfig::default(), false)
+            .await;
+
+        let (new1_res, _) = client.wait_for_response(new1_id).await;
+        assert!(
+            new1_res.is_err(),
+            "pre-lock session/new on dead daemon must fail fast and clean up"
+        );
+
+        // Proxy reconnects automatically once SetupCleanupGuard + ActiveWorkGuard drop.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bridge.connection_generation() == old_gen {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("reconnect after failed pre-lock session/new");
+
+        // Retry `session/new` succeeds cleanly without -32603!
+        let (new2_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid2 = new2_res.expect("retry session/new ok")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (p_res, p_side) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid2, "prompt": [{ "type": "text", "text": "hi" }] })),
+            )
+            .await;
+        assert_eq!(p_res.expect("prompt ok")["stopReason"], json!("end_turn"));
+        assert!(collect_streamed_text(&p_side).contains("After retry session/new"));
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn reattach_daemon_when_previous_account_disabled_stops_old_child_and_avoids_lease_leak() {
+    let mut daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({ "turns": [{ "action": "success", "reply": "From acc-1" }] }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+    daemon
+        .add_account(
+            "acc-2",
+            2,
+            json!({ "turns": [{ "action": "success", "reply": "Resumed on acc-2!" }] }),
+            true,
+            vec![make_entitlement(
+                "acc-2",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let (mut client, bridge) = daemon
+        .spawn_acp_client_with_reconnect(
+            AcpProxyLaunchArgs::default(),
+            daemon.default_reconnect_config(),
+            agy_proxy_session::ProxyRuntimeOptions::default(),
+        )
+        .await;
+
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let (t1, s1) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "t1" }] })),
+        )
+        .await;
+    assert_eq!(t1.unwrap()["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&s1).contains("From acc-1"));
+    let old_pid = daemon
+        .state
+        .upstream_pids
+        .read()
+        .await
+        .get(&sid)
+        .copied()
+        .flatten()
+        .expect("acc-1 pid");
+    let old_gen = bridge.connection_generation();
+
+    // Disable acc-1 while daemon restarts.
+    daemon
+        .storage
+        .update_account(
+            &AccountId::from("acc-1"),
+            agy_proxy_core::AccountPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("disable acc-1");
+    daemon
+        .restart_with_config(agy_proxy_ipc::IpcServerConfig::default(), false)
+        .await;
+
+    // Wait for reconnect + reattach to finish stopping old child and releasing unused replacement lease!
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if bridge.connection_generation() > old_gen
+                && daemon.state.session_locks.read().await.contains_key(&sid)
+                && daemon
+                    .state
+                    .upstream_pids
+                    .read()
+                    .await
+                    .get(&sid)
+                    .copied()
+                    .flatten()
+                    .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("reattach after disabling acc-1");
+
+    assert!(!agy_proxy_ipc::is_pid_alive(old_pid));
+    assert!(
+        daemon.state.active_leases.read().await.is_empty(),
+        "unused replacement lease must be released when upstream stops"
+    );
+
+    // Next prompt seamlessly resumes on surviving acc-2!
+    let (t2, s2) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "t2" }] })),
+        )
+        .await;
+    assert_eq!(t2.expect("t2 ok")["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&s2).contains("Resumed on acc-2!"));
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn prompt_arriving_during_reconnect_window_is_deferred_and_succeeds_transparently() {
+    let mut daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "turns": [
+                    { "action": "success", "reply": "Turn 1" },
+                    { "action": "success", "reply": "Deferred turn 2 succeeded!" }
+                ]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let (mut client, bridge) = daemon
+        .spawn_acp_client_with_reconnect(
+            AcpProxyLaunchArgs::default(),
+            daemon.default_reconnect_config(),
+            agy_proxy_session::ProxyRuntimeOptions::default(),
+        )
+        .await;
+
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let (t1, _) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "t1" }] })),
+        )
+        .await;
+    assert_eq!(t1.unwrap()["stopReason"], json!("end_turn"));
+
+    // Drop daemon, wait until the client IPC bridge observes EOF (entering the reconnect window),
+    // send turn 2 while daemon is down, then bring daemon back 250ms later.
+    daemon.stop_server_only(true).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bridge.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bridge observes disconnect");
+    let t2_id = client
+        .send_request(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "t2" }] })),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    daemon
+        .restart_with_config(agy_proxy_ipc::IpcServerConfig::default(), false)
+        .await;
+
+    let (t2_res, t2_side) = client.wait_for_response(t2_id).await;
+    assert_eq!(
+        t2_res.expect("deferred turn 2 ok")["stopReason"],
+        json!("end_turn")
+    );
+    assert!(collect_streamed_text(&t2_side).contains("Deferred turn 2 succeeded!"));
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn on_disk_binary_change_triggers_immediate_self_retire() {
+    let mut daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({ "turns": [{ "action": "success", "reply": "ok" }] }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let fake_exe = daemon.data_dir.join("fake-proxy-exe.bin");
+    fs::write(&fake_exe, b"original-proxy-binary-v0.3.0").expect("write fake exe");
+    let startup_id = agy_proxy_core::ExecutableIdentity::from_path(&fake_exe).expect("identity");
+
+    let mut reconnect_cfg = daemon.default_reconnect_config();
+    reconnect_cfg.startup_identity = Some(startup_id);
+    reconnect_cfg.retry_window = Duration::from_secs(6);
+
+    let (mut client, _bridge) = daemon
+        .spawn_acp_client_with_reconnect(
+            AcpProxyLaunchArgs::default(),
+            reconnect_cfg,
+            agy_proxy_session::ProxyRuntimeOptions::default(),
+        )
+        .await;
+
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let pid = daemon
+        .state
+        .upstream_pids
+        .read()
+        .await
+        .get(&sid)
+        .copied()
+        .flatten()
+        .expect("upstream pid");
+
+    // Overwrite on-disk binary with new bytes (keeping semver unchanged!).
+    fs::write(&fake_exe, b"upgraded-proxy-binary-v0.3.0").expect("overwrite fake exe");
+
+    let started = std::time::Instant::now();
+    daemon.stop_server_only(true).await;
+
+    client
+        .wait_for_exit(Duration::from_secs(2))
+        .await
+        .expect("immediate self-retire on binary change");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "expected immediate retire without waiting 6s retry_window, elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(!agy_proxy_ipc::is_pid_alive(pid));
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_version_or_fingerprint_mismatch_triggers_self_retire() {
+    // 1. Different binary_version.
+    {
+        let mut daemon = TestDaemon::start(false).await;
+        let (mut client, _bridge) = daemon
+            .spawn_acp_client_with_reconnect(
+                AcpProxyLaunchArgs::default(),
+                daemon.default_reconnect_config(),
+                agy_proxy_session::ProxyRuntimeOptions::default(),
+            )
+            .await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+
+        let new_cfg = agy_proxy_ipc::IpcServerConfig {
+            binary_version: "9.9.9-upgraded".to_owned(),
+            ..Default::default()
+        };
+        daemon.restart_with_config(new_cfg, false).await;
+
+        client
+            .wait_for_exit(Duration::from_secs(3))
+            .await
+            .expect("self-retire on binary_version mismatch");
+        daemon.shutdown().await;
+    }
+
+    // 2. Same binary_version, different binary_fingerprint.
+    {
+        let mut daemon = TestDaemon::start(false).await;
+        let fake_exe = daemon.data_dir.join("same-semver-exe.bin");
+        fs::write(&fake_exe, b"build-a-bytes").expect("write fake exe");
+        let startup_id =
+            agy_proxy_core::ExecutableIdentity::from_path(&fake_exe).expect("identity");
+
+        let mut reconnect_cfg = daemon.default_reconnect_config();
+        reconnect_cfg.startup_identity = Some(startup_id);
+
+        let (mut client, _bridge) = daemon
+            .spawn_acp_client_with_reconnect(
+                AcpProxyLaunchArgs::default(),
+                reconnect_cfg,
+                agy_proxy_session::ProxyRuntimeOptions::default(),
+            )
+            .await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+
+        let new_cfg = agy_proxy_ipc::IpcServerConfig {
+            binary_fingerprint: Some("0".repeat(64)),
+            ..Default::default()
+        };
+        daemon.restart_with_config(new_cfg, false).await;
+
+        client
+            .wait_for_exit(Duration::from_secs(3))
+            .await
+            .expect("self-retire on binary_fingerprint mismatch");
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn reconnect_failure_when_daemon_stays_down_triggers_clean_self_retire() {
+    let mut daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({ "turns": [{ "action": "success", "reply": "ok" }] }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let mut reconnect_cfg = daemon.default_reconnect_config();
+    reconnect_cfg.retry_window = Duration::from_millis(250);
+    reconnect_cfg.initial_backoff = Duration::from_millis(25);
+    reconnect_cfg.max_backoff = Duration::from_millis(50);
+
+    let (mut client, _bridge) = daemon
+        .spawn_acp_client_with_reconnect(
+            AcpProxyLaunchArgs::default(),
+            reconnect_cfg,
+            agy_proxy_session::ProxyRuntimeOptions::default(),
+        )
+        .await;
+
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let pid = daemon
+        .state
+        .upstream_pids
+        .read()
+        .await
+        .get(&sid)
+        .copied()
+        .flatten()
+        .expect("upstream pid");
+
+    // Stop daemon and do NOT restart it -> proxy retires cleanly after retry_window.
+    daemon.stop_server_only(true).await;
+
+    client
+        .wait_for_exit(Duration::from_secs(3))
+        .await
+        .expect("self-retire on reconnect timeout");
+    assert!(!agy_proxy_ipc::is_pid_alive(pid));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_lock_contention_on_reconnect_triggers_clean_self_retire() {
+    let mut daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({ "turns": [{ "action": "success", "reply": "ok" }] }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let (mut client, bridge) = daemon
+        .spawn_acp_client_with_reconnect(
+            AcpProxyLaunchArgs::default(),
+            daemon.default_reconnect_config(),
+            agy_proxy_session::ProxyRuntimeOptions::default(),
+        )
+        .await;
+
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    // Stop daemon, wait until bridge observes disconnect, then restart with a competing lock
+    // seeded BEFORE `daemon.json` is written and connections are accepted (zero startup race).
+    daemon.stop_server_only(true).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bridge.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bridge observes disconnect");
+    daemon
+        .restart_with_config_and_locks(
+            agy_proxy_ipc::IpcServerConfig::default(),
+            false,
+            vec![(sid.clone(), agy_proxy_ipc::ConnectionId(999_999), 88_888)],
+        )
+        .await;
+
+    client
+        .wait_for_exit(Duration::from_secs(4))
+        .await
+        .expect("proxy must self-retire cleanly on SessionLocked contention");
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_session_close_during_recovering_preserves_healthy_sibling_session() {
+    let mut daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    daemon
+        .update_settings_patch(DaemonSettingsPatch {
+            max_concurrent_sessions_per_account: Some(2),
+            ..Default::default()
+        })
+        .await;
+
+    daemon
+        .add_account(
+            "acc-1",
+            1,
+            json!({
+                "repeat_last_turn": true,
+                "turns": [
+                    { "action": "success", "reply": "S2 still alive after S1 closed during Recovering!" }
+                ]
+            }),
+            true,
+            vec![make_entitlement(
+                "acc-1",
+                "gemini-3-pro",
+                "Gemini",
+                true,
+                &[],
+            )],
+        )
+        .await;
+
+    let (mut client, bridge) = daemon
+        .spawn_acp_client_with_reconnect(
+            AcpProxyLaunchArgs::default(),
+            daemon.default_reconnect_config(),
+            agy_proxy_session::ProxyRuntimeOptions::default(),
+        )
+        .await;
+
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new1, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid1 = new1.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let (new2, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid2 = new2.unwrap()["sessionId"].as_str().unwrap().to_owned();
+    let old_gen = bridge.connection_generation();
+
+    // Stop daemon and wait until the client IPC bridge observes disconnect (entering Recovering),
+    // then close S1 while Recovering!
+    daemon.stop_server_only(true).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bridge.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bridge observes disconnect");
+
+    let (close1_res, _) = client
+        .call(methods::SESSION_CLOSE, Some(json!({ "sessionId": sid1 })))
+        .await;
+    assert!(
+        close1_res.is_ok(),
+        "session/close must work during Recovering"
+    );
+
+    // Restart daemon -> Recovering skips removed S1 and reattaches S2!
+    daemon
+        .restart_with_config(agy_proxy_ipc::IpcServerConfig::default(), false)
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while bridge.connection_generation() == old_gen
+            || !daemon.state.session_locks.read().await.contains_key(&sid2)
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("S2 must reattach cleanly");
+
+    let (t2, s2) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({ "sessionId": sid2, "prompt": [{ "type": "text", "text": "hello s2" }] })),
+        )
+        .await;
+    assert_eq!(t2.expect("S2 prompt ok")["stopReason"], json!("end_turn"));
+    assert!(
+        collect_streamed_text(&s2).contains("S2 still alive after S1 closed during Recovering!")
+    );
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}

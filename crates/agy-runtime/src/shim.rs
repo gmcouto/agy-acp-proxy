@@ -263,6 +263,7 @@ pub fn install_shim_with_t3_state(
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&bin_root, fs::Permissions::from_mode(0o700))?;
     }
+    sweep_retired_shims(&bin_root);
 
     let shim_path = bin_root.join(shim_filename());
     let (link_kind, refreshed) = place_shim_binary(&shim_path, &canon_exe)?;
@@ -311,10 +312,39 @@ pub fn install_shim_with_t3_state(
     })
 }
 
+/// Best-effort cleanup of stale rename-aside shim binaries (`.agy.exe.old-*` / `.agy.old-*`)
+/// left behind on Windows when an older running shim could not be deleted in place.
+///
+/// Never follows symlinks or reparse points and ignores sharing violations for processes that are
+/// still tearing down.
+pub fn sweep_retired_shims(bin_root: &Path) {
+    let Ok(entries) = fs::read_dir(bin_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(".agy.exe.old-") && !name.starts_with(".agy.old-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink()
+            && !is_reparse_or_symlink(&path)
+            && meta.file_type().is_file()
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Checks if `<data_dir>/bin/agy[.exe]` exists and has stale content relative to `current_exe`
 /// (e.g. after upgrading a copied shim), refreshing it in place when needed.
 pub fn ensure_shim_refreshed(data_dir: &Path, current_exe: &Path) -> Result<bool, RuntimeError> {
-    let shim_path = bin_dir(data_dir).join(shim_filename());
+    let bin_root = bin_dir(data_dir);
+    sweep_retired_shims(&bin_root);
+    let shim_path = bin_root.join(shim_filename());
     if fs::symlink_metadata(&shim_path).is_err() {
         return Ok(false);
     }
@@ -727,5 +757,46 @@ mod tests {
             detect_installed_t3_state_dir_with(None, None, Some(&home)),
             Some(userdata_dir)
         );
+    }
+
+    #[test]
+    fn sweep_retired_shims_removes_stale_old_files_without_touching_active_shim_or_sidecar() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let missing_bin = root.path().join("missing-bin");
+        // Missing bin_root is safely ignored.
+        sweep_retired_shims(&missing_bin);
+
+        let data_dir = root.path().join("data");
+        let bin_root = bin_dir(&data_dir);
+        fs::create_dir_all(&bin_root).expect("mkdir bin_root");
+
+        let stale_win = bin_root.join(".agy.exe.old-11111111");
+        let stale_unix = bin_root.join(".agy.old-22222222");
+        let unrelated = bin_root.join(".other.old-33333333");
+        let sidecar = bin_root.join(DATA_DIR_SIDECAR_FILENAME);
+        fs::write(&stale_win, b"old-win").expect("write stale win");
+        fs::write(&stale_unix, b"old-unix").expect("write stale unix");
+        fs::write(&unrelated, b"keep-me").expect("write unrelated");
+        fs::write(&sidecar, b"/some/data\n").expect("write sidecar");
+
+        // ensure_shim_refreshed sweeps stale `.old-*` even when active shim is absent.
+        let dummy_exe = root.path().join("proxy.bin");
+        fs::write(&dummy_exe, b"proxy").expect("write dummy exe");
+        let refreshed =
+            ensure_shim_refreshed(&data_dir, &dummy_exe).expect("ensure_shim_refreshed");
+        assert!(!refreshed);
+        assert!(!stale_win.exists());
+        assert!(!stale_unix.exists());
+        assert!(unrelated.is_file());
+        assert!(sidecar.is_file());
+
+        // Also swept during install_shim_with_t3_state without touching the installed shim or sidecar.
+        let stale_again = bin_root.join(".agy.exe.old-44444444");
+        fs::write(&stale_again, b"old-again").expect("write stale again");
+        let res = install_shim_with_t3_state(&data_dir, &dummy_exe, None, None).expect("install");
+        assert!(!stale_again.exists());
+        assert!(res.shim_path.is_file());
+        assert!(res.sidecar_path.is_file());
+        assert!(unrelated.is_file());
     }
 }

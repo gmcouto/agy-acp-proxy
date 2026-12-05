@@ -18,11 +18,16 @@ pub use config_cache::{
 };
 pub use error::{ProxySessionError, auth_required_rpc_error};
 pub use ipc_bridge::{
-    CachedInitializeSnapshot, DaemonBridge, FailoverLeaseParams, infer_cooldown_scope,
+    CachedInitializeSnapshot, DaemonBridge, FailoverLeaseParams, ReconnectConfig,
+    infer_cooldown_scope,
 };
 pub use login_flow::{run_acp_login, run_acp_login_with_io, run_acp_login_with_streams};
-pub use proxy::{run_acp_proxy_with_streams, run_acp_stdio};
+pub use proxy::{
+    ProxyRuntimeOptions, run_acp_proxy_with_streams, run_acp_proxy_with_streams_and_options,
+    run_acp_stdio,
+};
 pub use session::{
-    DownstreamSink, ForkedSessionResult, LiveUpstream, SessionActorHandle, SessionCommand,
-    SessionMetadata, SessionRuntimeContext, UpstreamSpawnFailure, UpstreamStreamEvent,
+    ActiveWorkGuard, ActiveWorkTracker, DownstreamSink, ForkedSessionResult, LiveUpstream,
+    SessionActorHandle, SessionCommand, SessionMetadata, SessionRuntimeContext,
+    UpstreamSpawnFailure, UpstreamStreamEvent,
 };

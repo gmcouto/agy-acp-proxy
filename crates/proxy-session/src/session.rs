@@ -21,7 +21,8 @@ use agy_proxy_acp_protocol::{
 };
 use agy_proxy_core::{
     AccountId, AccountRecord, AuthStatus, CooldownReason, CooldownScope, DaemonSettings,
-    PersistedSessionState, ProxyRuntimeConfig, SwitchReason, TurnOutcomeClassification,
+    IpcErrorCode, PersistedSessionState, ProxyRuntimeConfig, SwitchReason,
+    TurnOutcomeClassification,
     normalize_path_best_effort, tmp_root,
 };
 use agy_proxy_quota::{
@@ -38,7 +39,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin};
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -53,6 +54,58 @@ const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BUFFERED_UPDATES: usize = 64;
 const MAX_BUFFERED_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_FAILOVERS_CAP: usize = 16;
+
+/// Tracks the number of in-flight turns and session-bootstrap operations using a
+/// `tokio::sync::watch` channel so idle transitions (`>0 -> 0`) can never suffer lost wakeups.
+#[derive(Debug, Clone)]
+pub struct ActiveWorkTracker {
+    tx: Arc<watch::Sender<usize>>,
+}
+
+impl Default for ActiveWorkTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII guard decrementing [`ActiveWorkTracker`] on drop across normal completion,
+/// cancellation, error, or actor exit.
+#[derive(Debug)]
+pub struct ActiveWorkGuard {
+    tx: Arc<watch::Sender<usize>>,
+}
+
+impl ActiveWorkTracker {
+    /// Creates a new tracker starting at zero active operations.
+    pub fn new() -> Self {
+        let (tx, _) = watch::channel(0usize);
+        Self { tx: Arc::new(tx) }
+    }
+
+    /// Increments the active work count and returns an RAII guard that decrements on drop.
+    pub fn enter(&self) -> ActiveWorkGuard {
+        self.tx.send_modify(|n| *n = n.saturating_add(1));
+        ActiveWorkGuard {
+            tx: Arc::clone(&self.tx),
+        }
+    }
+
+    /// Returns the current number of active tracked operations.
+    pub fn count(&self) -> usize {
+        *self.tx.borrow()
+    }
+
+    /// Returns a `watch::Receiver<usize>` whose `wait_for(|&n| n == 0)` is immune to lost wakeups.
+    pub fn subscribe(&self) -> watch::Receiver<usize> {
+        self.tx.subscribe()
+    }
+}
+
+impl Drop for ActiveWorkGuard {
+    fn drop(&mut self) {
+        self.tx.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
 
 /// Shared handle to write downstream JSON-RPC frames (`stdout`) and route agent->client callback
 /// responses back to the owning session actor or bootstrap caller.
@@ -1106,6 +1159,8 @@ pub enum SessionCommand {
         req: PromptRequest,
         /// Signals once the RPC response (Gen 1 final OR Gen 2 `{}`) is produced or errors.
         reply: oneshot::Sender<Result<PromptResponse, ProxySessionError>>,
+        /// RAII active-work guard held for the entire lifetime of the resulting `ActiveTurn`.
+        turn_guard: ActiveWorkGuard,
     },
     /// Client `session/cancel` notification.
     Cancel {
@@ -1164,6 +1219,12 @@ pub enum SessionCommand {
         /// Reply channel returning `{}`.
         reply: oneshot::Sender<Result<Value, ProxySessionError>>,
     },
+    /// Re-registers session lock, live upstream PID, account lease, and persisted metadata
+    /// after the proxy reconnects to a restarted same-binary daemon.
+    ReattachDaemon {
+        /// Completion channel returning `Ok(())` on success or an error triggering retirement.
+        reply: oneshot::Sender<Result<(), ProxySessionError>>,
+    },
     /// Shutdown and drain triggered by `session/delete` or proxy stdin EOF.
     ShutdownAndRelease {
         /// Ack channel once upstream process exited and daemon locks/leases released.
@@ -1209,6 +1270,8 @@ pub struct SessionRuntimeContext {
     pub agy_bin: Arc<RwLock<Option<DiscoveredAgyBinary>>>,
     /// Shared downstream stdout writer & callback registry.
     pub downstream: DownstreamSink,
+    /// Lost-wakeup-free active work counter covering active turns and session-bootstrap tasks.
+    pub active_work: ActiveWorkTracker,
 }
 
 impl SessionRuntimeContext {
@@ -1331,6 +1394,7 @@ struct ActiveTurn {
     cancel_requested: bool,
     failover_attempts: usize,
     excluded_accounts: Vec<AccountId>,
+    _turn_guard: ActiveWorkGuard,
 }
 
 enum InterruptAction {
@@ -1511,8 +1575,10 @@ impl SessionActor {
                 client_req_id,
                 req,
                 reply,
+                turn_guard,
             } => {
-                self.on_prompt(client_req_id, req, reply, cmd_rx).await;
+                self.on_prompt(client_req_id, req, reply, turn_guard, cmd_rx)
+                    .await;
                 false
             }
             SessionCommand::Cancel { req } => {
@@ -1575,6 +1641,11 @@ impl SessionActor {
                 let res = self.on_close().await;
                 let _ = reply.send(res);
                 true
+            }
+            SessionCommand::ReattachDaemon { reply } => {
+                let res = self.on_reattach_daemon().await;
+                let _ = reply.send(res);
+                false
             }
             SessionCommand::ShutdownAndRelease { reply } => {
                 self.abort_active_turns_with_error("Proxy session shutting down")
@@ -1954,6 +2025,7 @@ impl SessionActor {
         client_req_id: JsonRpcId,
         req: PromptRequest,
         reply: oneshot::Sender<Result<PromptResponse, ProxySessionError>>,
+        turn_guard: ActiveWorkGuard,
         cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     ) {
         self.last_activity = Instant::now();
@@ -2009,6 +2081,7 @@ impl SessionActor {
                 cancel_requested: false,
                 failover_attempts: 0,
                 excluded_accounts: Vec::new(),
+                _turn_guard: turn_guard,
             };
 
             if let Err(err) = self.dispatch_turn_to_live_upstream(&mut turn).await {
@@ -2054,6 +2127,7 @@ impl SessionActor {
             cancel_requested: false,
             failover_attempts: 0,
             excluded_accounts: Vec::new(),
+            _turn_guard: turn_guard,
         };
 
         if let Err(err) = self.dispatch_turn_to_live_upstream(&mut turn).await {
@@ -3602,6 +3676,105 @@ impl SessionActor {
         }
     }
 
+    async fn on_reattach_daemon(&mut self) -> Result<(), ProxySessionError> {
+        let Some((running_account_id, running_pid)) = self
+            .upstream
+            .as_ref()
+            .map(|up| (up.account.id.clone(), up.pid()))
+        else {
+            // Case A: no live upstream child (idle-evicted or freshly forked).
+            if self.lock_held {
+                let _ = self
+                    .ctx
+                    .bridge
+                    .acquire_session_lock(
+                        &self.meta.session_id,
+                        self.meta.routing_model.as_deref(),
+                        std::process::id(),
+                    )
+                    .await?;
+                self.lock_held = true;
+            }
+            self.lease_held = false;
+            let _ = self
+                .ctx
+                .bridge
+                .save_session_state(self.meta.to_persisted_state())
+                .await;
+            return Ok(());
+        };
+
+        // Case B: live upstream `agy` child is running.
+        let _ = self
+            .ctx
+            .bridge
+            .acquire_session_lock(
+                &self.meta.session_id,
+                self.meta.routing_model.as_deref(),
+                std::process::id(),
+            )
+            .await?;
+        self.lock_held = true;
+
+        self.ctx
+            .bridge
+            .update_session_upstream_pid(&self.meta.session_id, Some(running_pid))
+            .await?;
+
+        match self
+            .ctx
+            .bridge
+            .acquire_account_lease(
+                &self.meta.session_id,
+                self.meta.routing_model.as_deref(),
+                Some(&running_account_id),
+                &[],
+                true,
+            )
+            .await
+        {
+            Ok(decision) => {
+                self.lease_held = true;
+                if decision.account.id == running_account_id {
+                    self.meta.active_account_id = decision.account.id;
+                } else {
+                    self.abort_active_turns_with_error(
+                        "Active account changed while the daemon restarted; retry your prompt to resume on another account.",
+                    )
+                    .await;
+                    self.clear_pending_callbacks();
+                    self.stop_upstream_and_clear_pid().await;
+                    self.meta.active_account_id = decision.account.id;
+                    self.release_lease_if_no_upstream().await;
+                }
+            }
+            Err(ProxySessionError::DaemonRejected {
+                code:
+                    IpcErrorCode::AllAccountsUnauthenticated
+                    | IpcErrorCode::NoEligibleAccount
+                    | IpcErrorCode::NoEntitledAccount
+                    | IpcErrorCode::AllAccountsCooledDown,
+                ..
+            }) => {
+                self.abort_active_turns_with_error(
+                    "No eligible account available after daemon restart; retry once an account is available.",
+                )
+                .await;
+                self.clear_pending_callbacks();
+                self.stop_upstream_and_clear_pid().await;
+                self.lease_held = false;
+            }
+            Err(other) => return Err(other),
+        }
+
+        let _ = self
+            .ctx
+            .bridge
+            .save_session_state(self.meta.to_persisted_state())
+            .await;
+        Ok(())
+    }
+
     async fn on_close(&mut self) -> Result<Value, ProxySessionError> {
         self.abort_active_turns_with_error("Session closed").await;
         if let Some(up) = self.upstream.as_mut() {
@@ -3658,7 +3831,8 @@ impl SessionActor {
         first_err: ProxySessionError,
         gen2_stop_reason: Option<&str>,
     ) {
-        let rpc_err = first_err.to_json_rpc_error(self.ctx.bridge.web_ui_url());
+        let web_ui = self.ctx.bridge.web_ui_url();
+        let rpc_err = first_err.to_json_rpc_error(web_ui.as_deref());
         let mut first_opt = Some(first_err);
         while let Some(mut turn) = self.active_turns.pop_front() {
             if let Some(tx) = turn.reply.take() {

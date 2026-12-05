@@ -266,8 +266,91 @@ pub fn read_daemon_info(paths: &RuntimePaths) -> Result<Option<DaemonDiscoveryIn
     Ok(Some(info))
 }
 
-/// Checks cross-platform process liveness using `sysinfo` without unsafe code.
+/// Returns `false` for `Zombie` and `Dead` OS processes (critical on Linux/macOS where an exited
+/// child stays in the process table as a zombie until its parent calls `waitpid()`).
+pub fn is_process_status_alive(status: sysinfo::ProcessStatus) -> bool {
+    !matches!(
+        status,
+        sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+    )
+}
+
+/// Checks cross-platform process liveness using `sysinfo` without unsafe code, treating
+/// `Zombie` and `Dead` processes as exited.
 pub fn is_pid_alive(pid: u32) -> bool {
+    is_same_process_alive(pid, None)
+}
+
+/// Returns the process start time (Unix seconds) if `pid` is currently alive (non-zombie/dead).
+pub fn process_start_time_secs(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let sys_pid = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[sys_pid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    system
+        .process(sys_pid)
+        .filter(|proc| is_process_status_alive(proc.status()))
+        .map(sysinfo::Process::start_time)
+}
+
+/// Returns `true` only when `exe` is a verified `agy-acp-proxy` or shim executable (including
+/// Windows `.exe`, rename-aside `.old-*`, and Linux `" (deleted)"` suffixes). Used by both
+/// `daemon` (3-layer PID-reuse safety gate) and `cli` (`run_stop` proxy-process identification).
+pub fn is_allowed_proxy_exe_path(exe: &Path) -> bool {
+    let Some(raw_name) = exe.file_name().map(|n| n.to_string_lossy()) else {
+        return false;
+    };
+    let trimmed = raw_name.strip_suffix(" (deleted)").unwrap_or(&raw_name);
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "agy-acp-proxy"
+            | "agy-acp-proxy.exe"
+            | "agy"
+            | "agy.exe"
+            | "antigravity"
+            | "antigravity.exe"
+    ) || lower.starts_with(".agy.exe.old-")
+        || lower.starts_with(".agy.old-")
+        || lower.starts_with(".agy-acp-proxy.exe.old-")
+        || lower.starts_with(".agy-acp-proxy.old-")
+}
+
+/// If `pid` is alive (non-zombie/dead) AND its executable path passes [`is_allowed_proxy_exe_path`]
+/// (failing closed when `proc.exe()` is `None`), returns `Some(start_time_secs)`.
+/// Returns `None` for missing, zombie/dead, or non-proxy host processes (such as embedded test runners).
+pub fn process_identity_if_allowed_proxy(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let sys_pid = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[sys_pid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
+    );
+    let proc = system.process(sys_pid)?;
+    if !is_process_status_alive(proc.status()) {
+        return None;
+    }
+    let exe = proc.exe()?;
+    if !is_allowed_proxy_exe_path(exe) {
+        return None;
+    }
+    Some(proc.start_time())
+}
+
+/// Checks whether `pid` is still alive (neither missing nor `Zombie`/`Dead`), and when
+/// `expected_start_time` is `Some(expected)`, verifies `proc.start_time() == expected` to guard
+/// against OS PID reuse. When `expected_start_time` is `None`, checks live non-zombie existence.
+pub fn is_same_process_alive(pid: u32, expected_start_time: Option<u64>) -> bool {
     if pid == 0 {
         return false;
     }
@@ -278,7 +361,16 @@ pub fn is_pid_alive(pid: u32) -> bool {
         true,
         sysinfo::ProcessRefreshKind::nothing(),
     );
-    system.process(sys_pid).is_some()
+    let Some(proc) = system.process(sys_pid) else {
+        return false;
+    };
+    if !is_process_status_alive(proc.status()) {
+        return false;
+    }
+    match expected_start_time {
+        Some(expected) => proc.start_time() == expected,
+        None => true,
+    }
 }
 
 fn open_lock_file(path: &Path) -> Result<File, IpcError> {
@@ -510,6 +602,7 @@ mod tests {
         let info_v1 = DaemonDiscoveryInfo {
             protocol_version: IPC_PROTOCOL_VERSION,
             binary_version: PROXY_BINARY_VERSION.to_owned(),
+            binary_fingerprint: None,
             pid: std::process::id(),
             data_dir: paths.data_dir.clone(),
             data_dir_hash: paths.data_dir_hash.clone(),

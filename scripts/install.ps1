@@ -198,6 +198,76 @@ function Add-ToUserPath {
     }
 }
 
+function Stop-RunningProxy {
+    param(
+        [string]$CandidateBin,
+        [string]$ExistingBin,
+        [string]$TempDir
+    )
+
+    if ($env:AGY_ACP_PROXY_ACTIVE) {
+        return
+    }
+
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $helpErrPath = Join-Path $TempDir 'stop_help.err'
+        $stopErrPath = Join-Path $TempDir 'stop.err'
+
+        $stopOut = ''
+        $stopExit = 0
+        $ranStop = $false
+
+        $helpOutput = (& $CandidateBin daemon stop --help 2>$helpErrPath | Out-String)
+        $helpExit = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+
+        if ($helpExit -eq 0 -and $helpOutput -match '--drain-clients') {
+            $stopOut = (& $CandidateBin daemon stop --drain-clients --force 2>$stopErrPath | Out-String).Trim()
+            $stopExit = $LASTEXITCODE
+            $ranStop = $true
+        } elseif (Test-Path -LiteralPath $ExistingBin) {
+            $oldHelpOutput = (& $ExistingBin daemon stop --help 2>$helpErrPath | Out-String)
+            $oldHelpExit = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+
+            if ($oldHelpExit -eq 0 -and $oldHelpOutput -match '--drain-clients') {
+                $stopOut = (& $ExistingBin daemon stop --drain-clients --force 2>$stopErrPath | Out-String).Trim()
+                $stopExit = $LASTEXITCODE
+                $ranStop = $true
+            } else {
+                $stopOut = (& $ExistingBin daemon stop 2>$stopErrPath | Out-String).Trim()
+                $stopExit = $LASTEXITCODE
+                $ranStop = $true
+            }
+        }
+
+        if ($ranStop) {
+            if ($stopOut) {
+                Write-Host $stopOut
+            }
+            if (Test-Path -LiteralPath $stopErrPath) {
+                $rawErr = Get-Content -LiteralPath $stopErrPath -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $rawErr) {
+                    $trimmedErr = ([string]$rawErr).Trim()
+                    if ($trimmedErr) {
+                        Write-Warning $trimmedErr
+                    }
+                }
+            }
+            if ($stopExit -ne 0) {
+                Write-Warning "Best-effort stop of running agy-acp-proxy exited with code $stopExit; continuing installation."
+            }
+        }
+    } catch {
+        Write-Warning "Best-effort stop of running agy-acp-proxy failed: $($_.Exception.Message)"
+    } finally {
+        $ErrorActionPreference = $prevEap
+        $global:LASTEXITCODE = 0
+    }
+}
+
 $prevProgressPreference = $ProgressPreference
 $ProgressPreference = 'SilentlyContinue'
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-acp-proxy-install-" + [Guid]::NewGuid().ToString('N'))
@@ -257,10 +327,53 @@ try {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $destPath = Join-Path $InstallDir $BinName
 
-    try {
-        Copy-Item -LiteralPath $extractedBin -Destination $destPath -Force
-    } catch {
-        throw "Failed to write $destPath. If agy-acp-proxy is currently running, stop it with 'agy-acp-proxy daemon stop' and re-run the installer.`nOriginal error: $($_.Exception.Message)"
+    Stop-RunningProxy -CandidateBin $extractedBin -ExistingBin $destPath -TempDir $tmpDir
+
+    foreach ($oldFile in @(Get-ChildItem -LiteralPath $InstallDir -Filter '.agy-acp-proxy.exe.old-*' -File -Force -ErrorAction SilentlyContinue)) {
+        if (-not ($oldFile.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -LiteralPath $oldFile.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $copied = $false
+    $lastCopyErr = $null
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            Copy-Item -LiteralPath $extractedBin -Destination $destPath -Force
+            $copied = $true
+            break
+        } catch {
+            $lastCopyErr = $_
+            if ($attempt -lt 5) {
+                Start-Sleep -Milliseconds 200
+            }
+        }
+    }
+
+    if (-not $copied) {
+        if (Test-Path -LiteralPath $destPath) {
+            $retiredPath = Join-Path $InstallDir (".agy-acp-proxy.exe.old-" + [Guid]::NewGuid().ToString('N'))
+            $movedAside = $false
+            try {
+                Move-Item -LiteralPath $destPath -Destination $retiredPath -Force
+                $movedAside = $true
+                Copy-Item -LiteralPath $extractedBin -Destination $destPath -Force
+                $copied = $true
+                Write-Warning "Replaced a locked agy-acp-proxy.exe by retiring the previous binary aside; restart any pre-existing T3 Code threads if needed."
+            } catch {
+                $fallbackErr = $_
+                if ($movedAside -and -not (Test-Path -LiteralPath $destPath) -and (Test-Path -LiteralPath $retiredPath)) {
+                    try {
+                        Move-Item -LiteralPath $retiredPath -Destination $destPath -Force
+                    } catch {
+                        Write-Warning "Could not restore previous binary from $retiredPath after copy failure: $($_.Exception.Message)"
+                    }
+                }
+                throw "Failed to write $destPath. If agy-acp-proxy is currently running, stop it with 'agy-acp-proxy daemon stop --drain-clients --force' and re-run the installer.`nOriginal error: $($lastCopyErr.Exception.Message)`nFallback error: $($fallbackErr.Exception.Message)"
+            }
+        } else {
+            throw "Failed to write $destPath.`nOriginal error: $($lastCopyErr.Exception.Message)"
+        }
     }
 
     Write-Host "Installed agy-acp-proxy to $destPath"

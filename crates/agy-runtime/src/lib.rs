@@ -43,7 +43,7 @@ pub use shim::{
     ShimInstallResult, ShimLinkKind, T3ProfileSelection, default_t3_state_dir,
     default_t3_state_dir_with, detect_installed_t3_state_dir, detect_installed_t3_state_dir_with,
     detect_single_t3_profile_dir, ensure_shim_refreshed, expand_tilde, install_shim,
-    install_shim_with_t3_state, shim_filename, t3_state_dir_has_installation,
+    install_shim_with_t3_state, shim_filename, sweep_retired_shims, t3_state_dir_has_installation,
 };
 pub use t3_settings::{
     DEFAULT_T3_DISPLAY_NAME, DEFAULT_T3_INSTANCE_ID, T3ProviderRegistrationPlan,

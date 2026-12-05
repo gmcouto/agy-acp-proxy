@@ -4,11 +4,13 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agy_proxy_core::{
     AccountRouter, AuthStatus, ControlPlane, CooldownReason, CooldownRecord, CooldownScope,
-    FailoverEventRecord, IPC_PROTOCOL_VERSION, IpcClientRole, IpcErrorCode, IpcRequest,
-    IpcResponse, PROXY_BINARY_VERSION, TurnOutcomeClassification, validate_google_https_url,
+    FailoverEventRecord, IPC_CAP_DRAIN_CLIENTS, IPC_PROTOCOL_VERSION, IpcClientRole, IpcErrorCode,
+    IpcRequest, IpcResponse, MAX_CLIENT_DRAIN_TIMEOUT_SECS, PROXY_BINARY_VERSION,
+    TurnOutcomeClassification, current_executable_fingerprint, validate_google_https_url,
 };
 use agy_proxy_ipc::{ConnectionId, IpcClientInfo, IpcConnectionSender, IpcServerHandler};
 use agy_proxy_router::classify_model_group;
@@ -80,6 +82,8 @@ async fn dispatch_ipc_request(
             protocol_version: IPC_PROTOCOL_VERSION,
             daemon_pid: std::process::id(),
             binary_version: PROXY_BINARY_VERSION.to_owned(),
+            binary_fingerprint: current_executable_fingerprint(),
+            capabilities: vec![IPC_CAP_DRAIN_CLIENTS.to_owned()],
         },
 
         IpcRequest::Ping => IpcResponse::Ok,
@@ -88,6 +92,37 @@ async fn dispatch_ipc_request(
             tracing::info!(conn_id = %client.conn_id, pid = client.client_pid, "received IPC shutdown request");
             state.shutdown_token.cancel();
             IpcResponse::Ok
+        }
+
+        IpcRequest::DrainClients {
+            reason,
+            timeout_ms,
+            shutdown_after,
+            force_kill_after_timeout,
+        } => {
+            let clamped_ms = timeout_ms.min(MAX_CLIENT_DRAIN_TIMEOUT_SECS.saturating_mul(1000));
+            let report = state
+                .drain_acp_clients(
+                    &reason,
+                    Duration::from_millis(clamped_ms),
+                    shutdown_after,
+                    force_kill_after_timeout,
+                    client.client_pid,
+                )
+                .await;
+            if shutdown_after {
+                tracing::info!(
+                    conn_id = %client.conn_id,
+                    pid = client.client_pid,
+                    notified = report.notified_clients,
+                    drained = report.drained_clients,
+                    force_terminated = report.force_terminated_pids.len(),
+                    remaining = report.remaining_clients.len(),
+                    "completed client drain; triggering daemon shutdown"
+                );
+                state.shutdown_token.cancel();
+            }
+            IpcResponse::ClientsDrained(report)
         }
 
         IpcRequest::GetSettings => match state.get_settings().await {

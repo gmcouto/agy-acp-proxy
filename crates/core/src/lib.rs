@@ -2,6 +2,7 @@
 
 pub mod constants;
 pub mod domain;
+pub mod exe_identity;
 pub mod ipc_dto;
 pub mod paths;
 pub mod proxy;
@@ -11,6 +12,7 @@ pub mod traits;
 
 pub use constants::*;
 pub use domain::*;
+pub use exe_identity::*;
 pub use ipc_dto::*;
 pub use paths::*;
 #[cfg(feature = "test-support")]
@@ -123,6 +125,7 @@ mod tests {
         let info = DaemonDiscoveryInfo {
             protocol_version: IPC_PROTOCOL_VERSION,
             binary_version: "0.1.0".to_owned(),
+            binary_fingerprint: Some("a".repeat(64)),
             pid: 4242,
             data_dir: PathBuf::from("/tmp/agy-test"),
             data_dir_hash: "0123456789ab".to_owned(),
@@ -684,6 +687,95 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(AccountId::from("acct-1"), 1usize);
         assert_eq!(map.get(&AccountId::from("acct-1")), Some(&1));
+    }
+
+    #[test]
+    fn ipc_dto_v030_backwards_compat_and_drain_roundtrip() {
+        // Legacy v0.3.0 DaemonDiscoveryInfo JSON without binary_fingerprint deserializes cleanly.
+        let legacy_discovery_json = r#"{
+            "protocol_version": 1,
+            "binary_version": "0.3.0",
+            "pid": 1234,
+            "data_dir": "/tmp/agy-test",
+            "data_dir_hash": "0123456789ab",
+            "ipc_endpoint": "/tmp/agy.sock",
+            "auth_token": "tok",
+            "web_ui_url": "http://127.0.0.1:4242",
+            "started_at": "2026-12-03T12:00:00Z"
+        }"#;
+        let parsed_discovery: DaemonDiscoveryInfo =
+            serde_json::from_str(legacy_discovery_json).expect("parse legacy discovery");
+        assert_eq!(parsed_discovery.binary_fingerprint, None);
+
+        // Legacy v0.3.0 HelloAck without binary_fingerprint or capabilities deserializes cleanly.
+        let legacy_ack_json = r#"{
+            "kind": "hello_ack",
+            "data": {
+                "protocol_version": 1,
+                "daemon_pid": 1234,
+                "binary_version": "0.3.0"
+            }
+        }"#;
+        let parsed_ack: IpcResponse =
+            serde_json::from_str(legacy_ack_json).expect("parse legacy HelloAck");
+        assert_eq!(
+            parsed_ack,
+            IpcResponse::HelloAck {
+                protocol_version: 1,
+                daemon_pid: 1234,
+                binary_version: "0.3.0".to_owned(),
+                binary_fingerprint: None,
+                capabilities: Vec::new(),
+            }
+        );
+
+        // IpcRequest::Shutdown wire format remains identical for v0.3.0 compatibility.
+        let shutdown_json =
+            serde_json::to_string(&IpcRequest::Shutdown).expect("serialize Shutdown");
+        assert_eq!(shutdown_json, r#"{"method":"shutdown"}"#);
+
+        // DrainAndExit push event roundtrip.
+        let push = IpcEnvelope {
+            id: 0,
+            payload: IpcMessageKind::Push(IpcPushEvent::DrainAndExit {
+                reason: "upgrade".to_owned(),
+                grace_ms: 5_000,
+            }),
+        };
+        let encoded_push = serde_json::to_string(&push).expect("encode DrainAndExit");
+        let decoded_push: IpcEnvelope =
+            serde_json::from_str(&encoded_push).expect("decode DrainAndExit");
+        assert_eq!(decoded_push, push);
+
+        // DrainClients request roundtrip.
+        let drain_req = IpcRequest::DrainClients {
+            reason: "daemon stopping".to_owned(),
+            timeout_ms: 5_000,
+            shutdown_after: true,
+            force_kill_after_timeout: true,
+        };
+        let encoded_req = serde_json::to_string(&drain_req).expect("encode DrainClients");
+        let decoded_req: IpcRequest =
+            serde_json::from_str(&encoded_req).expect("decode DrainClients");
+        assert_eq!(decoded_req, drain_req);
+
+        // ClientsDrained response roundtrip.
+        let report = DrainClientsReport {
+            notified_clients: 2,
+            drained_clients: 1,
+            force_terminated_pids: vec![4321],
+            remaining_clients: vec![RemainingClientInfo {
+                conn_id: 7,
+                pid: 9876,
+                start_time_secs: Some(1_700_000_000),
+            }],
+            timed_out: true,
+        };
+        let drain_resp = IpcResponse::ClientsDrained(report);
+        let encoded_resp = serde_json::to_string(&drain_resp).expect("encode ClientsDrained");
+        let decoded_resp: IpcResponse =
+            serde_json::from_str(&encoded_resp).expect("decode ClientsDrained");
+        assert_eq!(decoded_resp, drain_resp);
     }
 
     #[test]

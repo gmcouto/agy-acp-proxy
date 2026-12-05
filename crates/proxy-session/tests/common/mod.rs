@@ -16,13 +16,16 @@ use agy_proxy_core::{
 };
 use agy_proxy_ipc::{
     ConnectionId, DaemonLockGuard, IpcClient, IpcClientConfig, IpcConnectionSender, IpcServer,
-    IpcServerHandler, RuntimePaths, generate_auth_token, write_daemon_info_atomic,
+    IpcServerConfig, IpcServerHandler, RuntimePaths, generate_auth_token, write_daemon_info_atomic,
 };
 use agy_proxy_router::{DefaultAccountRouter, build_union_catalog};
 use agy_proxy_runtime::{
     ensure_canonical_shared_root, provision_account_home, shim_filename, sync_t3_sentinel,
 };
-use agy_proxy_session::{AcpProxyLaunchArgs, DaemonBridge, run_acp_proxy_with_streams};
+use agy_proxy_session::{
+    AcpProxyLaunchArgs, DaemonBridge, ProxyRuntimeOptions, ReconnectConfig,
+    run_acp_proxy_with_streams, run_acp_proxy_with_streams_and_options,
+};
 use agy_proxy_storage::{NewFailoverEvent, StorageHandle};
 use chrono::Utc;
 use serde_json::Value;
@@ -35,13 +38,14 @@ use uuid::Uuid;
 pub struct TestDaemon {
     pub _temp: TempDir,
     pub data_dir: PathBuf,
+    pub runtime_paths: RuntimePaths,
     pub shared_root: PathBuf,
     pub t3_profile_dir: Option<PathBuf>,
     pub mock_agy_bin: PathBuf,
     pub storage: StorageHandle,
     pub state: Arc<TestDaemonState>,
     pub discovery: DaemonDiscoveryInfo,
-    pub _lock: DaemonLockGuard,
+    pub _lock: Option<DaemonLockGuard>,
     shutdown_notify: Arc<Notify>,
     server_task: Option<JoinHandle<()>>,
 }
@@ -63,6 +67,7 @@ pub struct TestDaemonState {
     pub drained_notifications: Mutex<Vec<(AccountId, String)>>,
     pub sentinel_syncs: AtomicUsize,
     pub next_id: AtomicI64,
+    pub draining_for_shutdown: AtomicBool,
 }
 
 pub type StagedLoginEntry = (
@@ -137,6 +142,7 @@ impl TestDaemon {
             drained_notifications: Mutex::new(Vec::new()),
             sentinel_syncs: AtomicUsize::new(0),
             next_id: AtomicI64::new(1),
+            draining_for_shutdown: AtomicBool::new(false),
         });
 
         let runtime_paths = RuntimePaths::resolve(&data_dir).expect("runtime paths");
@@ -144,10 +150,14 @@ impl TestDaemon {
         lock.cleanup_stale_artifacts(&runtime_paths)
             .expect("cleanup stale");
         let auth_token = generate_auth_token().expect("auth token");
-        let server = IpcServer::bind(&runtime_paths, &lock, &auth_token).expect("ipc bind");
+        let server_cfg = IpcServerConfig::default();
+        let fingerprint = server_cfg.binary_fingerprint.clone();
+        let server = IpcServer::bind_with_config(&runtime_paths, &lock, &auth_token, server_cfg)
+            .expect("ipc bind");
         let discovery = DaemonDiscoveryInfo {
             protocol_version: IPC_PROTOCOL_VERSION,
             binary_version: PROXY_BINARY_VERSION.to_owned(),
+            binary_fingerprint: fingerprint,
             pid: std::process::id(),
             data_dir: data_dir.clone(),
             data_dir_hash: data_dir_hash(&data_dir),
@@ -170,13 +180,14 @@ impl TestDaemon {
         Self {
             _temp: temp,
             data_dir,
+            runtime_paths,
             shared_root,
             t3_profile_dir,
             mock_agy_bin: mock_bin,
             storage,
             state,
             discovery,
-            _lock: lock,
+            _lock: Some(lock),
             shutdown_notify,
             server_task: Some(server_task),
         }
@@ -372,6 +383,166 @@ impl TestDaemon {
         }
     }
 
+    #[allow(dead_code)]
+    pub async fn push_drain_and_exit(&self, reason: &str, grace_ms: u64) {
+        let senders: Vec<IpcConnectionSender> = {
+            self.state
+                .connections
+                .read()
+                .await
+                .values()
+                .filter(|(role, _)| *role == IpcClientRole::AcpProxy)
+                .map(|(_, s)| s.clone())
+                .collect()
+        };
+        for sender in senders {
+            let _ = sender
+                .send_push(IpcPushEvent::DrainAndExit {
+                    reason: reason.to_owned(),
+                    grace_ms,
+                })
+                .await;
+        }
+    }
+
+    pub async fn stop_server_only(&mut self, clear_discovery: bool) {
+        self.shutdown_notify.notify_waiters();
+        if let Some(task) = self.server_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        }
+        if clear_discovery && let Some(ref lock) = self._lock {
+            let _ = lock.cleanup_on_shutdown(&self.runtime_paths);
+        }
+        self._lock = None;
+        self.state.connections.write().await.clear();
+        self.state.session_locks.write().await.clear();
+        self.state.upstream_pids.write().await.clear();
+        self.state.active_leases.write().await.clear();
+    }
+
+    pub async fn restart_with_config(
+        &mut self,
+        server_cfg: IpcServerConfig,
+        draining_for_shutdown: bool,
+    ) {
+        self.restart_with_config_and_locks(server_cfg, draining_for_shutdown, Vec::new())
+            .await;
+    }
+
+    /// Restarts the IPC server, seeding any competing `session_locks` entries **before**
+    /// binding the new IPC endpoint, writing `daemon.json`, or accepting connections.
+    pub async fn restart_with_config_and_locks(
+        &mut self,
+        server_cfg: IpcServerConfig,
+        draining_for_shutdown: bool,
+        seed_session_locks: Vec<(String, ConnectionId, u32)>,
+    ) {
+        self.stop_server_only(true).await;
+        self.state
+            .draining_for_shutdown
+            .store(draining_for_shutdown, Ordering::Release);
+        if !seed_session_locks.is_empty() {
+            let mut locks = self.state.session_locks.write().await;
+            for (session_id, owner_conn, owner_pid) in seed_session_locks {
+                locks.insert(session_id, (owner_conn, owner_pid));
+            }
+        }
+
+        let lock = DaemonLockGuard::acquire(&self.runtime_paths).expect("re-acquire daemon lock");
+        let auth_token = generate_auth_token().expect("fresh auth token");
+        let bin_version = server_cfg.binary_version.clone();
+        let bin_fingerprint = server_cfg.binary_fingerprint.clone();
+        let server =
+            IpcServer::bind_with_config(&self.runtime_paths, &lock, &auth_token, server_cfg)
+                .expect("rebind ipc server");
+        let discovery = DaemonDiscoveryInfo {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            binary_version: bin_version,
+            binary_fingerprint: bin_fingerprint,
+            pid: std::process::id(),
+            data_dir: self.data_dir.clone(),
+            data_dir_hash: self.runtime_paths.data_dir_hash.clone(),
+            ipc_endpoint: server.endpoint().to_owned(),
+            auth_token,
+            web_ui_url: self.state.web_ui_url.clone(),
+            started_at: Utc::now(),
+        };
+        write_daemon_info_atomic(&self.runtime_paths, &discovery).expect("rewrite daemon.json");
+
+        let shutdown_notify = Arc::new(Notify::new());
+        let shutdown_wait = Arc::clone(&shutdown_notify);
+        let state_srv = Arc::clone(&self.state);
+        let server_task = tokio::spawn(async move {
+            let _ = server
+                .serve_with_shutdown(state_srv, async move { shutdown_wait.notified().await })
+                .await;
+        });
+
+        self.discovery = discovery;
+        self._lock = Some(lock);
+        self.shutdown_notify = shutdown_notify;
+        self.server_task = Some(server_task);
+    }
+
+    pub async fn connect_bridge_with_reconnect(
+        &self,
+        reconnect_cfg: ReconnectConfig,
+    ) -> (DaemonBridge, mpsc::Receiver<IpcPushEvent>) {
+        let cfg = IpcClientConfig::new(IpcClientRole::AcpProxy);
+        let (client, push_rx) = IpcClient::connect_duplex(&self.discovery, cfg)
+            .await
+            .expect("connect_duplex");
+        (
+            DaemonBridge::from_parts_with_reconnect(
+                client,
+                Some(self.state.web_ui_url.clone()),
+                Some(self.discovery.ipc_endpoint.clone()),
+                Some(self.discovery.auth_token.clone()),
+                reconnect_cfg,
+            ),
+            push_rx,
+        )
+    }
+
+    pub async fn spawn_acp_client_with_reconnect(
+        &self,
+        launch_args: AcpProxyLaunchArgs,
+        reconnect_cfg: ReconnectConfig,
+        options: ProxyRuntimeOptions,
+    ) -> (TestAcpClient, DaemonBridge) {
+        let (bridge, push_rx) = self.connect_bridge_with_reconnect(reconnect_cfg).await;
+        let bridge_handle = bridge.clone();
+        let (client_to_proxy, proxy_stdin) = tokio::io::duplex(64 * 1024);
+        let (proxy_stdout, proxy_to_client) = tokio::io::duplex(64 * 1024);
+
+        let proxy_task = tokio::spawn(async move {
+            run_acp_proxy_with_streams_and_options(
+                launch_args,
+                bridge,
+                push_rx,
+                proxy_stdin,
+                proxy_stdout,
+                options,
+            )
+            .await
+        });
+
+        (
+            TestAcpClient {
+                writer: AcpWriter::new(client_to_proxy),
+                reader: AcpReader::new(BufReader::new(proxy_to_client)),
+                next_id: 1,
+                proxy_task: Some(proxy_task),
+            },
+            bridge_handle,
+        )
+    }
+
+    pub fn default_reconnect_config(&self) -> ReconnectConfig {
+        let mut cfg = ReconnectConfig::new(self.runtime_paths.clone(), IpcClientRole::AcpProxy);
+        cfg.startup_identity = None;
+        cfg
+    }
     pub async fn spawn_acp_client(&self, launch_args: AcpProxyLaunchArgs) -> TestAcpClient {
         let (bridge, push_rx) = self.connect_bridge().await;
         let (client_to_proxy, proxy_stdin) = tokio::io::duplex(64 * 1024);
@@ -437,6 +608,49 @@ impl TestAcpClient {
         }
     }
 
+    pub async fn send_request(&mut self, method: &str, params: Option<Value>) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = JsonRpcRequest::new(JsonRpcId::from(id), method.to_owned(), params);
+        self.writer.write_request(&req).await.expect("write req");
+        id
+    }
+
+    pub async fn wait_for_response(
+        &mut self,
+        expected_id: i64,
+    ) -> (
+        Result<Value, agy_proxy_acp_protocol::JsonRpcError>,
+        Vec<JsonRpcMessage>,
+    ) {
+        let mut side_messages = Vec::new();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(20), self.reader.read_message())
+                .await
+                .expect("timed out waiting for proxy response")
+                .expect("read message")
+                .expect("unexpected EOF waiting for proxy response");
+
+            match msg {
+                JsonRpcMessage::Response(resp) if resp.id == JsonRpcId::from(expected_id) => {
+                    return (resp.into_result(), side_messages);
+                }
+                other => side_messages.push(other),
+            }
+        }
+    }
+
+    pub async fn wait_for_exit(
+        mut self,
+        timeout: Duration,
+    ) -> Result<(), agy_proxy_session::ProxySessionError> {
+        let task = self.proxy_task.take().expect("proxy task present");
+        tokio::time::timeout(timeout, task)
+            .await
+            .expect("timed out waiting for proxy exit")
+            .expect("proxy task join")
+    }
+
     pub async fn read_next_message(&mut self) -> JsonRpcMessage {
         tokio::time::timeout(Duration::from_secs(20), self.reader.read_message())
             .await
@@ -459,10 +673,19 @@ impl TestAcpClient {
 
 impl IpcServerHandler for TestDaemonState {
     async fn on_connect(&self, client: agy_proxy_ipc::IpcClientInfo, sender: IpcConnectionSender) {
+        let late_sender = sender.clone();
         self.connections
             .write()
             .await
             .insert(client.conn_id, (client.client_role, sender));
+        if client.client_role == IpcClientRole::AcpProxy
+            && self.draining_for_shutdown.load(Ordering::Acquire)
+        {
+            let _ = late_sender.try_send_push(IpcPushEvent::DrainAndExit {
+                reason: "daemon shutting down".to_owned(),
+                grace_ms: 0,
+            });
+        }
     }
 
     async fn on_disconnect(&self, conn_id: ConnectionId) {

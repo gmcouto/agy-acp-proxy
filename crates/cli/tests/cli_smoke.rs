@@ -415,6 +415,7 @@ fn daemon_status_json_clears_stale_discovery_fields_when_not_locked() {
     let stale_info = DaemonDiscoveryInfo {
         protocol_version: 1,
         binary_version: "0.1.0-crashed".to_owned(),
+        binary_fingerprint: None,
         pid: 888_888,
         data_dir: runtime_paths.data_dir.clone(),
         data_dir_hash: runtime_paths.data_dir_hash.clone(),

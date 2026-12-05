@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
+use tokio_util::sync::CancellationToken;
 
 use agy_proxy_core::{
     DaemonDiscoveryInfo, IPC_PROTOCOL_VERSION, IpcClientRole, IpcEnvelope, IpcErrorCode,
@@ -65,13 +66,24 @@ pub struct HelloAckInfo {
     pub daemon_pid: u32,
     /// Running daemon binary version.
     pub binary_version: String,
+    /// SHA-256 hex fingerprint of the running daemon executable, if advertised.
+    pub binary_fingerprint: Option<String>,
+    /// Backwards-compatible IPC capability tokens advertised by the daemon.
+    pub capabilities: Vec<String>,
+}
+
+impl HelloAckInfo {
+    /// Returns `true` if the daemon advertised the given capability token in `HelloAck`.
+    pub fn supports_capability(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
+    }
 }
 
 #[derive(Debug)]
 struct IpcClientInner {
     hello_ack: HelloAckInfo,
     next_id: AtomicU64,
-    connected: AtomicBool,
+    connected: Arc<AtomicBool>,
     outbound_tx: mpsc::Sender<IpcEnvelope>,
     pending: Arc<PendingMap>,
     default_request_timeout: Duration,
@@ -136,7 +148,7 @@ impl IpcClient {
         Self::from_stream(stream, auth_token, config, push_tx).await
     }
 
-    async fn from_stream<S>(
+    pub(crate) async fn from_stream<S>(
         stream: S,
         auth_token: &str,
         config: IpcClientConfig,
@@ -179,10 +191,14 @@ impl IpcClient {
                 protocol_version,
                 daemon_pid,
                 binary_version,
+                binary_fingerprint,
+                capabilities,
             }) => HelloAckInfo {
                 protocol_version,
                 daemon_pid,
                 binary_version,
+                binary_fingerprint,
+                capabilities,
             },
             IpcMessageKind::Response(IpcResponse::Error {
                 code: IpcErrorCode::Unauthorized,
@@ -200,11 +216,13 @@ impl IpcClient {
 
         let pending: Arc<PendingMap> = Arc::new(Mutex::new(HashMap::new()));
         let connected = Arc::new(AtomicBool::new(true));
+        let io_cancel = CancellationToken::new();
         let (outbound_tx, mut outbound_rx) =
             mpsc::channel::<IpcEnvelope>(config.outbound_queue_capacity.max(1));
 
         let writer_connected = Arc::clone(&connected);
         let writer_pending = Arc::clone(&pending);
+        let writer_io_cancel = io_cancel.clone();
         let writer_handle = tokio::spawn(async move {
             while let Some(env) = outbound_rx.recv().await {
                 if writer.send_envelope(&env).await.is_err() {
@@ -213,13 +231,21 @@ impl IpcClient {
             }
             writer_connected.store(false, Ordering::Release);
             drain_pending_with_disconnect(&writer_pending);
+            writer_io_cancel.cancel();
         });
 
+        let writer_abort_for_reader = writer_handle.abort_handle();
         let reader_connected = Arc::clone(&connected);
         let reader_pending = Arc::clone(&pending);
+        let reader_io_cancel = io_cancel;
         let reader_handle = tokio::spawn(async move {
             loop {
-                match reader.next_envelope().await {
+                let next_frame = tokio::select! {
+                    biased;
+                    _ = reader_io_cancel.cancelled() => break,
+                    frame = reader.next_envelope() => frame,
+                };
+                match next_frame {
                     Ok(Some(env)) => match env.payload {
                         IpcMessageKind::Response(resp) => {
                             let waiter = {
@@ -233,7 +259,13 @@ impl IpcClient {
                         IpcMessageKind::Push(event) => {
                             if let Some(tx) = &push_tx {
                                 // If the caller dropped the receiver, keep servicing requests cleanly.
-                                let _ = tx.send(event).await;
+                                // Race against `reader_io_cancel` so writer-error teardown cannot
+                                // stall on a full `push_rx` channel.
+                                tokio::select! {
+                                    biased;
+                                    _ = reader_io_cancel.cancelled() => break,
+                                    _ = tx.send(event) => {}
+                                }
                             }
                         }
                         IpcMessageKind::Request(_) => {
@@ -253,13 +285,14 @@ impl IpcClient {
 
             reader_connected.store(false, Ordering::Release);
             drain_pending_with_disconnect(&reader_pending);
+            writer_abort_for_reader.abort();
         });
 
         Ok(Self {
             inner: Arc::new(IpcClientInner {
                 hello_ack,
                 next_id: AtomicU64::new(2),
-                connected: AtomicBool::new(true),
+                connected,
                 outbound_tx,
                 pending,
                 default_request_timeout: config.request_timeout,
@@ -299,6 +332,9 @@ impl IpcClient {
         let (resp_tx, resp_rx) = oneshot::channel();
         {
             let mut guard = lock_pending(&self.inner.pending);
+            if !self.inner.connected.load(Ordering::Acquire) {
+                return Err(IpcError::Disconnected);
+            }
             guard.insert(id, resp_tx);
         }
         let mut pending_guard = PendingCleanupGuard {

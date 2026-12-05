@@ -30,8 +30,9 @@ pub use bootstrap::{
 pub use client::{HelloAckInfo, IpcClient, IpcClientConfig};
 pub use discovery::{
     DaemonLockGuard, SpawnLockGuard, cleanup_stale_if_unlocked, constant_time_eq_token,
-    generate_auth_token, is_daemon_lock_held, is_pid_alive, read_daemon_info,
-    write_daemon_info_atomic,
+    generate_auth_token, is_allowed_proxy_exe_path, is_daemon_lock_held, is_pid_alive,
+    is_process_status_alive, is_same_process_alive, process_identity_if_allowed_proxy,
+    process_start_time_secs, read_daemon_info, write_daemon_info_atomic,
 };
 pub use error::IpcError;
 #[cfg(unix)]
@@ -59,9 +60,10 @@ mod tests {
     use tokio::sync::{Barrier, Notify, mpsc};
 
     use agy_proxy_core::{
-        AccountId, DaemonDiscoveryInfo, DaemonSettings, IPC_PROTOCOL_VERSION, IpcClientRole,
-        IpcEnvelope, IpcErrorCode, IpcMessageKind, IpcPushEvent, IpcRequest, IpcResponse,
-        PROXY_BINARY_VERSION,
+        AccountId, DaemonDiscoveryInfo, DaemonSettings, IPC_CAP_DRAIN_CLIENTS,
+        IPC_PROTOCOL_VERSION, IpcClientRole, IpcEnvelope, IpcErrorCode, IpcMessageKind,
+        IpcPushEvent, IpcRequest, IpcResponse, PROXY_BINARY_VERSION,
+        current_executable_fingerprint,
     };
 
     use super::*;
@@ -141,6 +143,7 @@ mod tests {
         DaemonDiscoveryInfo {
             protocol_version: IPC_PROTOCOL_VERSION,
             binary_version: PROXY_BINARY_VERSION.to_owned(),
+            binary_fingerprint: current_executable_fingerprint(),
             pid: std::process::id(),
             data_dir: paths.data_dir.clone(),
             data_dir_hash: paths.data_dir_hash.clone(),
@@ -1048,5 +1051,424 @@ mod tests {
         drop(connected);
         shutdown.notify_waiters();
         server_task.await.expect("join").expect("ok");
+    }
+
+    #[tokio::test]
+    async fn ipc_client_is_connected_turns_false_immediately_on_server_drop() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("drop-connected");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+        let paths = RuntimePaths::resolve(&data_dir).expect("resolve");
+        let lock = DaemonLockGuard::acquire(&paths).expect("lock");
+        let token = generate_auth_token().expect("token");
+        let server = IpcServer::bind(&paths, &lock, token.clone()).expect("bind");
+        let info = build_discovery(&paths, server.endpoint().to_owned(), token);
+
+        let handler = Arc::new(TestHandler::new(None));
+        let shutdown = Arc::new(Notify::new());
+        let server_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            let shutdown = Arc::clone(&shutdown);
+            async move {
+                server
+                    .serve_with_shutdown(handler, async move { shutdown.notified().await })
+                    .await
+            }
+        });
+
+        let client = IpcClient::connect(&info, IpcClientConfig::new(IpcClientRole::AcpProxy))
+            .await
+            .expect("connect");
+        assert!(client.is_connected());
+
+        // Shut down server while client is completely idle (no writes sent).
+        shutdown.notify_waiters();
+        server_task.await.expect("join").expect("server ok");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while client.is_connected() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "client.is_connected() stayed true after server EOF"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Subsequent request fails immediately with Disconnected (never waiting 60s request_timeout).
+        let started = std::time::Instant::now();
+        let err = client
+            .request(IpcRequest::Ping)
+            .await
+            .expect_err("ping on closed client must fail");
+        assert!(matches!(err, IpcError::Disconnected));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "expected immediate fail-fast, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn ipc_client_writer_error_symmetrically_closes_push_stream() {
+        use std::io::{self, ErrorKind};
+        use std::pin::Pin;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct FailAfterHandshakeStream {
+            inner: tokio::io::DuplexStream,
+            fail_writes: Arc<AtomicBool>,
+        }
+
+        impl AsyncRead for FailAfterHandshakeStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for FailAfterHandshakeStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.fail_writes.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "injected write failure",
+                    )));
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if self.fail_writes.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "injected flush failure",
+                    )));
+                }
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (client_duplex, server_duplex) = tokio::io::duplex(16 * 1024);
+        let fail_writes = Arc::new(AtomicBool::new(false));
+        let wrapped = FailAfterHandshakeStream {
+            inner: client_duplex,
+            fail_writes: Arc::clone(&fail_writes),
+        };
+
+        // Keep server side alive & silent after sending HelloAck so reader would otherwise block forever.
+        let server_task = tokio::spawn(async move {
+            let (mut r, mut w) = split_ipc_stream(server_duplex, MAX_IPC_LINE_BYTES);
+            let hello = r.next_envelope().await.expect("read hello").expect("hello");
+            let ack = IpcEnvelope {
+                id: hello.id,
+                payload: IpcMessageKind::Response(IpcResponse::HelloAck {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    daemon_pid: std::process::id(),
+                    binary_version: PROXY_BINARY_VERSION.to_owned(),
+                    binary_fingerprint: Some("f".repeat(64)),
+                    capabilities: vec![IPC_CAP_DRAIN_CLIENTS.to_owned()],
+                }),
+            };
+            w.send_envelope(&ack).await.expect("send ack");
+            // Keep both halves alive until task is aborted.
+            std::future::pending::<()>().await;
+            drop((r, w));
+        });
+
+        let (push_tx, mut push_rx) = mpsc::channel(8);
+        let client = IpcClient::from_stream(
+            wrapped,
+            "tok",
+            IpcClientConfig::new(IpcClientRole::AcpProxy),
+            Some(push_tx),
+        )
+        .await
+        .expect("handshake");
+        assert!(client.is_connected());
+
+        // Inject write error while server read half stays open.
+        fail_writes.store(true, Ordering::Release);
+        let err = client
+            .request(IpcRequest::Ping)
+            .await
+            .expect_err("write error must fail request");
+        assert!(matches!(err, IpcError::Disconnected));
+        assert!(!client.is_connected());
+
+        // Writer cancellation must immediately terminate reader and close push_rx.
+        let next_push = tokio::time::timeout(Duration::from_secs(2), push_rx.recv())
+            .await
+            .expect("push_rx must close promptly on writer failure");
+        assert!(next_push.is_none());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn writer_error_cancels_reader_even_when_push_channel_is_full() {
+        use std::io::{self, ErrorKind};
+        use std::pin::Pin;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct FailAfterHandshakeStream {
+            inner: tokio::io::DuplexStream,
+            fail_writes: Arc<AtomicBool>,
+        }
+
+        impl AsyncRead for FailAfterHandshakeStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for FailAfterHandshakeStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.fail_writes.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "injected write failure",
+                    )));
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if self.fail_writes.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "injected flush failure",
+                    )));
+                }
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (client_duplex, server_duplex) = tokio::io::duplex(16 * 1024);
+        let fail_writes = Arc::new(AtomicBool::new(false));
+        let wrapped = FailAfterHandshakeStream {
+            inner: client_duplex,
+            fail_writes: Arc::clone(&fail_writes),
+        };
+
+        let pushes_sent = Arc::new(Notify::new());
+        let pushes_sent_srv = Arc::clone(&pushes_sent);
+        let server_task = tokio::spawn(async move {
+            let (mut r, mut w) = split_ipc_stream(server_duplex, MAX_IPC_LINE_BYTES);
+            let hello = r.next_envelope().await.expect("read hello").expect("hello");
+            let ack = IpcEnvelope {
+                id: hello.id,
+                payload: IpcMessageKind::Response(IpcResponse::HelloAck {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    daemon_pid: std::process::id(),
+                    binary_version: PROXY_BINARY_VERSION.to_owned(),
+                    binary_fingerprint: Some("f".repeat(64)),
+                    capabilities: vec![IPC_CAP_DRAIN_CLIENTS.to_owned()],
+                }),
+            };
+            w.send_envelope(&ack).await.expect("send ack");
+
+            // Send 2 push frames into a capacity-1 push_rx so the reader blocks on the 2nd send.
+            for _ in 0..2 {
+                let push = IpcEnvelope {
+                    id: 0,
+                    payload: IpcMessageKind::Push(IpcPushEvent::CatalogOrSettingsUpdated),
+                };
+                w.send_envelope(&push).await.expect("send push");
+            }
+            pushes_sent_srv.notify_one();
+            std::future::pending::<()>().await;
+            drop((r, w));
+        });
+
+        let (push_tx, mut push_rx) = mpsc::channel(1);
+        let push_tx_watcher = push_tx.clone();
+        let client = IpcClient::from_stream(
+            wrapped,
+            "tok",
+            IpcClientConfig::new(IpcClientRole::AcpProxy),
+            Some(push_tx),
+        )
+        .await
+        .expect("handshake");
+
+        // Wait until the server has sent both pushes and the first push fills the capacity-1 channel.
+        pushes_sent.notified().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while push_tx_watcher.capacity() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("push channel should become full");
+        // Drop our watcher clone so only the reader task holds a Sender; when reader exits,
+        // `push_rx` will observe closure right after the 1 buffered item.
+        drop(push_tx_watcher);
+        // Yield briefly so the reader advances to the 2nd push frame and parks on `tx.send(event)`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Inject write error while `push_rx` is still full and undrained.
+        fail_writes.store(true, Ordering::Release);
+        let err = client
+            .request(IpcRequest::Ping)
+            .await
+            .expect_err("write error must fail request");
+        assert!(matches!(err, IpcError::Disconnected));
+        assert!(!client.is_connected());
+
+        // Drain the single buffered push item; reader must have exited already so the very next
+        // recv returns `None` immediately (without the 2nd push hanging teardown).
+        let first = tokio::time::timeout(Duration::from_secs(2), push_rx.recv())
+            .await
+            .expect("buffered push available");
+        assert!(matches!(
+            first,
+            Some(IpcPushEvent::CatalogOrSettingsUpdated)
+        ));
+        let closed = tokio::time::timeout(Duration::from_secs(2), push_rx.recv())
+            .await
+            .expect("reader must exit promptly despite full push_rx");
+        assert!(closed.is_none());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hello_ack_advertises_fingerprint_and_capabilities() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("hello-ack-caps");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+        let paths = RuntimePaths::resolve(&data_dir).expect("resolve");
+        let lock = DaemonLockGuard::acquire(&paths).expect("lock");
+        let token = generate_auth_token().expect("token");
+        let custom_cfg = IpcServerConfig {
+            binary_version: "9.9.9-test".to_owned(),
+            binary_fingerprint: Some("ab".repeat(32)),
+            capabilities: vec![IPC_CAP_DRAIN_CLIENTS.to_owned()],
+            ..IpcServerConfig::default()
+        };
+        let server =
+            IpcServer::bind_with_config(&paths, &lock, token.clone(), custom_cfg).expect("bind");
+        let info = build_discovery(&paths, server.endpoint().to_owned(), token);
+
+        let handler = Arc::new(TestHandler::new(None));
+        let shutdown = Arc::new(Notify::new());
+        let server_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            let shutdown = Arc::clone(&shutdown);
+            async move {
+                server
+                    .serve_with_shutdown(handler, async move { shutdown.notified().await })
+                    .await
+            }
+        });
+
+        let client = IpcClient::connect(&info, IpcClientConfig::new(IpcClientRole::Cli))
+            .await
+            .expect("connect");
+        let ack = client.hello_ack();
+        assert_eq!(ack.binary_version, "9.9.9-test");
+        assert_eq!(
+            ack.binary_fingerprint.as_deref(),
+            Some("ab".repeat(32).as_str())
+        );
+        assert!(ack.supports_capability(IPC_CAP_DRAIN_CLIENTS));
+        assert!(!ack.supports_capability("unknown_cap"));
+
+        drop(client);
+        shutdown.notify_waiters();
+        server_task.await.expect("join").expect("ok");
+    }
+
+    #[test]
+    fn process_status_treats_zombie_and_dead_as_not_alive() {
+        assert!(!is_process_status_alive(sysinfo::ProcessStatus::Zombie));
+        assert!(!is_process_status_alive(sysinfo::ProcessStatus::Dead));
+        assert!(is_process_status_alive(sysinfo::ProcessStatus::Run));
+        assert!(is_process_status_alive(sysinfo::ProcessStatus::Sleep));
+
+        let pid = std::process::id();
+        let start = process_start_time_secs(pid).expect("current pid start time");
+        assert!(is_same_process_alive(pid, None));
+        assert!(is_same_process_alive(pid, Some(start)));
+        assert!(!is_same_process_alive(pid, Some(start.wrapping_add(12345))));
+        assert!(!is_same_process_alive(0, None));
+        assert_eq!(process_start_time_secs(0), None);
+    }
+
+    #[test]
+    fn is_allowed_proxy_exe_path_matches_only_proxy_and_shim_names() {
+        use std::path::Path;
+
+        for allowed in [
+            "/usr/local/bin/agy-acp-proxy",
+            r"C:\Users\Alice\bin\agy-acp-proxy.exe",
+            "/home/alice/.local/share/agy-acp-proxy/bin/agy",
+            r"C:\Users\Alice\AppData\Local\agy-acp-proxy\bin\agy.exe",
+            "/opt/antigravity/antigravity",
+            r"C:\Tools\ANTIGRAVITY.EXE",
+            r"C:\Users\Alice\AppData\Local\agy-acp-proxy\bin\.agy.exe.old-1234abcd",
+            "/tmp/bin/.agy.old-1234",
+            r"C:\Users\Alice\.local\bin\.agy-acp-proxy.exe.old-abcd",
+            "/usr/local/bin/.agy-acp-proxy.old-9999",
+            "/usr/local/bin/agy-acp-proxy (deleted)",
+            "/home/alice/.local/share/agy-acp-proxy/bin/agy (deleted)",
+        ] {
+            assert!(
+                is_allowed_proxy_exe_path(Path::new(allowed)),
+                "expected allowed proxy exe path: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "",
+            r"C:\Windows\System32\notepad.exe",
+            "/usr/bin/python",
+            "/bin/bash",
+            r"C:\Tools\agy-other.exe",
+            r"C:\target\debug\deps\e2e-abc123.exe",
+            "/tmp/target/debug/deps/cli_smoke-deadbeef",
+        ] {
+            assert!(
+                !is_allowed_proxy_exe_path(Path::new(rejected)),
+                "expected rejected exe path: {rejected}"
+            );
+        }
+
+        // The cargo test runner executable is never an allowed proxy exe.
+        assert_eq!(process_identity_if_allowed_proxy(std::process::id()), None);
+        assert_eq!(process_identity_if_allowed_proxy(0), None);
     }
 }

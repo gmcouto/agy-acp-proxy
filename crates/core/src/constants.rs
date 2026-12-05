@@ -9,6 +9,17 @@ pub const PROXY_BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Wire protocol version for local daemon IPC handshakes.
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
+/// IPC capability token advertised in `HelloAck.capabilities` when the daemon supports
+/// [`crate::IpcRequest::DrainClients`] and [`crate::IpcPushEvent::DrainAndExit`].
+pub const IPC_CAP_DRAIN_CLIENTS: &str = "drain_clients";
+
+/// Default grace timeout (seconds) when draining connected `agy-acp-proxy acp` clients.
+pub const DEFAULT_CLIENT_DRAIN_TIMEOUT_SECS: u64 = 5;
+
+/// Upper bound (seconds) enforced across CLI parsing, RPC timeout calculation, and daemon
+/// `DrainClients` handling.
+pub const MAX_CLIENT_DRAIN_TIMEOUT_SECS: u64 = 120;
+
 /// Environment variable set on all spawned upstream `agy` child processes to prevent self-recursion.
 pub const AGY_ACP_PROXY_ACTIVE_ENV: &str = "AGY_ACP_PROXY_ACTIVE";
 

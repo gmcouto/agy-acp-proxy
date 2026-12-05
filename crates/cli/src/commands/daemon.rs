@@ -4,12 +4,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agy_proxy_core::{
-    AccountSummary, ActiveSessionSummary, IpcClientRole, IpcRequest, IpcResponse, PoolOverview,
-    WebUiBindMode, redact_proxy_url_for_display,
+    AccountSummary, ActiveSessionSummary, IPC_CAP_DRAIN_CLIENTS, IpcClientRole, IpcRequest,
+    IpcResponse, MAX_CLIENT_DRAIN_TIMEOUT_SECS, PoolOverview, WebUiBindMode,
+    redact_proxy_url_for_display,
 };
 use agy_proxy_daemon::{DaemonConfig, DaemonService};
 use agy_proxy_ipc::{
-    RuntimePaths, cleanup_stale_if_unlocked, is_daemon_lock_held, read_daemon_info,
+    RuntimePaths, cleanup_stale_if_unlocked, is_daemon_lock_held, is_same_process_alive,
+    process_identity_if_allowed_proxy, read_daemon_info,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -62,7 +64,12 @@ pub async fn run(args: DaemonArgs, data_dir: Option<&Path>) -> anyhow::Result<()
             run_start(&resolved_data_dir, port.or(args.port), effective_host).await
         }
         Some(DaemonCommand::Status { json }) => run_status(&resolved_data_dir, json).await,
-        Some(DaemonCommand::Stop) => run_stop(&resolved_data_dir).await,
+        Some(DaemonCommand::Stop {
+            no_drain_clients,
+            drain_timeout,
+            force,
+            ..
+        }) => run_stop(&resolved_data_dir, !no_drain_clients, drain_timeout, force).await,
     }
 }
 
@@ -179,7 +186,13 @@ async fn collect_daemon_status(data_dir: &Path) -> anyhow::Result<SafeDaemonStat
     Ok(status)
 }
 
-async fn run_stop(data_dir: &Path) -> anyhow::Result<()> {
+async fn run_stop(
+    data_dir: &Path,
+    drain_clients: bool,
+    drain_timeout_secs: u64,
+    force: bool,
+) -> anyhow::Result<()> {
+    let drain_timeout_secs = drain_timeout_secs.min(MAX_CLIENT_DRAIN_TIMEOUT_SECS);
     let runtime_paths = RuntimePaths::resolve(data_dir)?;
     let lock_held = is_daemon_lock_held(&runtime_paths)?;
 
@@ -200,9 +213,71 @@ async fn run_stop(data_dir: &Path) -> anyhow::Result<()> {
         );
     };
 
-    match send_ipc(&conn.client, IpcRequest::Shutdown, DEFAULT_CLI_IPC_TIMEOUT).await? {
-        IpcResponse::Ok => {}
-        other => anyhow::bail!("unexpected daemon response to Shutdown: {other:?}"),
+    let daemon_pid = conn.discovery.pid;
+    let wait_for_daemon_start_time = if daemon_pid != 0 && daemon_pid != std::process::id() {
+        tokio::task::spawn_blocking(move || process_identity_if_allowed_proxy(daemon_pid))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let supports_drain = conn
+        .client
+        .hello_ack()
+        .supports_capability(IPC_CAP_DRAIN_CLIENTS);
+
+    if drain_clients && supports_drain {
+        let rpc_timeout =
+            Duration::from_secs(drain_timeout_secs).saturating_add(Duration::from_secs(10));
+        let resp = send_ipc(
+            &conn.client,
+            IpcRequest::DrainClients {
+                reason: "daemon stopping".to_owned(),
+                timeout_ms: drain_timeout_secs.saturating_mul(1000),
+                shutdown_after: true,
+                force_kill_after_timeout: force,
+            },
+            rpc_timeout,
+        )
+        .await?;
+        match resp {
+            IpcResponse::ClientsDrained(report) => {
+                if report.notified_clients > 0 {
+                    println!(
+                        "Drained {}/{} active ACP client(s).",
+                        report.drained_clients, report.notified_clients
+                    );
+                    if !report.force_terminated_pids.is_empty() {
+                        println!(
+                            "Force-terminated tracked ACP client PID(s): {:?}",
+                            report.force_terminated_pids
+                        );
+                    }
+                    if !report.remaining_clients.is_empty() {
+                        let remaining_pids: Vec<u32> =
+                            report.remaining_clients.iter().map(|c| c.pid).collect();
+                        eprintln!(
+                            "Warning: {} active ACP client(s) remained past drain timeout (PIDs: {remaining_pids:?}). Re-run with `--force` if they are stuck.",
+                            report.remaining_clients.len()
+                        );
+                    }
+                }
+            }
+            other => anyhow::bail!("unexpected daemon response to DrainClients: {other:?}"),
+        }
+    } else {
+        if drain_clients && !supports_drain {
+            eprintln!(
+                "Running daemon (v{}) does not support graceful client drain; stopping daemon directly.",
+                conn.client.hello_ack().binary_version
+            );
+        }
+        match send_ipc(&conn.client, IpcRequest::Shutdown, DEFAULT_CLI_IPC_TIMEOUT).await? {
+            IpcResponse::Ok => {}
+            other => anyhow::bail!("unexpected daemon response to Shutdown: {other:?}"),
+        }
     }
     drop(conn);
 
@@ -211,6 +286,28 @@ async fn run_stop(data_dir: &Path) -> anyhow::Result<()> {
         let still_locked = is_daemon_lock_held(&runtime_paths)?;
         let info_present = read_daemon_info(&runtime_paths)?.is_some();
         if !still_locked && !info_present {
+            if let Some(expected_start) = wait_for_daemon_start_time {
+                let exit_deadline =
+                    deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+                loop {
+                    let alive = tokio::task::spawn_blocking(move || {
+                        is_same_process_alive(daemon_pid, Some(expected_start))
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= exit_deadline {
+                        tracing::debug!(
+                            pid = daemon_pid,
+                            "daemon process still tearing down after lock release grace window"
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(DAEMON_STOP_POLL).await;
+                }
+            }
             println!("Daemon stopped.");
             return Ok(());
         }
@@ -350,6 +447,7 @@ mod tests {
         let stale_info = DaemonDiscoveryInfo {
             protocol_version: 1,
             binary_version: "0.1.0-crashed".to_owned(),
+            binary_fingerprint: None,
             pid: 999_999,
             data_dir: runtime_paths.data_dir.clone(),
             data_dir_hash: runtime_paths.data_dir_hash.clone(),

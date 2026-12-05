@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use agy_proxy_core::{
     APP_NAME, ControlPlane, DaemonDiscoveryInfo, IPC_PROTOCOL_VERSION, PROXY_BINARY_VERSION,
-    WebUiBindMode, tmp_root,
+    WebUiBindMode, current_executable_fingerprint, tmp_root,
 };
-use agy_proxy_ipc::{DaemonLockGuard, IpcServer, RuntimePaths, generate_auth_token};
+use agy_proxy_ipc::{
+    DaemonLockGuard, IpcServer, IpcServerConfig, RuntimePaths, generate_auth_token,
+};
 use agy_proxy_quota::SchedulerConfig;
 use agy_proxy_runtime::{
     default_t3_state_dir, default_user_gemini_dir, ensure_canonical_shared_root,
@@ -198,6 +200,10 @@ impl DaemonService {
         }
 
         let auth_token = generate_auth_token()?;
+        let binary_fingerprint = tokio::task::spawn_blocking(current_executable_fingerprint)
+            .await
+            .ok()
+            .flatten();
 
         let (web_server, web_ui_url) = if config.enable_web_ui {
             let preferred_port = config.web_ui_port_override.unwrap_or(settings.web_ui_port);
@@ -224,12 +230,21 @@ impl DaemonService {
             (None, String::new())
         };
 
-        let ipc_server = IpcServer::bind(&runtime_paths, &lock_guard, auth_token.clone())?;
+        let ipc_server = IpcServer::bind_with_config(
+            &runtime_paths,
+            &lock_guard,
+            auth_token.clone(),
+            IpcServerConfig {
+                binary_fingerprint: binary_fingerprint.clone(),
+                ..Default::default()
+            },
+        )?;
         let ipc_endpoint = ipc_server.endpoint().to_owned();
 
         let discovery = DaemonDiscoveryInfo {
             protocol_version: IPC_PROTOCOL_VERSION,
             binary_version: PROXY_BINARY_VERSION.to_owned(),
+            binary_fingerprint,
             pid: std::process::id(),
             data_dir: runtime_paths.data_dir.clone(),
             data_dir_hash: runtime_paths.data_dir_hash.clone(),
