@@ -7,7 +7,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use agy_proxy_acp_protocol::{
-    AUTH_REQUIRED, JsonRpcId, JsonRpcMessage, JsonRpcResponse, REQUEST_CANCELLED, methods,
+    AUTH_REQUIRED, INTERNAL_ERROR, INVALID_PARAMS, JsonRpcId, JsonRpcMessage, JsonRpcResponse,
+    REQUEST_CANCELLED, methods,
 };
 use agy_proxy_core::{
     AccountId, AuthStatus, CooldownReason, CooldownScope, DaemonSettingsPatch, IpcClientRole,
@@ -3153,8 +3154,11 @@ async fn steered_prompt_drains_cleanly_on_failover_failure_and_usage_update_is_s
         .await
         .expect("both base and steered prompts must receive errors when failover fails");
 
-        assert_eq!(e1.unwrap().code, AUTH_REQUIRED);
-        assert_eq!(e2.unwrap().code, AUTH_REQUIRED);
+        // `acc-1` is still authenticated (only cooled down after quota exhaustion) while `acc-2`
+        // failed auth, so routing returns `AllAccountsCooledDown` -> `INTERNAL_ERROR` (-32603),
+        // NOT `AUTH_REQUIRED` (-32000).
+        assert_eq!(e1.unwrap().code, INTERNAL_ERROR);
+        assert_eq!(e2.unwrap().code, INTERNAL_ERROR);
         assert!(daemon.state.active_leases.read().await.is_empty());
 
         client.close_and_wait().await;
@@ -5898,4 +5902,981 @@ async fn concurrent_session_close_during_recovering_preserves_healthy_sibling_se
 
     client.close_and_wait().await;
     daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_model_without_thought_level_succeeds_even_with_stale_cached_thought_level() {
+    let daemon = TestDaemon::start(false).await;
+    let ws = workspace_dir(&daemon);
+
+    let scenario = json!({
+        "models": [
+            {
+                "id": "gemini-4-neon",
+                "name": "Gemini 4 Neon",
+                "thought_levels": ["low", "medium", "high", "xhigh"],
+                "default_thought_level": "high"
+            },
+            {
+                "id": "gemini-pro-orchestrator-neon",
+                "name": "Orchestrator (Neon)",
+                "thought_levels": []
+            },
+            {
+                "id": "gemini-pro-orchestrator-argon",
+                "name": "Orchestrator (Argon)",
+                "thought_levels": []
+            }
+        ],
+        "turns": [
+            { "action": "success", "reply": "Orchestrator Argon reply ok" },
+            { "action": "success", "reply": "Orchestrator Neon reply ok" }
+        ]
+    });
+
+    for (id, rank) in [("acc-1", 1), ("acc-2", 2)] {
+        daemon
+            .add_account(
+                id,
+                rank,
+                scenario.clone(),
+                true,
+                vec![
+                    make_entitlement(
+                        id,
+                        "gemini-4-neon",
+                        "Gemini 4 Neon",
+                        true,
+                        &["low", "medium", "high", "xhigh"],
+                    ),
+                    // Simulate a stale/polluted DB catalog entry where `gemini-pro-orchestrator-neon`
+                    // still carries cached `thought_level` options even though upstream omits them.
+                    make_entitlement(
+                        id,
+                        "gemini-pro-orchestrator-neon",
+                        "Orchestrator (Neon)",
+                        false,
+                        &["low", "medium", "high", "xhigh"],
+                    ),
+                    // Clean catalog entry with no `thought_level`.
+                    make_entitlement(
+                        id,
+                        "gemini-pro-orchestrator-argon",
+                        "Orchestrator (Argon)",
+                        false,
+                        &[],
+                    ),
+                ],
+            )
+            .await;
+    }
+
+    let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+    let _ = client
+        .call(
+            methods::INITIALIZE,
+            Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+        )
+        .await;
+    let (new_res, _) = client
+        .call(
+            methods::SESSION_NEW,
+            Some(json!({ "cwd": ws, "mcpServers": [] })),
+        )
+        .await;
+    let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+    // 1. Switch to `gemini-pro-orchestrator-argon` (thought_level: None in catalog).
+    //    `SetConfigOptionResponse` MUST strip `thought_level`, and prompting MUST succeed on acc-1
+    //    without sending a stale `thought_level` RPC or creating any cooldowns.
+    let (set_argon, _) = client
+        .call(
+            methods::SESSION_SET_CONFIG_OPTION,
+            Some(json!({
+                "sessionId": sid,
+                "configId": "model",
+                "value": "gemini-pro-orchestrator-argon"
+            })),
+        )
+        .await;
+    let argon_opts = set_argon.expect("set model argon")["configOptions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !argon_opts.iter().any(|o| {
+            o.get("id").and_then(Value::as_str) == Some("thought_level")
+                || o.get("category").and_then(Value::as_str) == Some("thought_level")
+        }),
+        "Orchestrator (Argon) must not advertise thought_level inherited from default model: {argon_opts:?}"
+    );
+
+    let (p1, u1) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "test argon" }]
+            })),
+        )
+        .await;
+    assert_eq!(
+        p1.expect("argon prompt ok")["stopReason"],
+        json!("end_turn")
+    );
+    assert!(collect_streamed_text(&u1).contains("Orchestrator Argon reply ok"));
+
+    // 2. Switch to `gemini-pro-orchestrator-neon` (which has STALE cached `thought_level` in DB)
+    //    and send `thought_level = "low"` (as T3 Code does when the cached catalog exposes it).
+    //    `sync_config_to_session` must inspect upstream's SetConfigOptionResponse after switching
+    //    model, see that upstream omits `thought_level`, skip sending `thought_level`, and succeed!
+    let (set_neon, _) = client
+        .call(
+            methods::SESSION_SET_CONFIG_OPTION,
+            Some(json!({
+                "sessionId": sid,
+                "configId": "model",
+                "value": "gemini-pro-orchestrator-neon"
+            })),
+        )
+        .await;
+    assert!(set_neon.is_ok());
+    let (set_tl, _) = client
+        .call(
+            methods::SESSION_SET_CONFIG_OPTION,
+            Some(json!({
+                "sessionId": sid,
+                "configId": "thought_level",
+                "value": "low"
+            })),
+        )
+        .await;
+    assert!(set_tl.is_ok());
+
+    let (p2, u2) = client
+        .call(
+            methods::SESSION_PROMPT,
+            Some(json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "test neon" }]
+            })),
+        )
+        .await;
+    assert_eq!(p2.expect("neon prompt ok")["stopReason"], json!("end_turn"));
+    assert!(collect_streamed_text(&u2).contains("Orchestrator Neon reply ok"));
+
+    // Confirm zero spurious cooldowns and zero failovers occurred across both turns.
+    let cooldowns = daemon
+        .storage
+        .list_active_cooldowns(Utc::now())
+        .await
+        .expect("list cooldowns");
+    assert!(
+        cooldowns.is_empty(),
+        "successful orchestrator turns must not record any cooldowns: {cooldowns:?}"
+    );
+    let events = daemon
+        .storage
+        .list_failover_events(10)
+        .await
+        .expect("list failovers");
+    assert!(
+        events.is_empty(),
+        "successful orchestrator turns must not trigger failover: {events:?}"
+    );
+
+    client.close_and_wait().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn pre_turn_non_model_invalid_params_never_marks_unentitled_404_and_multi_hop_model_rejection_tracks_each_account()
+ {
+    // Part A: When upstream accepts `model` during pre-turn sync and rejects a non-model config
+    // option with `-32602`, proxy MUST return `-32602` directly and MUST NOT record
+    // `UnentitledModel404` or fail over.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "models": [{ "id": "gemini-3-pro", "name": "Gemini 3 Pro", "thought_levels": [] }],
+                    "extra_config_options": [{
+                        "id": "custom_flag",
+                        "name": "Custom Flag",
+                        "type": "select",
+                        "currentValue": "off",
+                        "options": [
+                            { "value": "off", "name": "Off" },
+                            { "value": "on", "name": "On" }
+                        ]
+                    }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini 3 Pro",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        daemon
+            .add_account(
+                "acc-2",
+                2,
+                json!({
+                    "models": [{ "id": "claude-exclusive", "name": "Claude Exclusive", "thought_levels": [] }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-2",
+                    "claude-exclusive",
+                    "Claude Exclusive",
+                    false,
+                    &[],
+                )],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        // Buffer `custom_flag = "on"` (valid on acc-1) and switch to `claude-exclusive` (routed to acc-2).
+        let (set_flag, _) = client
+            .call(
+                methods::SESSION_SET_CONFIG_OPTION,
+                Some(json!({
+                    "sessionId": sid,
+                    "configId": "custom_flag",
+                    "value": "on"
+                })),
+            )
+            .await;
+        assert!(set_flag.is_ok());
+
+        let (set_model, _) = client
+            .call(
+                methods::SESSION_SET_CONFIG_OPTION,
+                Some(json!({
+                    "sessionId": sid,
+                    "configId": "model",
+                    "value": "claude-exclusive"
+                })),
+            )
+            .await;
+        assert!(set_model.is_ok());
+
+        // On `session/prompt`, acc-2 accepts `model = claude-exclusive` and rejects `custom_flag`
+        // with `-32602`. Proxy must NOT mark `claude-exclusive` unentitled and must NOT emit `-32000`.
+        let (prompt_res, _) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({
+                    "sessionId": sid,
+                    "prompt": [{ "type": "text", "text": "hello" }]
+                })),
+            )
+            .await;
+        let rpc_err = prompt_res.expect_err("unknown extra config option on acc-2 must fail");
+        assert_eq!(rpc_err.code, INVALID_PARAMS);
+        assert!(
+            rpc_err.message.contains("custom_flag"),
+            "error should reference rejected extra option: {}",
+            rpc_err.message
+        );
+
+        let cooldowns = daemon
+            .storage
+            .list_active_cooldowns(Utc::now())
+            .await
+            .expect("list cooldowns");
+        assert!(
+            cooldowns.is_empty(),
+            "non-model -32602 must never record UnentitledModel404 cooldown: {cooldowns:?}"
+        );
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+
+    // Part B: When multiple accounts genuinely reject a cataloged `model` with `-32602` during
+    // pre-turn config sync, EACH rejecting account gets cooled down for that model (no stale
+    // `failed_acc`), and pool exhaustion returns `INTERNAL_ERROR` (-32603) instead of `AUTH_REQUIRED`.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+
+        let scenario = json!({
+            "models": [{ "id": "gemini-3-pro", "name": "Gemini 3 Pro", "thought_levels": [] }]
+        });
+        for (id, rank) in [("acc-1", 1), ("acc-2", 2)] {
+            daemon
+                .add_account(
+                    id,
+                    rank,
+                    scenario.clone(),
+                    true,
+                    vec![
+                        make_entitlement(id, "gemini-3-pro", "Gemini 3 Pro", true, &[]),
+                        // Claim `ghost-model` in catalog even though upstream mock-agy rejects it with -32602.
+                        make_entitlement(id, "ghost-model", "Ghost Model", false, &[]),
+                    ],
+                )
+                .await;
+        }
+        // Include a 3rd authenticated account that does not have `ghost-model` in its catalog,
+        // matching real multi-tier pools so exhaustion produces `NoEntitledAccount` (`ghost-model`).
+        daemon
+            .add_account(
+                "acc-3",
+                3,
+                scenario,
+                true,
+                vec![make_entitlement(
+                    "acc-3",
+                    "gemini-3-pro",
+                    "Gemini 3 Pro",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let (set_ghost, _) = client
+            .call(
+                methods::SESSION_SET_CONFIG_OPTION,
+                Some(json!({
+                    "sessionId": sid,
+                    "configId": "model",
+                    "value": "ghost-model"
+                })),
+            )
+            .await;
+        assert!(set_ghost.is_ok());
+
+        let (prompt_res, _) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({
+                    "sessionId": sid,
+                    "prompt": [{ "type": "text", "text": "try ghost" }]
+                })),
+            )
+            .await;
+        let rpc_err = prompt_res.expect_err("unentitled ghost-model on all accounts must fail");
+        assert_eq!(
+            rpc_err.code, INTERNAL_ERROR,
+            "NoEntitledAccount exhaustion must return INTERNAL_ERROR (-32603), never AUTH_REQUIRED (-32000)"
+        );
+        assert!(
+            rpc_err.message.contains("ghost-model"),
+            "error message should preserve model context: {}",
+            rpc_err.message
+        );
+
+        let cooldowns = daemon
+            .storage
+            .list_active_cooldowns(Utc::now())
+            .await
+            .expect("list cooldowns");
+        for acc in ["acc-1", "acc-2"] {
+            assert!(
+                cooldowns.iter().any(|cd| {
+                    cd.account_id == AccountId::from(acc)
+                        && cd.scope == CooldownScope::Model("ghost-model".to_owned())
+                        && cd.reason == CooldownReason::UnentitledModel404
+                }),
+                "both acc-1 and acc-2 must receive UnentitledModel404 cooldown; missing {acc} in {cooldowns:?}"
+            );
+        }
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn pre_turn_model_rejection_records_cooldown_when_max_failovers_zero_or_exhausted() {
+    // 1. `max_failovers_per_turn == 0`: acc-1 rejects `ghost-model` with -32602 -> must still
+    //    record `UnentitledModel404` on acc-1 and return -32602.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+        daemon
+            .update_settings_patch(DaemonSettingsPatch {
+                max_failovers_per_turn: Some(0),
+                ..Default::default()
+            })
+            .await;
+
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({ "models": [{ "id": "gemini-3-pro", "name": "Gemini 3 Pro", "thought_levels": [] }] }),
+                true,
+                vec![
+                    make_entitlement("acc-1", "gemini-3-pro", "Gemini 3 Pro", true, &[]),
+                    make_entitlement("acc-1", "ghost-model", "Ghost Model", false, &[]),
+                ],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let (set_ghost, _) = client
+            .call(
+                methods::SESSION_SET_CONFIG_OPTION,
+                Some(json!({ "sessionId": sid, "configId": "model", "value": "ghost-model" })),
+            )
+            .await;
+        assert!(set_ghost.is_ok());
+
+        let (prompt_res, _) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "hi" }] })),
+            )
+            .await;
+        assert_eq!(
+            prompt_res.expect_err("ghost must fail").code,
+            INVALID_PARAMS
+        );
+
+        let cooldowns = daemon
+            .storage
+            .list_active_cooldowns(Utc::now())
+            .await
+            .expect("list cooldowns");
+        assert!(
+            cooldowns.iter().any(|cd| {
+                cd.account_id == AccountId::from("acc-1")
+                    && cd.scope == CooldownScope::Model("ghost-model".to_owned())
+                    && cd.reason == CooldownReason::UnentitledModel404
+            }),
+            "acc-1 must receive UnentitledModel404 even when max_failovers_per_turn == 0: {cooldowns:?}"
+        );
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+
+    // 2. `max_failovers_per_turn == 1` with 2 rejecting accounts: acc-1 fails over to acc-2,
+    //    acc-2 rejects -> loop exits at max_hops and MUST record `UnentitledModel404` on acc-2 too!
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+        daemon
+            .update_settings_patch(DaemonSettingsPatch {
+                max_failovers_per_turn: Some(1),
+                ..Default::default()
+            })
+            .await;
+
+        let scenario = json!({ "models": [{ "id": "gemini-3-pro", "name": "Gemini 3 Pro", "thought_levels": [] }] });
+        for (id, rank) in [("acc-1", 1), ("acc-2", 2)] {
+            daemon
+                .add_account(
+                    id,
+                    rank,
+                    scenario.clone(),
+                    true,
+                    vec![
+                        make_entitlement(id, "gemini-3-pro", "Gemini 3 Pro", true, &[]),
+                        make_entitlement(id, "ghost-model", "Ghost Model", false, &[]),
+                    ],
+                )
+                .await;
+        }
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let (set_ghost, _) = client
+            .call(
+                methods::SESSION_SET_CONFIG_OPTION,
+                Some(json!({ "sessionId": sid, "configId": "model", "value": "ghost-model" })),
+            )
+            .await;
+        assert!(set_ghost.is_ok());
+
+        let (prompt_res, _) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "hi" }] })),
+            )
+            .await;
+        assert_eq!(
+            prompt_res.expect_err("ghost must fail").code,
+            INVALID_PARAMS
+        );
+
+        let cooldowns = daemon
+            .storage
+            .list_active_cooldowns(Utc::now())
+            .await
+            .expect("list cooldowns");
+        for acc in ["acc-1", "acc-2"] {
+            assert!(
+                cooldowns.iter().any(|cd| {
+                    cd.account_id == AccountId::from(acc)
+                        && cd.scope == CooldownScope::Model("ghost-model".to_owned())
+                        && cd.reason == CooldownReason::UnentitledModel404
+                }),
+                "exhausting max_failovers_per_turn=1 must record UnentitledModel404 on {acc}: {cooldowns:?}"
+            );
+        }
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn mid_turn_failover_config_sync_failure_never_poisons_target_account_and_retries_model_rejection()
+ {
+    // 1. Account A fails mid-turn with `quota_exhausted_refusal`, proxy fails over to Account B,
+    //    and Account B fails `sync_config_to_session` with `ConfigSyncError::Other` (`custom_flag`
+    //    rejected with -32602). Account B MUST NOT be poisoned with Account A's `QuotaExhausted`!
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+
+        daemon
+            .add_account(
+                "acc-a",
+                1,
+                json!({
+                    "models": [{ "id": "gemini-3-pro", "name": "Gemini 3 Pro", "thought_levels": [] }],
+                    "extra_config_options": [{
+                        "id": "custom_flag",
+                        "name": "Custom Flag",
+                        "type": "select",
+                        "currentValue": "off",
+                        "options": [
+                            { "value": "off", "name": "Off" },
+                            { "value": "on", "name": "On" }
+                        ]
+                    }],
+                    "turns": [{ "action": "quota_exhausted_refusal" }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-a",
+                    "gemini-3-pro",
+                    "Gemini 3 Pro",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        daemon
+            .add_account(
+                "acc-b",
+                2,
+                json!({
+                    "models": [{ "id": "gemini-3-pro", "name": "Gemini 3 Pro", "thought_levels": [] }],
+                    "turns": [{ "action": "success", "reply": "should not reach prompt" }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-b",
+                    "gemini-3-pro",
+                    "Gemini 3 Pro",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let (set_flag, _) = client
+            .call(
+                methods::SESSION_SET_CONFIG_OPTION,
+                Some(json!({ "sessionId": sid, "configId": "custom_flag", "value": "on" })),
+            )
+            .await;
+        assert!(set_flag.is_ok());
+
+        let (prompt_res, _) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "go" }] })),
+            )
+            .await;
+        let err = prompt_res.expect_err("acc-b rejecting custom_flag must surface -32602");
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(err.message.contains("custom_flag"));
+
+        let cooldowns = daemon
+            .storage
+            .list_active_cooldowns(Utc::now())
+            .await
+            .expect("list cooldowns");
+        assert!(
+            cooldowns
+                .iter()
+                .any(|cd| cd.account_id == AccountId::from("acc-a")),
+            "acc-a must retain its quota cooldown: {cooldowns:?}"
+        );
+        assert!(
+            !cooldowns
+                .iter()
+                .any(|cd| cd.account_id == AccountId::from("acc-b")),
+            "acc-b must NOT be poisoned with acc-a's quota cooldown on non-model sync failure: {cooldowns:?}"
+        );
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+
+    // 2. Account A hits `quota_exhausted_refusal` on `exclusive-pro`, fails over to Account B
+    //    which rejects `exclusive-pro` with `ConfigSyncError::ModelRejected` (-32602), and proxy
+    //    continues failing over to Account C which succeeds! Account B gets `UnentitledModel404`
+    //    (NOT Account A's `QuotaExhausted`).
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+
+        daemon
+            .add_account(
+                "acc-a",
+                1,
+                json!({
+                    "models": [
+                        { "id": "gemini-3-pro", "name": "Gemini 3 Pro", "thought_levels": [] },
+                        { "id": "exclusive-pro", "name": "Exclusive Pro", "thought_levels": [] }
+                    ],
+                    "turns": [{ "action": "quota_exhausted_refusal" }]
+                }),
+                true,
+                vec![
+                    make_entitlement("acc-a", "gemini-3-pro", "Gemini 3 Pro", true, &[]),
+                    make_entitlement("acc-a", "exclusive-pro", "Exclusive Pro", false, &[]),
+                ],
+            )
+            .await;
+
+        // acc-b claims `exclusive-pro` in catalog, but upstream mock-agy only serves `gemini-3-pro`.
+        daemon
+            .add_account(
+                "acc-b",
+                2,
+                json!({
+                    "models": [{ "id": "gemini-3-pro", "name": "Gemini 3 Pro", "thought_levels": [] }]
+                }),
+                true,
+                vec![
+                    make_entitlement("acc-b", "gemini-3-pro", "Gemini 3 Pro", true, &[]),
+                    make_entitlement("acc-b", "exclusive-pro", "Exclusive Pro", false, &[]),
+                ],
+            )
+            .await;
+
+        daemon
+            .add_account(
+                "acc-c",
+                3,
+                json!({
+                    "models": [
+                        { "id": "gemini-3-pro", "name": "Gemini 3 Pro", "thought_levels": [] },
+                        { "id": "exclusive-pro", "name": "Exclusive Pro", "thought_levels": [] }
+                    ],
+                    "turns": [{ "action": "success", "reply": "Recovered on Account C!" }]
+                }),
+                true,
+                vec![
+                    make_entitlement("acc-c", "gemini-3-pro", "Gemini 3 Pro", true, &[]),
+                    make_entitlement("acc-c", "exclusive-pro", "Exclusive Pro", false, &[]),
+                ],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({ "protocolVersion": 1, "clientCapabilities": {} })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let (set_model, _) = client
+            .call(
+                methods::SESSION_SET_CONFIG_OPTION,
+                Some(json!({ "sessionId": sid, "configId": "model", "value": "exclusive-pro" })),
+            )
+            .await;
+        assert!(set_model.is_ok());
+
+        let (prompt_res, updates) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "go" }] })),
+            )
+            .await;
+        assert_eq!(
+            prompt_res.expect("account C recovery ok")["stopReason"],
+            json!("end_turn")
+        );
+        assert!(collect_streamed_text(&updates).contains("Recovered on Account C!"));
+
+        let cooldowns = daemon
+            .storage
+            .list_active_cooldowns(Utc::now())
+            .await
+            .expect("list cooldowns");
+        assert!(
+            cooldowns.iter().any(|cd| {
+                cd.account_id == AccountId::from("acc-b")
+                    && cd.scope == CooldownScope::Model("exclusive-pro".to_owned())
+                    && cd.reason == CooldownReason::UnentitledModel404
+            }),
+            "acc-b must receive UnentitledModel404 on exclusive-pro: {cooldowns:?}"
+        );
+        assert!(
+            !cooldowns.iter().any(|cd| {
+                cd.account_id == AccountId::from("acc-b")
+                    && cd.reason == CooldownReason::QuotaExhausted
+            }),
+            "acc-b must NOT inherit acc-a's QuotaExhausted cooldown: {cooldowns:?}"
+        );
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn gen2_terminal_errors_emit_internal_error_for_non_auth_and_auth_required_for_unauthenticated()
+ {
+    // Helper that waits for a Gen 2 `state_update` (`state == "idle"`) and returns its `error` field.
+    async fn await_gen2_idle_error(
+        client: &mut common::TestAcpClient,
+        initial: Vec<JsonRpcMessage>,
+    ) -> Value {
+        let mut msgs = initial;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                for msg in &msgs {
+                    if let JsonRpcMessage::Notification(n) = msg
+                        && let Some(p) = &n.params
+                        && p.pointer("/update/sessionUpdate").and_then(Value::as_str)
+                            == Some("state_update")
+                        && p.pointer("/update/state").and_then(Value::as_str) == Some("idle")
+                    {
+                        return p.pointer("/update/error").cloned().unwrap_or(Value::Null);
+                    }
+                }
+                msgs.push(client.read_next_message().await);
+            }
+        })
+        .await
+        .expect("timed out waiting for Gen 2 idle state_update")
+    }
+
+    // 1. AllAccountsCooledDown on Gen 2 failover exhaustion -> `INTERNAL_ERROR` (-32603), NEVER -32000.
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "generation": "gen2",
+                    "turns": [{ "action": "quota_exhausted_refusal" }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini 3 Pro",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({
+                    "protocolVersion": 2,
+                    "info": { "name": "T3Code", "version": "1.0.0" },
+                    "capabilities": {}
+                })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let (ack, side) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "go" }] })),
+            )
+            .await;
+        assert_eq!(ack.unwrap(), json!({}));
+
+        let err = await_gen2_idle_error(&mut client, side).await;
+        assert_eq!(
+            err.get("code").and_then(Value::as_i64),
+            Some(i64::from(INTERNAL_ERROR)),
+            "Gen 2 AllAccountsCooledDown must emit INTERNAL_ERROR (-32603), got: {err}"
+        );
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
+
+    // 2. AllAccountsUnauthenticated on Gen 2 async failover exhaustion (e.g. validation_required
+    //    after immediate `{}` prompt ack) -> `state_update(idle)` emits `AUTH_REQUIRED` (-32000).
+    {
+        let daemon = TestDaemon::start(false).await;
+        let ws = workspace_dir(&daemon);
+
+        daemon
+            .add_account(
+                "acc-1",
+                1,
+                json!({
+                    "generation": "gen2",
+                    "turns": [{ "action": "validation_required" }]
+                }),
+                true,
+                vec![make_entitlement(
+                    "acc-1",
+                    "gemini-3-pro",
+                    "Gemini 3 Pro",
+                    true,
+                    &[],
+                )],
+            )
+            .await;
+
+        let mut client = daemon.spawn_acp_client(AcpProxyLaunchArgs::default()).await;
+        let _ = client
+            .call(
+                methods::INITIALIZE,
+                Some(json!({
+                    "protocolVersion": 2,
+                    "info": { "name": "T3Code", "version": "1.0.0" },
+                    "capabilities": {}
+                })),
+            )
+            .await;
+        let (new_res, _) = client
+            .call(
+                methods::SESSION_NEW,
+                Some(json!({ "cwd": ws, "mcpServers": [] })),
+            )
+            .await;
+        let sid = new_res.unwrap()["sessionId"].as_str().unwrap().to_owned();
+
+        let (ack, side) = client
+            .call(
+                methods::SESSION_PROMPT,
+                Some(json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "go" }] })),
+            )
+            .await;
+        assert_eq!(ack.unwrap(), json!({}));
+
+        let err = await_gen2_idle_error(&mut client, side).await;
+        assert_eq!(
+            err.get("code").and_then(Value::as_i64),
+            Some(i64::from(AUTH_REQUIRED)),
+            "Gen 2 AllAccountsUnauthenticated must emit AUTH_REQUIRED (-32000), got: {err}"
+        );
+
+        client.close_and_wait().await;
+        daemon.shutdown().await;
+    }
 }

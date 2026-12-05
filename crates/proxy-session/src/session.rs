@@ -489,6 +489,26 @@ impl From<ProxySessionError> for UpstreamSpawnFailure {
     }
 }
 
+/// Categorizes failures returned by [`LiveUpstream::sync_config_to_session`] so pre-turn
+/// model-exclusive failover only triggers when upstream explicitly rejects the `model` option.
+#[derive(Debug)]
+pub enum ConfigSyncError {
+    /// Upstream rejected the `model` config option with JSON-RPC `-32602` (`INVALID_PARAMS`).
+    ModelRejected(ProxySessionError),
+    /// Any other failure during config sync (`mode`, `thought_level`, extra options, transport,
+    /// timeout, or non-`-32602` upstream RPC errors).
+    Other(ProxySessionError),
+}
+
+impl ConfigSyncError {
+    /// Unwraps the underlying [`ProxySessionError`].
+    pub fn into_proxy_error(self) -> ProxySessionError {
+        match self {
+            Self::ModelRejected(err) | Self::Other(err) => err,
+        }
+    }
+}
+
 /// Live isolated upstream `agy acp` process bound to one backend account for one session.
 pub struct LiveUpstream {
     /// Managed `agy` child process + isolated temp dir guard.
@@ -928,22 +948,37 @@ impl LiveUpstream {
         &mut self,
         meta: &SessionMetadata,
         downstream: &DownstreamSink,
-    ) -> Result<(), ProxySessionError> {
+    ) -> Result<(), ConfigSyncError> {
         let sid = &meta.session_id;
 
         if let Some(mode) = meta.selected_mode.as_deref()
             && self.applied_mode.as_deref() != Some(mode)
         {
-            if self.base_options.iter().any(|o| o.is_mode_option()) {
-                let req = SetConfigOptionRequest::select(self.generation, sid, "mode", mode);
-                self.send_internal_rpc(
-                    methods::SESSION_SET_CONFIG_OPTION,
-                    Some(serde_json::to_value(req)?),
-                    CONTROL_RPC_TIMEOUT,
-                    downstream,
-                    true,
-                )
-                .await?;
+            if let Some(mode_config_id) = self
+                .base_options
+                .iter()
+                .find(|o| o.is_mode_option())
+                .map(|o| o.effective_id().to_owned())
+            {
+                let req =
+                    SetConfigOptionRequest::select(self.generation, sid, &mode_config_id, mode);
+                let params = serde_json::to_value(req)
+                    .map_err(|e| ConfigSyncError::Other(ProxySessionError::from(e)))?;
+                let resp_val = self
+                    .send_internal_rpc(
+                        methods::SESSION_SET_CONFIG_OPTION,
+                        Some(params),
+                        CONTROL_RPC_TIMEOUT,
+                        downstream,
+                        true,
+                    )
+                    .await
+                    .map_err(ConfigSyncError::Other)?;
+                if let Ok(parsed) = serde_json::from_value::<SetConfigOptionResponse>(resp_val)
+                    && !parsed.config_options.is_empty()
+                {
+                    self.base_options = parsed.config_options;
+                }
             } else {
                 let req = SetSessionModeRequest {
                     session_id: sid.clone(),
@@ -951,79 +986,153 @@ impl LiveUpstream {
                     meta: None,
                     extra: Map::new(),
                 };
+                let params = serde_json::to_value(req)
+                    .map_err(|e| ConfigSyncError::Other(ProxySessionError::from(e)))?;
                 self.send_internal_rpc(
                     methods::SESSION_SET_MODE,
-                    Some(serde_json::to_value(req)?),
+                    Some(params),
                     CONTROL_RPC_TIMEOUT,
                     downstream,
                     true,
                 )
-                .await?;
+                .await
+                .map_err(ConfigSyncError::Other)?;
             }
             self.applied_mode = Some(mode.to_owned());
         }
 
+        let mut base_options_fresh_for_model = false;
         if let Some(display_model) = meta.selected_model.as_deref() {
             let upstream_model = self
                 .pick_upstream_model_slug(display_model, meta.routing_model.as_deref())
                 .to_owned();
             if self.applied_model.as_deref() != Some(upstream_model.as_str()) {
+                let model_config_id = find_model_config_option(&self.base_options)
+                    .map(|o| o.effective_id().to_owned())
+                    .unwrap_or_else(|| "model".to_owned());
                 let req = SetConfigOptionRequest::select(
                     self.generation,
                     sid,
-                    "model",
+                    &model_config_id,
                     upstream_model.as_str(),
                 );
+                let params = serde_json::to_value(req)
+                    .map_err(|e| ConfigSyncError::Other(ProxySessionError::from(e)))?;
                 let result = self
                     .send_internal_rpc(
                         methods::SESSION_SET_CONFIG_OPTION,
-                        Some(serde_json::to_value(req)?),
+                        Some(params),
                         CONTROL_RPC_TIMEOUT,
                         downstream,
                         true,
                     )
                     .await;
-                if let Err(err) = result {
-                    // Fallback to legacy `session/set_model` ONLY if upstream rejected the method itself.
-                    if matches!(&err, ProxySessionError::UpstreamRpc(rpc) if rpc.code == -32601) {
-                        let legacy = SetSessionModelRequest {
-                            session_id: sid.clone(),
-                            model_id: upstream_model.clone(),
-                            meta: None,
-                            extra: Map::new(),
-                        };
-                        self.send_internal_rpc(
-                            methods::SESSION_SET_MODEL,
-                            Some(serde_json::to_value(legacy)?),
-                            CONTROL_RPC_TIMEOUT,
-                            downstream,
-                            true,
-                        )
-                        .await?;
-                    } else {
-                        return Err(err);
+                match result {
+                    Ok(resp_val) => {
+                        if let Ok(parsed) =
+                            serde_json::from_value::<SetConfigOptionResponse>(resp_val)
+                            && !parsed.config_options.is_empty()
+                        {
+                            self.base_options = parsed.config_options;
+                            self.applied_thought_level =
+                                find_thought_level_config_option(&self.base_options)
+                                    .and_then(|o| o.current_value_str().map(str::to_owned));
+                            base_options_fresh_for_model = true;
+                        }
+                    }
+                    Err(err) => {
+                        // Fallback to legacy `session/set_model` ONLY if upstream rejected the method itself.
+                        if matches!(&err, ProxySessionError::UpstreamRpc(rpc) if rpc.code == -32601)
+                        {
+                            let legacy = SetSessionModelRequest {
+                                session_id: sid.clone(),
+                                model_id: upstream_model.clone(),
+                                meta: None,
+                                extra: Map::new(),
+                            };
+                            let legacy_params = serde_json::to_value(legacy)
+                                .map_err(|e| ConfigSyncError::Other(ProxySessionError::from(e)))?;
+                            self.send_internal_rpc(
+                                methods::SESSION_SET_MODEL,
+                                Some(legacy_params),
+                                CONTROL_RPC_TIMEOUT,
+                                downstream,
+                                true,
+                            )
+                            .await
+                            .map_err(|legacy_err| {
+                                if matches!(
+                                    &legacy_err,
+                                    ProxySessionError::UpstreamRpc(rpc) if rpc.code == -32602
+                                ) {
+                                    ConfigSyncError::ModelRejected(legacy_err)
+                                } else {
+                                    ConfigSyncError::Other(legacy_err)
+                                }
+                            })?;
+                        } else if matches!(
+                            &err,
+                            ProxySessionError::UpstreamRpc(rpc) if rpc.code == -32602
+                        ) {
+                            return Err(ConfigSyncError::ModelRejected(err));
+                        } else {
+                            return Err(ConfigSyncError::Other(err));
+                        }
                     }
                 }
                 self.applied_model = Some(upstream_model);
-                // Switching model on upstream may reset its default thought_level; re-apply next.
-                self.applied_thought_level = None;
+                if !base_options_fresh_for_model {
+                    // Switching model via legacy `session/set_model` or an empty `configOptions`
+                    // response leaves `self.base_options` reflecting the old model; reset
+                    // `applied_thought_level` and do not trust stale `base_options` below.
+                    self.applied_thought_level = None;
+                }
             }
         }
 
         if let Some(thought) = meta.selected_thought_level.as_deref()
             && self.applied_thought_level.as_deref() != Some(thought)
         {
-            let req =
-                SetConfigOptionRequest::select(self.generation, sid, "thought_level", thought);
-            self.send_internal_rpc(
-                methods::SESSION_SET_CONFIG_OPTION,
-                Some(serde_json::to_value(req)?),
-                CONTROL_RPC_TIMEOUT,
-                downstream,
-                true,
-            )
-            .await?;
-            self.applied_thought_level = Some(thought.to_owned());
+            let (should_apply, thought_config_id) = decide_thought_level_sync(
+                &self.base_options,
+                self.applied_model.as_deref(),
+                base_options_fresh_for_model,
+                thought,
+            );
+            if !should_apply {
+                tracing::debug!(
+                    account_id = %self.account.id,
+                    model = ?self.applied_model,
+                    thought_level = %thought,
+                    "skipping thought_level sync because active upstream model does not support it"
+                );
+            }
+            if should_apply {
+                let req = SetConfigOptionRequest::select(
+                    self.generation,
+                    sid,
+                    &thought_config_id,
+                    thought,
+                );
+                let params = serde_json::to_value(req)
+                    .map_err(|e| ConfigSyncError::Other(ProxySessionError::from(e)))?;
+                let resp_val = self
+                    .send_internal_rpc(
+                        methods::SESSION_SET_CONFIG_OPTION,
+                        Some(params),
+                        CONTROL_RPC_TIMEOUT,
+                        downstream,
+                        true,
+                    )
+                    .await
+                    .map_err(ConfigSyncError::Other)?;
+                if let Ok(parsed) = serde_json::from_value::<SetConfigOptionResponse>(resp_val)
+                    && !parsed.config_options.is_empty()
+                {
+                    self.base_options = parsed.config_options;
+                }
+                self.applied_thought_level = Some(thought.to_owned());
+            }
         }
 
         for (key, value) in &meta.selected_options {
@@ -1044,14 +1153,17 @@ impl LiveUpstream {
                     meta: None,
                     extra: Map::new(),
                 };
+                let params = serde_json::to_value(req)
+                    .map_err(|e| ConfigSyncError::Other(ProxySessionError::from(e)))?;
                 self.send_internal_rpc(
                     methods::SESSION_SET_CONFIG_OPTION,
-                    Some(serde_json::to_value(req)?),
+                    Some(params),
                     CONTROL_RPC_TIMEOUT,
                     downstream,
                     true,
                 )
-                .await?;
+                .await
+                .map_err(ConfigSyncError::Other)?;
                 self.applied_extra.insert(key.clone(), value.clone());
             }
         }
@@ -1108,6 +1220,45 @@ impl LiveUpstream {
             }
         }
         display_model
+    }
+}
+
+/// Determines whether `thought_level` should be synced to upstream (and under which config ID).
+///
+/// Only trusts `base_options` to skip `thought_level` when `base_options` authoritatively reflects
+/// `applied_model` (either freshly returned from the `model` switch RPC, or carrying a matching
+/// `model` option). Switching via legacy `session/set_model` or an empty `SetConfigOptionResponse`
+/// leaves `base_options` stale for the previous model, in which case we still send `thought_level`.
+fn decide_thought_level_sync(
+    base_options: &[SessionConfigOption],
+    applied_model: Option<&str>,
+    base_options_fresh_for_model: bool,
+    requested_thought: &str,
+) -> (bool, String) {
+    let base_matches_applied_model = base_options_fresh_for_model
+        || (!base_options.is_empty()
+            && find_model_config_option(base_options)
+                .and_then(|o| o.current_value_str())
+                .is_some_and(|m| applied_model == Some(m)));
+
+    if !base_matches_applied_model {
+        let config_id = find_thought_level_config_option(base_options)
+            .map(|o| o.effective_id().to_owned())
+            .unwrap_or_else(|| "thought_level".to_owned());
+        return (true, config_id);
+    }
+
+    match find_thought_level_config_option(base_options) {
+        None => (false, "thought_level".to_owned()),
+        Some(tl_opt) => {
+            let config_id = tl_opt.effective_id().to_owned();
+            let items = tl_opt.select_items();
+            if !items.is_empty() && !items.iter().any(|i| i.value == requested_thought) {
+                (false, config_id)
+            } else {
+                (true, config_id)
+            }
+        }
     }
 }
 
@@ -2219,86 +2370,116 @@ impl SessionActor {
             config_sync_err = Some(err);
         }
         if let Some(err) = config_sync_err {
-            // If upstream rejected a cataloged model with -32602 during pre-turn sync, fail over cleanly.
-            if matches!(&err, ProxySessionError::UpstreamRpc(rpc) if rpc.code == -32602)
-                && self.meta.routing_model.is_some()
-            {
-                let failed_acc = self.meta.active_account_id.clone();
-                let model_scope = self
-                    .meta
-                    .routing_model
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_owned());
-                let max_hops = self.max_failovers_per_turn().await;
-                let mut excluded = vec![failed_acc.clone()];
-                for _ in 0..max_hops {
-                    self.stop_upstream_and_clear_pid().await;
-                    let failover_res = self
-                        .ctx
-                        .bridge
-                        .failover_lease(FailoverLeaseParams {
-                            session_id: self.meta.session_id.clone(),
-                            failed_account_id: failed_acc.clone(),
-                            requested_model: self.meta.routing_model.clone(),
-                            reason: SwitchReason::PreTurnModelExclusive,
-                            cooldown_scope: Some(CooldownScope::Model(model_scope.clone())),
-                            cooldown_reason: Some(CooldownReason::UnentitledModel404),
-                            reset_at: None,
-                            mark_auth_status: None,
-                            excluded_accounts: excluded.clone(),
-                            detail: Some(
-                                "upstream rejected model during pre-turn config sync".to_owned(),
-                            ),
-                        })
-                        .await;
-                    let (decision, _) = match failover_res {
-                        Ok(pair) => pair,
-                        Err(fail_err) => {
-                            if matches!(fail_err, ProxySessionError::DaemonRejected { .. }) {
-                                self.lease_held = false;
-                            } else {
-                                self.release_lease_if_no_upstream().await;
-                            }
-                            return Err(fail_err);
+            // ONLY if upstream explicitly rejected a cataloged model with -32602 during pre-turn
+            // sync, cool down that model on the rejecting account and fail over cleanly.
+            let mut last_err = match err {
+                ConfigSyncError::ModelRejected(last_err) if self.meta.routing_model.is_some() => {
+                    last_err
+                }
+                other => return Err(other.into_proxy_error()),
+            };
+            let mut failed_acc = self.meta.active_account_id.clone();
+            let model_scope = self
+                .meta
+                .routing_model
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned());
+            let max_hops = self.max_failovers_per_turn().await;
+            let mut excluded = vec![failed_acc.clone()];
+            for _ in 0..max_hops {
+                self.stop_upstream_and_clear_pid().await;
+                let failover_res = self
+                    .ctx
+                    .bridge
+                    .failover_lease(FailoverLeaseParams {
+                        session_id: self.meta.session_id.clone(),
+                        failed_account_id: failed_acc.clone(),
+                        requested_model: self.meta.routing_model.clone(),
+                        reason: SwitchReason::PreTurnModelExclusive,
+                        cooldown_scope: Some(CooldownScope::Model(model_scope.clone())),
+                        cooldown_reason: Some(CooldownReason::UnentitledModel404),
+                        reset_at: None,
+                        mark_auth_status: None,
+                        excluded_accounts: excluded.clone(),
+                        detail: Some(
+                            "upstream rejected model during pre-turn config sync".to_owned(),
+                        ),
+                    })
+                    .await;
+                let (decision, _) = match failover_res {
+                    Ok(pair) => pair,
+                    Err(fail_err) => {
+                        if matches!(fail_err, ProxySessionError::DaemonRejected { .. }) {
+                            self.lease_held = false;
+                        } else {
+                            self.release_lease_if_no_upstream().await;
                         }
-                    };
-                    self.lease_held = true;
-                    self.meta.active_account_id = decision.account.id.clone();
-                    match self
-                        .spawn_and_resume_account(decision.account, true, cmd_rx)
-                        .await
-                    {
-                        HandoffOutcome::Ready(mut up) => {
-                            if up
-                                .sync_config_to_session(&self.meta, &self.ctx.downstream)
-                                .await
-                                .is_ok()
-                            {
+                        return Err(fail_err);
+                    }
+                };
+                self.lease_held = true;
+                self.meta.active_account_id = decision.account.id.clone();
+                match self
+                    .spawn_and_resume_account(decision.account, true, cmd_rx)
+                    .await
+                {
+                    HandoffOutcome::Ready(mut up) => {
+                        match up
+                            .sync_config_to_session(&self.meta, &self.ctx.downstream)
+                            .await
+                        {
+                            Ok(()) => {
                                 self.upstream = Some(*up);
                                 return Ok(());
                             }
-                            excluded.push(up.account.id.clone());
-                            up.shutdown().await;
-                            let _ = self
-                                .ctx
-                                .bridge
-                                .update_session_upstream_pid(&self.meta.session_id, None)
-                                .await;
-                        }
-                        HandoffOutcome::Interrupted(action) => {
-                            let int_err = self.handle_interrupt_immediately(action).await;
-                            self.release_lease_if_no_upstream().await;
-                            return Err(int_err);
-                        }
-                        HandoffOutcome::Failed(e) => {
-                            self.release_lease_if_no_upstream().await;
-                            return Err(e);
+                            Err(ConfigSyncError::ModelRejected(next_err)) => {
+                                last_err = next_err;
+                                failed_acc = up.account.id.clone();
+                                excluded.push(failed_acc.clone());
+                                up.shutdown().await;
+                                let _ = self
+                                    .ctx
+                                    .bridge
+                                    .update_session_upstream_pid(&self.meta.session_id, None)
+                                    .await;
+                            }
+                            Err(ConfigSyncError::Other(other_err)) => {
+                                up.shutdown().await;
+                                let _ = self
+                                    .ctx
+                                    .bridge
+                                    .update_session_upstream_pid(&self.meta.session_id, None)
+                                    .await;
+                                self.release_lease_if_no_upstream().await;
+                                return Err(other_err);
+                            }
                         }
                     }
+                    HandoffOutcome::Interrupted(action) => {
+                        let int_err = self.handle_interrupt_immediately(action).await;
+                        self.release_lease_if_no_upstream().await;
+                        return Err(int_err);
+                    }
+                    HandoffOutcome::Failed(e) => {
+                        self.release_lease_if_no_upstream().await;
+                        return Err(e);
+                    }
                 }
-                self.release_lease_if_no_upstream().await;
             }
-            return Err(err);
+            // Record `UnentitledModel404` for the final rejecting account when `max_hops == 0`
+            // or all failover hops were exhausted on a rejecting candidate.
+            let _ = self
+                .ctx
+                .bridge
+                .record_turn_outcome(
+                    &self.meta.session_id,
+                    &failed_acc,
+                    Some(&model_scope),
+                    TurnOutcomeClassification::UnentitledModel404,
+                )
+                .await;
+            self.release_lease_if_no_upstream().await;
+            return Err(last_err);
         }
 
         Ok(())
@@ -3249,7 +3430,13 @@ impl SessionActor {
             if let Some(tx) = turn.reply.take() {
                 let _ = tx.send(Err(err));
             } else if turn.gen2_prompt_acked {
-                self.emit_gen2_terminal_error(&err.to_string()).await;
+                let web_ui = self.ctx.bridge.web_ui_url();
+                let rpc_err = err.to_json_rpc_error(web_ui.as_deref());
+                self.emit_gen2_terminal_stop(
+                    "refusal",
+                    Some(json!({ "code": rpc_err.code, "message": rpc_err.message })),
+                )
+                .await;
             }
         } else {
             self.maybe_recycle_stale_proxy_if_idle("prompt_error_settled")
@@ -3289,17 +3476,12 @@ impl SessionActor {
         }
 
         if can_failover {
-            let crash_class = TurnOutcomeClassification::ProviderError {
-                message: "upstream agy process exited unexpectedly".to_owned(),
-                retryable: true,
-            };
             self.execute_turn_failover_with_reason(
                 SwitchReason::UpstreamCrashRecovery,
                 None,
                 None,
                 None,
                 None,
-                crash_class,
                 cmd_rx,
             )
             .await;
@@ -3420,7 +3602,6 @@ impl SessionActor {
             cooldown_reason,
             reset_at,
             mark_auth,
-            classification,
             cmd_rx,
         )
         .await;
@@ -3429,107 +3610,142 @@ impl SessionActor {
     #[allow(clippy::too_many_arguments)]
     async fn execute_turn_failover_with_reason(
         &mut self,
-        reason: SwitchReason,
-        cooldown_scope: Option<CooldownScope>,
-        cooldown_reason: Option<CooldownReason>,
-        reset_at: Option<DateTime<Utc>>,
-        mark_auth_status: Option<AuthStatus>,
-        fallback_classification: TurnOutcomeClassification,
+        mut reason: SwitchReason,
+        mut cooldown_scope: Option<CooldownScope>,
+        mut cooldown_reason: Option<CooldownReason>,
+        mut reset_at: Option<DateTime<Utc>>,
+        mut mark_auth_status: Option<AuthStatus>,
         cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     ) {
-        let failed_account_id = self.meta.active_account_id.clone();
+        let new_up = loop {
+            let failed_account_id = self.meta.active_account_id.clone();
 
-        // Step 1: Stop Account A completely & await full exit (SQLite WAL checkpoint/unlock)
-        // BEFORE requesting Account B or touching `<sessionId>.db`.
-        self.stop_upstream_and_clear_pid().await;
-        self.in_progress_tools.clear();
+            // Step 1: Stop Account A completely & await full exit (SQLite WAL checkpoint/unlock)
+            // BEFORE requesting Account B or touching `<sessionId>.db`.
+            self.stop_upstream_and_clear_pid().await;
+            self.in_progress_tools.clear();
 
-        let (excluded, attempt_idx) = match self.active_turns.front_mut() {
-            Some(turn) => {
-                turn.buffered_updates.clear();
-                turn.buffered_bytes = 0;
-                turn.flushed_output = false;
-                turn.failover_attempts += 1;
-                if !turn.excluded_accounts.contains(&failed_account_id) {
-                    turn.excluded_accounts.push(failed_account_id.clone());
+            let (excluded, attempt_idx) = match self.active_turns.front_mut() {
+                Some(turn) => {
+                    turn.buffered_updates.clear();
+                    turn.buffered_bytes = 0;
+                    turn.flushed_output = false;
+                    turn.failover_attempts += 1;
+                    if !turn.excluded_accounts.contains(&failed_account_id) {
+                        turn.excluded_accounts.push(failed_account_id.clone());
+                    }
+                    (turn.excluded_accounts.clone(), turn.failover_attempts)
                 }
-                (turn.excluded_accounts.clone(), turn.failover_attempts)
-            }
-            None => return,
-        };
+                None => return,
+            };
 
-        // Step 2: Atomic daemon failover (persist cooldown/auth + select replacement + acquire lease).
-        let failover_res = self
-            .ctx
-            .bridge
-            .failover_lease(FailoverLeaseParams {
-                session_id: self.meta.session_id.clone(),
-                failed_account_id: failed_account_id.clone(),
-                requested_model: self.meta.routing_model.clone(),
-                reason,
-                cooldown_scope,
-                cooldown_reason,
-                reset_at,
-                mark_auth_status,
-                excluded_accounts: excluded,
-                detail: Some(format!("failover attempt #{attempt_idx}")),
-            })
-            .await;
-
-        let (decision, _event_id) = match failover_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                if matches!(err, ProxySessionError::DaemonRejected { .. }) {
-                    self.lease_held = false;
-                } else {
-                    self.release_lease_if_no_upstream().await;
-                }
-                self.drain_active_turns_with_error(err, None).await;
-                return;
-            }
-        };
-
-        self.lease_held = true;
-        self.meta.active_account_id = decision.account.id.clone();
-
-        // Step 3: Spawn Account B, init/auth, internal `session/resume` (replay suppressed!),
-        // and await MCP readiness before issuing the prompt.
-        let mut new_up = match self
-            .spawn_and_resume_account(decision.account, true, cmd_rx)
-            .await
-        {
-            HandoffOutcome::Ready(up) => *up,
-            HandoffOutcome::Interrupted(action) => {
-                let err = self.handle_interrupt_immediately(action).await;
-                self.release_lease_if_no_upstream().await;
-                self.drain_active_turns_with_error(err, Some("cancelled"))
-                    .await;
-                return;
-            }
-            HandoffOutcome::Failed(err) => {
-                self.release_lease_if_no_upstream().await;
-                self.drain_active_turns_with_error(err, None).await;
-                return;
-            }
-        };
-
-        if let Err(err) = new_up
-            .sync_config_to_session(&self.meta, &self.ctx.downstream)
-            .await
-        {
-            new_up.shutdown().await;
-            let _ = self
+            // Step 2: Atomic daemon failover (persist cooldown/auth + select replacement + acquire lease).
+            let failover_res = self
                 .ctx
                 .bridge
-                .update_session_upstream_pid(&self.meta.session_id, None)
+                .failover_lease(FailoverLeaseParams {
+                    session_id: self.meta.session_id.clone(),
+                    failed_account_id: failed_account_id.clone(),
+                    requested_model: self.meta.routing_model.clone(),
+                    reason,
+                    cooldown_scope: cooldown_scope.take(),
+                    cooldown_reason: cooldown_reason.take(),
+                    reset_at: reset_at.take(),
+                    mark_auth_status: mark_auth_status.take(),
+                    excluded_accounts: excluded,
+                    detail: Some(format!("failover attempt #{attempt_idx}")),
+                })
                 .await;
-            let _ = self
-                .record_outcome_best_effort(&fallback_classification)
-                .await;
-            self.release_lease_if_no_upstream().await;
-            self.drain_active_turns_with_error(err, None).await;
-            return;
-        }
+
+            let (decision, _event_id) = match failover_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if matches!(err, ProxySessionError::DaemonRejected { .. }) {
+                        self.lease_held = false;
+                    } else {
+                        self.release_lease_if_no_upstream().await;
+                    }
+                    self.drain_active_turns_with_error(err, None).await;
+                    return;
+                }
+            };
+
+            self.lease_held = true;
+            self.meta.active_account_id = decision.account.id.clone();
+
+            // Step 3: Spawn Account B, init/auth, internal `session/resume` (replay suppressed!),
+            // and await MCP readiness before issuing the prompt.
+            let mut candidate = match self
+                .spawn_and_resume_account(decision.account, true, cmd_rx)
+                .await
+            {
+                HandoffOutcome::Ready(up) => *up,
+                HandoffOutcome::Interrupted(action) => {
+                    let err = self.handle_interrupt_immediately(action).await;
+                    self.release_lease_if_no_upstream().await;
+                    self.drain_active_turns_with_error(err, Some("cancelled"))
+                        .await;
+                    return;
+                }
+                HandoffOutcome::Failed(err) => {
+                    self.release_lease_if_no_upstream().await;
+                    self.drain_active_turns_with_error(err, None).await;
+                    return;
+                }
+            };
+
+            match candidate
+                .sync_config_to_session(&self.meta, &self.ctx.downstream)
+                .await
+            {
+                Ok(()) => break candidate,
+                Err(ConfigSyncError::ModelRejected(proxy_err))
+                    if self.meta.routing_model.is_some() =>
+                {
+                    let rejected_account = candidate.account.id.clone();
+                    self.meta.active_account_id = rejected_account;
+                    candidate.shutdown().await;
+                    let _ = self
+                        .ctx
+                        .bridge
+                        .update_session_upstream_pid(&self.meta.session_id, None)
+                        .await;
+                    let model_scope = self
+                        .meta
+                        .routing_model
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    if self.can_attempt_failover().await {
+                        reason = SwitchReason::PreTurnModelExclusive;
+                        cooldown_scope = Some(CooldownScope::Model(model_scope));
+                        cooldown_reason = Some(CooldownReason::UnentitledModel404);
+                        reset_at = None;
+                        mark_auth_status = None;
+                        continue;
+                    }
+                    let _ = self
+                        .record_outcome_best_effort(&TurnOutcomeClassification::UnentitledModel404)
+                        .await;
+                    self.release_lease_if_no_upstream().await;
+                    self.drain_active_turns_with_error(proxy_err, None).await;
+                    return;
+                }
+                Err(err) => {
+                    // Never record Account A's `fallback_classification` onto Account B on a
+                    // non-model config sync failure.
+                    candidate.shutdown().await;
+                    let _ = self
+                        .ctx
+                        .bridge
+                        .update_session_upstream_pid(&self.meta.session_id, None)
+                        .await;
+                    self.release_lease_if_no_upstream().await;
+                    self.drain_active_turns_with_error(err.into_proxy_error(), None)
+                        .await;
+                    return;
+                }
+            }
+        };
 
         self.upstream = Some(new_up);
 
@@ -3957,7 +4173,7 @@ impl SessionActor {
     async fn emit_gen2_terminal_error(&self, message: &str) {
         self.emit_gen2_terminal_stop(
             "refusal",
-            Some(json!({ "code": -32000, "message": message })),
+            Some(json!({ "code": agy_proxy_acp_protocol::INTERNAL_ERROR, "message": message })),
         )
         .await;
     }
@@ -4495,5 +4711,72 @@ mod tests {
         meta_fresh.seed_from_setup_response(&setup);
         assert_eq!(meta_fresh.selected_model.as_deref(), Some("gemini-3-pro"));
         assert_eq!(meta_fresh.selected_thought_level.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn decide_thought_level_sync_respects_freshness_model_match_and_custom_config_id() {
+        let orchestrator_opts: Vec<SessionConfigOption> = serde_json::from_value(json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-pro-orchestrator-argon",
+                "options": []
+            }
+        ]))
+        .unwrap();
+
+        // 1. Fresh/matching options for non-thinking model -> skip sending thought_level.
+        assert_eq!(
+            decide_thought_level_sync(
+                &orchestrator_opts,
+                Some("gemini-pro-orchestrator-argon"),
+                true,
+                "high"
+            ),
+            (false, "thought_level".to_owned())
+        );
+
+        // 2. Legacy `session/set_model` or empty response switched to `gemini-4-neon`, leaving
+        //    `base_options` stale on `gemini-pro-orchestrator-argon` -> MUST still apply `xhigh`!
+        assert_eq!(
+            decide_thought_level_sync(&orchestrator_opts, Some("gemini-4-neon"), false, "xhigh"),
+            (true, "thought_level".to_owned())
+        );
+
+        // 3. Matching model using custom `"thinking"` config ID preserves `"thinking"` and skips
+        //    unsupported values while allowing supported values.
+        let thinking_opts: Vec<SessionConfigOption> = serde_json::from_value(json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-carbon",
+                "options": []
+            },
+            {
+                "id": "thinking",
+                "name": "Thinking",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "medium",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" }
+                ]
+            }
+        ]))
+        .unwrap();
+        assert_eq!(
+            decide_thought_level_sync(&thinking_opts, Some("gemini-4-carbon"), false, "high"),
+            (true, "thinking".to_owned())
+        );
+        assert_eq!(
+            decide_thought_level_sync(&thinking_opts, Some("gemini-4-carbon"), false, "xhigh"),
+            (false, "thinking".to_owned())
+        );
     }
 }

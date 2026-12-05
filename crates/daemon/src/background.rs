@@ -603,7 +603,11 @@ where
             {
                 Ok(resp_val) => {
                     let parsed: SetConfigOptionResponse = serde_json::from_value(resp_val)?;
-                    extract_thought_level_from_response_or_updates(&parsed.config_options, &updates)
+                    extract_thought_level_from_response_or_updates(
+                        &offered.id,
+                        &parsed.config_options,
+                        &updates,
+                    )
                 }
                 Err(rpc_err) => {
                     tracing::debug!(
@@ -636,7 +640,7 @@ where
             )
             .await?
             {
-                Ok(_) => extract_thought_level_from_response_or_updates(&[], &updates),
+                Ok(_) => extract_thought_level_from_response_or_updates(&offered.id, &[], &updates),
                 Err(_) => None,
             }
         };
@@ -679,22 +683,51 @@ where
 }
 
 fn extract_thought_level_from_response_or_updates(
+    expected_model_id: &str,
     response_options: &[SessionConfigOption],
     updates: &[Value],
 ) -> Option<ThoughtLevelOption> {
-    if let Some(opt) = find_thought_level_config_option(response_options) {
-        return opt.to_core_thought_level();
+    // When `session/set_config_option` returns a non-empty `configOptions` snapshot, treat that
+    // response as authoritative for `expected_model_id`: omitting `thought_level` means the model
+    // does not support it, and if upstream silently stayed on a different model we must not
+    // attribute that model's `thought_level` to `expected_model_id`. Never fall back to buffered
+    // `session/update` notifications that may belong to the previously probed model.
+    if !response_options.is_empty() {
+        if let Some(model_opt) = find_model_config_option(response_options)
+            && model_opt.current_value_str() != Some(expected_model_id)
+        {
+            return None;
+        }
+        return find_thought_level_config_option(response_options)
+            .and_then(|opt| opt.to_core_thought_level());
     }
+
+    // Legacy `session/set_model` (or an empty `configOptions` response) relies on `session/update`
+    // (`config_option_update`) notifications. Prefer a notification whose active model explicitly
+    // matches `expected_model_id` (authoritative even when it omits `thought_level`), skip
+    // notifications belonging to another model, and only fall back to a model-less notification if
+    // it actually carries `thought_level` and no model-bearing notification matched.
+    let mut fallback_modelless_thought_level = None;
     for notif in updates.iter().rev() {
         if let Some(config_arr) = notif.pointer("/update/configOptions")
             && let Ok(parsed) =
                 serde_json::from_value::<Vec<SessionConfigOption>>(config_arr.clone())
-            && let Some(opt) = find_thought_level_config_option(&parsed)
         {
-            return opt.to_core_thought_level();
+            if let Some(model_opt) = find_model_config_option(&parsed) {
+                if model_opt.current_value_str() == Some(expected_model_id) {
+                    return find_thought_level_config_option(&parsed)
+                        .and_then(|opt| opt.to_core_thought_level());
+                }
+                continue;
+            }
+            if fallback_modelless_thought_level.is_none()
+                && let Some(opt) = find_thought_level_config_option(&parsed)
+            {
+                fallback_modelless_thought_level = opt.to_core_thought_level();
+            }
         }
     }
-    None
+    fallback_modelless_thought_level
 }
 
 struct EarlyTestFailure {
@@ -3356,5 +3389,194 @@ mod tests {
             .expect("get_pool_usage");
         assert!(!usage.supported);
         assert!(usage.signed_in);
+    }
+
+    #[test]
+    fn extract_thought_level_ignores_stale_update_from_previous_model_when_response_omits_it() {
+        let orchestrator_response = vec![
+            SessionConfigOption {
+                id: Some("model".to_owned()),
+                config_id: None,
+                name: "Model".to_owned(),
+                description: None,
+                category: Some("model".to_owned()),
+                option_type: "select".to_owned(),
+                current_value: Some(Value::String("gemini-pro-orchestrator-neon".to_owned())),
+                options: None,
+                meta: None,
+                extra: Map::new(),
+            },
+            SessionConfigOption {
+                id: Some("mode".to_owned()),
+                config_id: None,
+                name: "Mode".to_owned(),
+                description: None,
+                category: Some("mode".to_owned()),
+                option_type: "select".to_owned(),
+                current_value: Some(Value::String("default".to_owned())),
+                options: None,
+                meta: None,
+                extra: Map::new(),
+            },
+        ];
+
+        // Trailing async `config_option_update` from the previously probed `gemini-4-hydrogen`.
+        let stale_hydrogen_update = json!({
+            "sessionId": "probe-sid",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "gemini-4-hydrogen",
+                        "options": []
+                    },
+                    {
+                        "id": "thought_level",
+                        "name": "Thinking Level",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "high",
+                        "options": [
+                            { "value": "low", "name": "Low" },
+                            { "value": "high", "name": "High" },
+                            { "value": "xhigh", "name": "Extra" }
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let extracted = extract_thought_level_from_response_or_updates(
+            "gemini-pro-orchestrator-neon",
+            &orchestrator_response,
+            std::slice::from_ref(&stale_hydrogen_update),
+        );
+        assert!(
+            extracted.is_none(),
+            "authoritative SetConfigOptionResponse omitting thought_level must not inherit stale update"
+        );
+
+        // Legacy `session/set_model` path (empty response_options) must also ignore mismatched
+        // updates from the previous model.
+        let legacy_mismatched = extract_thought_level_from_response_or_updates(
+            "gemini-pro-orchestrator-neon",
+            &[],
+            std::slice::from_ref(&stale_hydrogen_update),
+        );
+        assert!(
+            legacy_mismatched.is_none(),
+            "legacy path must ignore config_option_update belonging to a different model"
+        );
+
+        // Legacy path with matching model omitting thought_level must return None even when an
+        // earlier update in the same buffer had thought_level for another model.
+        let matching_orchestrator_update = json!({
+            "sessionId": "probe-sid",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "gemini-pro-orchestrator-neon",
+                        "options": []
+                    }
+                ]
+            }
+        });
+        let legacy_matching_none = extract_thought_level_from_response_or_updates(
+            "gemini-pro-orchestrator-neon",
+            &[],
+            &[stale_hydrogen_update.clone(), matching_orchestrator_update],
+        );
+        assert!(legacy_matching_none.is_none());
+
+        // Legacy path with matching model carrying thought_level still extracts it cleanly.
+        let legacy_matching_some = extract_thought_level_from_response_or_updates(
+            "gemini-4-hydrogen",
+            &[],
+            std::slice::from_ref(&stale_hydrogen_update),
+        );
+        assert_eq!(
+            legacy_matching_some
+                .as_ref()
+                .and_then(|tl| tl.current_value.as_deref()),
+            Some("high")
+        );
+
+        // Non-empty `response_options` where upstream silently stayed on a different model must
+        // NOT attribute that other model's `thought_level` to `expected_model_id`.
+        let mismatched_response = vec![
+            SessionConfigOption {
+                id: Some("model".to_owned()),
+                config_id: None,
+                name: "Model".to_owned(),
+                description: None,
+                category: Some("model".to_owned()),
+                option_type: "select".to_owned(),
+                current_value: Some(Value::String("gemini-4-hydrogen".to_owned())),
+                options: None,
+                meta: None,
+                extra: Map::new(),
+            },
+            SessionConfigOption {
+                id: Some("thought_level".to_owned()),
+                config_id: None,
+                name: "Thinking Level".to_owned(),
+                description: None,
+                category: Some("thought_level".to_owned()),
+                option_type: "select".to_owned(),
+                current_value: Some(Value::String("high".to_owned())),
+                options: None,
+                meta: None,
+                extra: Map::new(),
+            },
+        ];
+        assert!(
+            extract_thought_level_from_response_or_updates(
+                "gemini-pro-orchestrator-neon",
+                &mismatched_response,
+                &[],
+            )
+            .is_none(),
+            "mismatched non-empty response_options must not leak previous model's thought_level"
+        );
+
+        // Legacy path: a trailing model-less `mode`-only update must NOT mask an earlier matching
+        // model update carrying `thought_level`.
+        let mode_only_update = json!({
+            "sessionId": "probe-sid",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "mode",
+                        "name": "Mode",
+                        "category": "mode",
+                        "type": "select",
+                        "currentValue": "default",
+                        "options": []
+                    }
+                ]
+            }
+        });
+        let legacy_with_trailing_mode = extract_thought_level_from_response_or_updates(
+            "gemini-4-hydrogen",
+            &[],
+            &[stale_hydrogen_update, mode_only_update],
+        );
+        assert_eq!(
+            legacy_with_trailing_mode
+                .as_ref()
+                .and_then(|tl| tl.current_value.as_deref()),
+            Some("high"),
+            "trailing model-less mode update must not short-circuit matching model update"
+        );
     }
 }

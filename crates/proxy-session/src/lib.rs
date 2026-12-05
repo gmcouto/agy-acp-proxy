@@ -27,7 +27,7 @@ pub use proxy::{
     run_acp_stdio,
 };
 pub use session::{
-    ActiveWorkGuard, ActiveWorkTracker, DownstreamSink, ForkedSessionResult, LiveUpstream,
-    SessionActorHandle, SessionCommand, SessionMetadata, SessionRuntimeContext,
+    ActiveWorkGuard, ActiveWorkTracker, ConfigSyncError, DownstreamSink, ForkedSessionResult,
+    LiveUpstream, SessionActorHandle, SessionCommand, SessionMetadata, SessionRuntimeContext,
     UpstreamSpawnFailure, UpstreamStreamEvent,
 };
