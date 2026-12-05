@@ -5,11 +5,19 @@
 //! replaced, deleted, or repointed since startup.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
+
+/// Maximum executable size (16 MiB) hashed in full; larger files (such as unstripped Linux debug
+/// ELF binaries, which can exceed 250 MiB and hash slowly under unoptimized `dev` builds) use a
+/// deterministic 1 MiB multi-region content fingerprint (head + 4 interior windows + tail + size).
+const FULL_HASH_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const SAMPLED_EDGE_BYTES: usize = 256 * 1024;
+const SAMPLED_INTERIOR_BYTES: usize = 128 * 1024;
+const SAMPLED_DOMAIN_TAG: &[u8] = b"agy-exe-sampled-v1\0";
 
 /// Result of verifying whether the running executable has changed on disk since startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +50,69 @@ static CURRENT_EXECUTABLE_IDENTITY: OnceLock<Option<ExecutableIdentity>> = OnceL
 pub fn compute_file_size_and_sha256_hex(path: &Path) -> std::io::Result<(u64, String)> {
     let mut file = File::open(path)?;
     hash_reader(&mut file)
+}
+
+/// Computes a deterministic 64-hex content fingerprint for an executable at `path`.
+///
+/// Files `<= 16 MiB` (all release binaries and test fixtures) receive a full-file SHA-256 digest.
+/// Larger files (such as unstripped debug binaries) receive a deterministic 1 MiB multi-region
+/// SHA-256 over size + head + 4 evenly spaced interior windows + tail so startup stays under
+/// ~10 ms even in unoptimized debug builds while remaining identical across byte-for-byte shim
+/// copies.
+fn compute_executable_fingerprint(path: &Path) -> std::io::Result<(u64, String)> {
+    compute_executable_fingerprint_with_threshold(
+        path,
+        FULL_HASH_MAX_BYTES,
+        SAMPLED_EDGE_BYTES,
+        SAMPLED_INTERIOR_BYTES,
+    )
+}
+
+fn compute_executable_fingerprint_with_threshold(
+    path: &Path,
+    full_hash_max_bytes: u64,
+    edge_bytes: usize,
+    interior_bytes: usize,
+) -> std::io::Result<(u64, String)> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size <= full_hash_max_bytes {
+        return hash_reader(&mut file);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(SAMPLED_DOMAIN_TAG);
+    hasher.update(size.to_le_bytes());
+
+    let mut offsets: Vec<(u64, usize)> = Vec::with_capacity(6);
+    offsets.push((0, edge_bytes));
+    for pct in [20u64, 40, 60, 80] {
+        let pos = (size.saturating_mul(pct) / 100).min(size.saturating_sub(interior_bytes as u64));
+        offsets.push((pos, interior_bytes));
+    }
+    offsets.push((size.saturating_sub(edge_bytes as u64), edge_bytes));
+
+    let mut buf = vec![0u8; edge_bytes.max(interior_bytes)];
+    for (offset, len) in offsets {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut remaining = len;
+        let mut filled = 0usize;
+        while remaining > 0 {
+            let n = match file.read(&mut buf[filled..filled + remaining]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            filled += n;
+            remaining -= n;
+        }
+        hasher.update(offset.to_le_bytes());
+        hasher.update((filled as u64).to_le_bytes());
+        hasher.update(&buf[..filled]);
+    }
+
+    Ok((size, hex::encode(hasher.finalize())))
 }
 
 fn hash_reader<R: Read>(reader: &mut R) -> std::io::Result<(u64, String)> {
@@ -83,7 +154,7 @@ impl ExecutableIdentity {
     pub fn capture_current() -> Option<Self> {
         let launch_path = std::env::current_exe().ok()?;
         let canonical_path = dunce::canonicalize(&launch_path).ok()?;
-        let (size_bytes, sha256) = compute_file_size_and_sha256_hex(&canonical_path).ok()?;
+        let (size_bytes, sha256) = compute_executable_fingerprint(&canonical_path).ok()?;
         Some(Self {
             launch_path,
             canonical_path,
@@ -96,7 +167,7 @@ impl ExecutableIdentity {
     /// Deterministic constructor from an explicit file path for unit and integration tests.
     pub fn from_path(path: &Path) -> std::io::Result<Self> {
         let canonical_path = dunce::canonicalize(path)?;
-        let (size_bytes, sha256) = compute_file_size_and_sha256_hex(path)?;
+        let (size_bytes, sha256) = compute_executable_fingerprint(path)?;
         Ok(Self {
             launch_path: path.to_path_buf(),
             canonical_path,
@@ -141,7 +212,7 @@ impl ExecutableIdentity {
             }
         }
 
-        match compute_file_size_and_sha256_hex(&self.launch_path) {
+        match compute_executable_fingerprint(&self.launch_path) {
             Ok((size, sha256)) => {
                 if size != self.size_bytes || sha256 != self.sha256 {
                     return BinaryChangeStatus::Changed(format!(
@@ -177,7 +248,7 @@ impl ExecutableIdentity {
                 }
             }
 
-            match compute_file_size_and_sha256_hex(&self.canonical_path) {
+            match compute_executable_fingerprint(&self.canonical_path) {
                 Ok((size, sha256)) => {
                     if size != self.size_bytes || sha256 != self.sha256 {
                         return BinaryChangeStatus::Changed(format!(
@@ -331,5 +402,54 @@ mod tests {
             Some(id.sha256.as_str())
         );
         assert_eq!(id.check_on_disk(), BinaryChangeStatus::Unchanged);
+    }
+
+    #[test]
+    fn sampled_executable_fingerprint_matches_copies_and_detects_region_or_size_changes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bin_a = tmp.path().join("bin-a");
+        let bin_b = tmp.path().join("bin-b");
+
+        let original: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&bin_a, &original).expect("write bin_a");
+        fs::write(&bin_b, &original).expect("write bin_b");
+
+        // Files <= threshold match exact full-file SHA-256.
+        let full_exact = compute_file_size_and_sha256_hex(&bin_a).expect("full sha");
+        let full_via_fp =
+            compute_executable_fingerprint_with_threshold(&bin_a, 4096, 256, 128).expect("full fp");
+        assert_eq!(full_via_fp, full_exact);
+
+        // Files > threshold use deterministic sampled fingerprint matching across byte-identical copies.
+        let (size_a, fp_a) =
+            compute_executable_fingerprint_with_threshold(&bin_a, 1024, 256, 128).expect("fp_a");
+        let (size_b, fp_b) =
+            compute_executable_fingerprint_with_threshold(&bin_b, 1024, 256, 128).expect("fp_b");
+        assert_eq!(size_a, 4096);
+        assert_eq!(size_b, 4096);
+        assert_eq!(fp_a.len(), 64);
+        assert_eq!(fp_a, fp_b);
+
+        // Mutating head, interior (40%), tail, or size changes the sampled fingerprint.
+        for mutate_offset in [10usize, (4096 * 40) / 100 + 8, 4096 - 10] {
+            let mut modified = original.clone();
+            modified[mutate_offset] ^= 0xff;
+            fs::write(&bin_b, &modified).expect("write modified");
+            let (_, fp_mod) = compute_executable_fingerprint_with_threshold(&bin_b, 1024, 256, 128)
+                .expect("fp_mod");
+            assert_ne!(
+                fp_mod, fp_a,
+                "mutation at offset {mutate_offset} must change sampled fingerprint"
+            );
+        }
+
+        let mut grown = original.clone();
+        grown.push(0x42);
+        fs::write(&bin_b, &grown).expect("write grown");
+        let (size_grown, fp_grown) =
+            compute_executable_fingerprint_with_threshold(&bin_b, 1024, 256, 128)
+                .expect("fp_grown");
+        assert_eq!(size_grown, 4097);
+        assert_ne!(fp_grown, fp_a);
     }
 }
