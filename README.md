@@ -4,6 +4,8 @@
 
 An open-source, cross-platform **Rust Agent Client Protocol (ACP) proxy** that lets **T3 Code** (and any generic ACP harness) register a **single provider** while transparently rotating and multiplexing across **dozens of Google Antigravity (`agy`) accounts** in the backend.
 
+> **Designed strictly for a single user expanding their own subscription capacity.** The account pool is meant to hold *your* subscriptions — one person running the subscriptions they own from their own machine, side by side. It is **not** a tool for sharing, reselling, or splitting entitlements across multiple users, which Google's Antigravity Terms of Service (Section 6) explicitly prohibit. Every request runs inside the **official, unmodified `agy` binary**, and `agy-acp-proxy` never reads, inspects, parses, or transmits your Antigravity OAuth tokens — login, inference, and usage probing all happen inside `agy` itself.
+
 ---
 
 ## Install
@@ -131,8 +133,10 @@ agy-acp-proxy usage
 ## Why `agy-acp-proxy`?
 
 - **Single registration, endless pool:** Register `agy-acp-proxy` once in T3 Code. The client sees one provider, one merged model list, and one continuous conversation thread while the proxy routes across your entire pool of personal Google Antigravity accounts (`#1 → #2 → ... → #N`). *(v1 targets `oauth-personal` Google subscriptions via `agy acp --login`.)*
+- **Single-user by design:** The pool exists to expand **one person's** subscription capacity — your own subscriptions, your own machine, your own quota. Failover switches to another of *your* accounts only when the current one is depleted; no entitlement is ever shared, resold, or exposed to another user. This stays on the permitted side of Antigravity ToS Section 6, which prohibits pooling entitlements *across multiple users* — not one user using the subscriptions they own.
 - **Seamless mid-session switching:** When an account exhausts its quota—or when you pick a model entitled only on another account—the proxy cleanly stops the current `agy` process, waits for SQLite to flush, and resumes the exact same native UUID v4 `sessionId` on the next eligible account via the shared session store.
 - **Official unmodified `agy` underneath:** `agy-acp-proxy` spawns the official `agy` binary directly (`agy acp`, `agy acp --login`, `agy usage --json`) and never reads, parses, extracts, or replays Google OAuth tokens outside `agy`.
+- **Zero OAuth key touching or inspection:** Your Antigravity OAuth keys remain opaque artifacts owned entirely by `agy`. The proxy only ever points `agy` at the right isolated per-account home (and, for `usage` probes, atomically copies the token file into a private scratch home with restrictive permissions, used solely by `agy` itself, then deletes it). No component of this project reads token contents, decodes claims, refreshes tokens, or sends them anywhere — model traffic never leaves the official runtime.
 - **Built for dozens of accounts:** Upstream `agy acp` processes are spawned **lazily on demand** (never pre-spawning `N` heavyweight processes at startup), and proactive quota polling uses a **tiered, demand-driven bounded worker pool** so idle accounts consume near-zero RAM, CPU, and disk I/O.
 
 ---
@@ -294,7 +298,7 @@ All integration and end-to-end tests run deterministically against an internal `
 
 - **Zero token extraction:** `agy-acp-proxy` never reads, parses, modifies, or transmits Google OAuth credentials outside unmodified `agy`.
 - **Loopback-only by default (opt-in Tailscale / `0.0.0.0`):** The embedded Web UI binds strictly to `127.0.0.1` by default (with opt-in `--tailscale` / `--host auto` / `--host 0.0.0.0` for remote access) with dynamic `Host` validation on all routes (DNS rebinding protection), constant-time `Authorization: Bearer` authentication on all `/api/*` endpoints (including `GET` and SSE), `Origin` + `Sec-Fetch-Site` + `Content-Type` + `X-Agy-Proxy-Csrf` checks on mutations, strict CSP/response headers, and `<data_dir_hash>`-scoped local IPC protected by per-boot tokens (`0o600` `daemon.json` and per-boot Windows Named Pipe suffixes). See [SECURITY.md](SECURITY.md) for full details and responsible disclosure instructions.
-- **Terms & Compliance:** Wrapping the official unmodified `agy` binary via ACP (`agy acp`) aligns with Antigravity's supported harness model. Users are solely responsible for ensuring that their use of multiple Google accounts and subscriptions complies with Google's Antigravity Terms of Service and applicable plan rules.
+- **Terms & Compliance — single-user tool:** This project is built for **one user expanding the capacity of the subscriptions they personally own**. Google's Antigravity Terms of Service (Section 6) permit running the unmodified Antigravity harness through supported interfaces (including ACP, custom agents, MCP servers, and supported prompt extensions) while prohibiting using OAuth credentials outside the official runtime, repurposing the harness as a raw model proxy, and sharing, pooling, or reselling entitlements **across multiple users**. `agy-acp-proxy` is designed to operate entirely within the permitted model: it drives the official unmodified `agy` binary, never touches or inspects OAuth tokens, and its pool is meant exclusively for a single user's own subscriptions. Using this software (or any tool) to share a subscription between multiple people would violate those terms — please don't. Enforcement of the terms is automated and has, as of December 2026, produced suspensions of even compliant setups (typically reversed on appeal); users remain solely responsible for ensuring their use complies with Google's Antigravity Terms of Service and applicable plan rules.
 
 ---
 
