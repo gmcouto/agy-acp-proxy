@@ -124,7 +124,10 @@ impl MockAgyHarness {
         cfg.allow_web_ui_port_fallback = true;
         cfg.enable_web_ui = false;
         cfg.enable_quota_scheduler = false;
-        cfg.lease_drain_timeout = Duration::from_secs(10);
+        // Must strictly exceed the longest in-test drain observation window (GetPoolUsage
+        // `max_wait_ms: 15_000` plus assertion time) so tests that withhold
+        // `NotifyAccountLeaseDrained` never observe a surprise drain timeout on slow CI runners.
+        cfg.lease_drain_timeout = Duration::from_secs(30);
         cfg.scheduler_tick_interval = Duration::from_millis(200);
         cfg.t3_state_dir = Some(self.t3_state_dir.clone());
         cfg.user_gemini_dir = Some(self.user_gemini_dir.clone());
@@ -2147,6 +2150,13 @@ async fn get_pool_usage_concurrent_with_refresh_quota_and_refresh_auth_clean() {
         control.refresh_quota(None),
     );
     refresh_during_drain.expect("refresh_quota during acct1 drain");
+    // Drain invariant: the 30s drain window must comfortably outlast the concurrent
+    // GetPoolUsage/refresh_quota work above; a silent drain timeout here would let a
+    // post-drain probe write acct1 buckets and masquerade as a draining-skip failure.
+    assert!(
+        daemon.state().leases.is_draining(&acct1.id),
+        "acct1 drain must remain active throughout concurrent GetPoolUsage and refresh_quota"
+    );
     match usage_during_drain.expect("GetPoolUsage during acct1 drain") {
         IpcResponse::PoolUsage(usage) => {
             assert!(usage.supported);
@@ -2201,6 +2211,11 @@ async fn get_pool_usage_concurrent_with_refresh_quota_and_refresh_auth_clean() {
         }
         other => panic!("unexpected response: {other:?}"),
     }
+    // Drain invariant (second phase): still draining after the short-wait GetPoolUsage.
+    assert!(
+        daemon.state().leases.is_draining(&acct1.id),
+        "acct1 drain must remain active after all-draining GetPoolUsage"
+    );
     assert!(
         daemon
             .state()

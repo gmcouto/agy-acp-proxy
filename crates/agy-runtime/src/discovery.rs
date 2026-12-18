@@ -1,11 +1,11 @@
 //! Upstream `agy` / `antigravity` binary discovery, semver parsing, and self-recursion guard.
 
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::fs::{self};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use agy_proxy_core::{
@@ -14,7 +14,6 @@ use agy_proxy_core::{
 use regex::Regex;
 use semver::Version;
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 
 use crate::env::{EnvMode, build_spawn_env_from_process};
 use crate::error::RuntimeError;
@@ -653,7 +652,11 @@ struct SelfRecursionContext {
     bin_dir_normalized: PathBuf,
     bin_dir_canonical: Option<PathBuf>,
     current_exe_canonical: Option<PathBuf>,
-    current_exe_identity: Option<(u64, [u8; 32])>,
+    /// Size of `current_exe()` captured eagerly via a single `stat` (no file reads).
+    current_exe_size: Option<u64>,
+    /// Lazily computed bounded fingerprint of `current_exe()`, hashed only when a candidate's
+    /// size actually matches (never on the hot path for the common size-mismatch case).
+    current_exe_fingerprint: OnceLock<Option<(u64, String)>>,
 }
 
 impl SelfRecursionContext {
@@ -664,16 +667,34 @@ impl SelfRecursionContext {
         let bin_dir_canonical = dunce::canonicalize(&raw_bin).ok();
 
         let current_exe_canonical = current_exe.and_then(|p| dunce::canonicalize(p).ok());
-        let current_exe_identity = current_exe_canonical
+        let current_exe_size = current_exe_canonical
             .as_deref()
-            .and_then(|p| file_size_and_sha256(p).ok());
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|meta| meta.len());
 
         Self {
             bin_dir_normalized,
             bin_dir_canonical,
             current_exe_canonical,
-            current_exe_identity,
+            current_exe_size,
+            current_exe_fingerprint: OnceLock::new(),
         }
+    }
+
+    /// Lazily computes and caches the bounded content fingerprint of `current_exe()`.
+    ///
+    /// Uses [`agy_proxy_core::compute_executable_fingerprint`] so oversized binaries (e.g. >250 MiB
+    /// unstripped Linux debug ELFs) hash in ~10 ms instead of seconds in unoptimized builds; the
+    /// previous eager full-file SHA-256 here dominated `resolve_agy_binary_fresh` on CI and let
+    /// 10s `lease_drain_timeout`s expire mid-test. Returns `None` when unreadable (candidate then
+    /// falls back to size-only comparison, as before).
+    fn current_exe_fingerprint(&self) -> Option<(u64, String)> {
+        let cached = self.current_exe_fingerprint.get_or_init(|| {
+            self.current_exe_canonical
+                .as_deref()
+                .and_then(|p| agy_proxy_core::compute_executable_fingerprint(p).ok())
+        });
+        cached.clone()
     }
 
     fn is_in_bin_dir(&self, path: &Path) -> bool {
@@ -705,11 +726,13 @@ impl SelfRecursionContext {
                 canonical_path.to_path_buf(),
             ));
         }
-        if let Some((cur_size, cur_hash)) = self.current_exe_identity
+        if let Some(cur_size) = self.current_exe_size
             && let Ok(cand_meta) = fs::metadata(canonical_path)
             && cand_meta.len() == cur_size
-            && let Ok((_, cand_hash)) = file_size_and_sha256(canonical_path)
-            && cand_hash == cur_hash
+            && let Some((cur_fp_size, cur_fp)) = self.current_exe_fingerprint()
+            && cur_fp_size == cur_size
+            && let Ok((_, cand_fp)) = agy_proxy_core::compute_executable_fingerprint(canonical_path)
+            && cand_fp == cur_fp
         {
             return Err(RuntimeError::SelfRecursionDetected(
                 canonical_path.to_path_buf(),
@@ -748,23 +771,6 @@ pub(crate) fn paths_equal_platform(a: &Path, b: &Path) -> bool {
     {
         a == b
     }
-}
-
-pub(crate) fn file_size_and_sha256(path: &Path) -> std::io::Result<(u64, [u8; 32])> {
-    let file = File::open(path)?;
-    let size = file.metadata()?.len();
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest: [u8; 32] = hasher.finalize().into();
-    Ok((size, digest))
 }
 
 fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<String, RuntimeError> {

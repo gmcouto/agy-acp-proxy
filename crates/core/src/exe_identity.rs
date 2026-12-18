@@ -56,10 +56,10 @@ pub fn compute_file_size_and_sha256_hex(path: &Path) -> std::io::Result<(u64, St
 ///
 /// Files `<= 16 MiB` (all release binaries and test fixtures) receive a full-file SHA-256 digest.
 /// Larger files (such as unstripped debug binaries) receive a deterministic 1 MiB multi-region
-/// SHA-256 over size + head + 4 evenly spaced interior windows + tail so startup stays under
+/// SHA-256 over size + head + 4 evenly spaced interior windows + tail so hashing stays under
 /// ~10 ms even in unoptimized debug builds while remaining identical across byte-for-byte shim
 /// copies.
-fn compute_executable_fingerprint(path: &Path) -> std::io::Result<(u64, String)> {
+pub fn compute_executable_fingerprint(path: &Path) -> std::io::Result<(u64, String)> {
     compute_executable_fingerprint_with_threshold(
         path,
         FULL_HASH_MAX_BYTES,

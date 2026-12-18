@@ -9,7 +9,7 @@ use agy_proxy_core::{
 };
 use uuid::Uuid;
 
-use crate::discovery::{file_size_and_sha256, paths_equal_platform};
+use crate::discovery::paths_equal_platform;
 use crate::error::RuntimeError;
 use crate::home::{ensure_canonical_shared_root, write_file_atomic_0600};
 use crate::temp_dir::is_reparse_or_symlink;
@@ -399,13 +399,16 @@ fn place_shim_binary(
                 .map(|t| paths_equal_platform(&t, canon_exe))
                 .unwrap_or(false)
         } else if existing_meta.file_type().is_file() {
-            matches!(
-                (
-                    file_size_and_sha256(shim_path),
-                    file_size_and_sha256(canon_exe)
-                ),
-                (Ok(a), Ok(b)) if a == b
-            )
+            // Size-gate before hashing so large executables are never hashed on every refresh
+            // when a cheap `stat` already proves they differ.
+            existing_meta.len() == fs::metadata(canon_exe).map(|m| m.len()).unwrap_or(0)
+                && matches!(
+                    (
+                        agy_proxy_core::compute_executable_fingerprint(shim_path),
+                        agy_proxy_core::compute_executable_fingerprint(canon_exe)
+                    ),
+                    (Ok(a), Ok(b)) if a == b
+                )
         } else {
             false
         };
@@ -549,12 +552,12 @@ mod tests {
 
         // Upgrading to v2 refreshes the shim automatically!
         // Note: if v1 was hardlinked, overwriting exe_v1 isn't v2; here exe_v2 is a different file
-        // so SHA-256 differs and triggers refresh.
+        // so the bounded fingerprint differs and triggers refresh.
         let res2 = install_shim_with_t3_state(&data_dir, &exe_v2, None, None).expect("install v2");
         assert!(res2.refreshed);
         assert_eq!(
-            file_size_and_sha256(&res2.shim_path).unwrap(),
-            file_size_and_sha256(&exe_v2).unwrap()
+            agy_proxy_core::compute_executable_fingerprint(&res2.shim_path).unwrap(),
+            agy_proxy_core::compute_executable_fingerprint(&exe_v2).unwrap()
         );
     }
 
