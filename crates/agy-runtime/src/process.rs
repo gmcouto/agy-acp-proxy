@@ -214,6 +214,11 @@ impl ManagedAgyProcess {
         self.pid
     }
 
+    /// Returns the path of the isolated per-process temp directory if not yet retired.
+    pub fn isolated_temp_path(&self) -> Option<&Path> {
+        self.isolated_temp.as_ref().map(|t| t.path())
+    }
+
     /// Takes ownership of the child's `stdin` pipe.
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.child.as_mut().and_then(|c| c.stdin().take())
@@ -305,15 +310,31 @@ impl ManagedAgyProcess {
         self.graceful_shutdown_inner(grace, true).await
     }
 
+    /// Graceful shutdown that preserves the isolated temp directory until [`Self::reap_temp_dir`]
+    /// is called, allowing callers to inspect per-child diagnostic logs (e.g. disk-full crashes)
+    /// before retiring the temp directory.
+    pub async fn graceful_shutdown_keep_temp(
+        &mut self,
+        grace: Duration,
+    ) -> Result<Option<ExitStatus>, RuntimeError> {
+        self.graceful_shutdown_inner(grace, false).await
+    }
+
+    /// Retires and awaits complete deletion of the isolated per-process temp directory.
+    pub async fn reap_temp_dir(&mut self) -> Result<(), RuntimeError> {
+        if let Some(temp) = self.isolated_temp.take() {
+            temp.retire_and_wait().await?;
+        }
+        Ok(())
+    }
+
     /// Graceful shutdown that also awaits complete deletion of the retired [`IsolatedTempDir`].
     pub async fn graceful_shutdown_and_reap_temp(
         &mut self,
         grace: Duration,
     ) -> Result<Option<ExitStatus>, RuntimeError> {
-        let status = self.graceful_shutdown_inner(grace, false).await?;
-        if let Some(temp) = self.isolated_temp.take() {
-            temp.retire_and_wait().await?;
-        }
+        let status = self.graceful_shutdown_keep_temp(grace).await?;
+        self.reap_temp_dir().await?;
         Ok(status)
     }
 

@@ -12,10 +12,12 @@ use std::time::{Duration, SystemTime};
 
 pub use agy_proxy_core::USAGE_SYNC_TEMP_PREFIX;
 use agy_proxy_core::{
-    ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_USAGE_MIN_VERSION, AccountId, AccountRecord,
-    CooldownRecord, CooldownScope, OAUTH_TOKEN_FILENAME, PoolGroupQuotaSummary, PoolUsageOutput,
-    ProxyRuntimeConfig, QuotaBucketSnapshot, QuotaSource, QuotaWindowKind, USAGE_TEMP_PREFIX,
-    UsageBucketOutput, UsageCliOutput, UsageCommandOutput, UsageDataOutput, UsageGroupOutput,
+    AGY_UNIFIED_LOGIN_ENV, ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_USAGE_MIN_VERSION, AccountId,
+    AccountRecord, CooldownRecord, CooldownScope, OAUTH_TOKEN_FILENAME,
+    OAUTH_UNIFIED_SESSION_MARKER_FILENAME, OAUTH_UNIFIED_TOKEN_FILENAME, PoolGroupQuotaSummary,
+    PoolUsageOutput, ProxyRuntimeConfig, QUOTA_GROUP_CLAUDE_GPT, QUOTA_GROUP_GEMINI,
+    QuotaBucketSnapshot, QuotaSource, QuotaWindowKind, USAGE_TEMP_PREFIX, UsageBucketOutput,
+    UsageCliOutput, UsageCommandOutput, UsageDataOutput, UsageGroupOutput,
     normalize_path_best_effort,
 };
 use agy_proxy_runtime::{
@@ -117,32 +119,112 @@ impl FileMetadataSnapshot {
 /// atomically copies the raw file bytes via `std::fs::copy` + temp/rename (`0o700` dirs / `0o600`
 /// file on Unix) without ever reading, parsing, or logging the file contents, optionally syncs
 /// back a refreshed opaque file if `agy usage --json` updated it, and removes the staged copy
+/// Active OAuth token flavor inside an `agy` profile (`t3code/antigravityUsageLimits.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveOAuthTokenKind {
+    /// Legacy `antigravity-oauth-token`.
+    Legacy,
+    /// Unified `antigravity-oauth-token-unified` selected by `antigravity-oauth-token-unified-session`.
+    Unified,
+}
+
+/// Returns whether `AGY_UNIFIED_LOGIN` is enabled in `base_env` (enabled by default when unset,
+/// or when set to `""`, `"1"`, `"true"`, or `"on"` case-insensitively).
+pub fn allow_unified_login(base_env: &[(String, String)]) -> bool {
+    let mut matched: Option<&str> = None;
+    for (k, v) in base_env {
+        if k.eq_ignore_ascii_case(AGY_UNIFIED_LOGIN_ENV) {
+            matched = Some(v.as_str());
+        }
+    }
+    match matched {
+        None => true,
+        Some(raw) => matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "" | "1" | "true" | "on"
+        ),
+    }
+}
+
+/// Returns whether `AGY_UNIFIED_LOGIN` is enabled in the current process environment.
+pub fn allow_unified_login_from_env() -> bool {
+    match std::env::var(AGY_UNIFIED_LOGIN_ENV) {
+        Ok(raw) => matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "" | "1" | "true" | "on"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Resolves the active opaque OAuth token file for `account_home` following `agy >= 1.5.30` and
+/// `t3code/antigravityUsageLimits.ts`: when `allow_unified` is `true` and
+/// `antigravity-oauth-token-unified-session` is present, strictly selects
+/// `antigravity-oauth-token-unified` (never falling back to the legacy file); otherwise selects
+/// `antigravity-oauth-token`.
+pub fn resolve_active_oauth_token(
+    account_home: &Path,
+    allow_unified: bool,
+) -> Option<(ActiveOAuthTokenKind, PathBuf)> {
+    let acp_dir = account_home.join(ANTIGRAVITY_APP_DATA_DIR);
+    let unified_marker = acp_dir.join(OAUTH_UNIFIED_SESSION_MARKER_FILENAME);
+    let (kind, path) = if allow_unified && fs::symlink_metadata(&unified_marker).is_ok() {
+        (
+            ActiveOAuthTokenKind::Unified,
+            acp_dir.join(OAUTH_UNIFIED_TOKEN_FILENAME),
+        )
+    } else {
+        (
+            ActiveOAuthTokenKind::Legacy,
+            acp_dir.join(OAUTH_TOKEN_FILENAME),
+        )
+    };
+    let ok = fs::symlink_metadata(&path)
+        .map(|meta| {
+            !is_symlink_or_reparse(&path, &meta) && meta.file_type().is_file() && meta.len() > 0
+        })
+        .unwrap_or(false);
+    ok.then_some((kind, path))
+}
+
 /// deterministically on `cleanup()` or `Drop`.
 #[derive(Debug)]
 pub struct UsageTokenGuard {
+    account_home: PathBuf,
+    allow_unified: bool,
+    token_kind: ActiveOAuthTokenKind,
     src_token_path: PathBuf,
     src_snapshot: FileMetadataSnapshot,
     usage_home: PathBuf,
     usage_token_path: PathBuf,
+    usage_marker_path: Option<PathBuf>,
     staged_snapshot: FileMetadataSnapshot,
     cleaned: bool,
 }
 
 impl UsageTokenGuard {
-    /// Atomically stages `<account_home>/antigravity-acp/antigravity-oauth-token` into
-    /// `<account_home>/usage-home/.gemini/antigravity-cli/antigravity-oauth-token`.
+    /// Atomically stages the active opaque OAuth token (`antigravity-oauth-token` or
+    /// `antigravity-oauth-token-unified` + session marker) into
+    /// `<account_home>/usage-home/.gemini/antigravity-cli/` using the current process's
+    /// `AGY_UNIFIED_LOGIN` setting.
     pub fn stage(account_home: &Path) -> Result<Self, QuotaError> {
-        let src_token = account_token_path(account_home);
-        let src_meta = fs::symlink_metadata(&src_token)?;
-        if is_symlink_or_reparse(&src_token, &src_meta)
-            || !src_meta.file_type().is_file()
-            || src_meta.len() == 0
-        {
+        Self::stage_with_unified(account_home, allow_unified_login_from_env())
+    }
+
+    /// Variant of [`Self::stage`] accepting an explicit `allow_unified` flag (derived from
+    /// [`allow_unified_login`] on the daemon/caller environment).
+    pub fn stage_with_unified(
+        account_home: &Path,
+        allow_unified: bool,
+    ) -> Result<Self, QuotaError> {
+        let Some((token_kind, src_token)) = resolve_active_oauth_token(account_home, allow_unified)
+        else {
             return Err(QuotaError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "source OAuth token path is not a non-empty regular non-symlink file",
             )));
-        }
+        };
+        let src_meta = fs::symlink_metadata(&src_token)?;
         let src_snapshot = FileMetadataSnapshot::from_metadata(&src_meta);
 
         let usage_home = account_home.join("usage-home");
@@ -152,7 +234,17 @@ impl UsageTokenGuard {
         ensure_private_dir(&dot_gemini)?;
         ensure_private_dir(&antigravity_cli)?;
 
-        let usage_token_path = antigravity_cli.join(OAUTH_TOKEN_FILENAME);
+        let (token_filename, stale_filename) = match token_kind {
+            ActiveOAuthTokenKind::Legacy => (OAUTH_TOKEN_FILENAME, OAUTH_UNIFIED_TOKEN_FILENAME),
+            ActiveOAuthTokenKind::Unified => (OAUTH_UNIFIED_TOKEN_FILENAME, OAUTH_TOKEN_FILENAME),
+        };
+        let _ = remove_file_if_present(&antigravity_cli.join(stale_filename));
+        let marker_raw_path = antigravity_cli.join(OAUTH_UNIFIED_SESSION_MARKER_FILENAME);
+        if token_kind == ActiveOAuthTokenKind::Legacy {
+            let _ = remove_file_if_present(&marker_raw_path);
+        }
+
+        let usage_token_path = antigravity_cli.join(token_filename);
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let temp_path =
             antigravity_cli.join(format!("{USAGE_TEMP_PREFIX}{}-{seq}", std::process::id()));
@@ -172,10 +264,20 @@ impl UsageTokenGuard {
             return Err(QuotaError::Io(err));
         }
 
+        if token_kind == ActiveOAuthTokenKind::Unified
+            && let Err(err) =
+                fs::write(&marker_raw_path, b"").and_then(|()| enforce_file_0600(&marker_raw_path))
+        {
+            let _ = fs::remove_file(&usage_token_path);
+            let _ = fs::remove_file(&marker_raw_path);
+            return Err(QuotaError::Io(err));
+        }
+
         let staged_meta = match fs::symlink_metadata(&usage_token_path) {
             Ok(meta) => meta,
             Err(err) => {
                 let _ = fs::remove_file(&usage_token_path);
+                let _ = fs::remove_file(&marker_raw_path);
                 return Err(QuotaError::Io(err));
             }
         };
@@ -183,16 +285,20 @@ impl UsageTokenGuard {
 
         let clean_usage_home =
             normalize_path_best_effort(&usage_home).unwrap_or_else(|_| usage_home.clone());
-        let clean_token_path = clean_usage_home
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join(OAUTH_TOKEN_FILENAME);
+        let clean_cli_dir = clean_usage_home.join(".gemini").join("antigravity-cli");
+        let clean_token_path = clean_cli_dir.join(token_filename);
+        let clean_marker_path = (token_kind == ActiveOAuthTokenKind::Unified)
+            .then(|| clean_cli_dir.join(OAUTH_UNIFIED_SESSION_MARKER_FILENAME));
 
         Ok(Self {
+            account_home: account_home.to_path_buf(),
+            allow_unified,
+            token_kind,
             src_token_path: src_token,
             src_snapshot,
             usage_home: clean_usage_home,
             usage_token_path: clean_token_path,
+            usage_marker_path: clean_marker_path,
             staged_snapshot,
             cleaned: false,
         })
@@ -208,9 +314,15 @@ impl UsageTokenGuard {
         &self.usage_token_path
     }
 
+    /// Returns the flavor of the staged OAuth token (`Legacy` vs `Unified`).
+    pub fn token_kind(&self) -> ActiveOAuthTokenKind {
+        self.token_kind
+    }
+
     /// If `agy usage --json` modified the staged opaque token file inside `usage-home`, atomically
-    /// copies it back to `<account_home>/antigravity-acp/antigravity-oauth-token` with `0o600`
-    /// permissions, provided the source token file was NOT concurrently modified or deleted.
+    /// copies it back to `<account_home>/antigravity-acp/<active_token>` with `0o600`
+    /// permissions, provided the source token file (and active token mode) was NOT concurrently
+    /// modified or deleted.
     ///
     /// Returns `Ok(true)` when a refreshed token was synced back, or `Ok(false)` when no update
     /// was needed or sync-back was skipped to avoid clobbering concurrent changes.
@@ -275,6 +387,14 @@ impl UsageTokenGuard {
     }
 
     fn source_matches_snapshot(&self) -> bool {
+        let Some((current_kind, current_path)) =
+            resolve_active_oauth_token(&self.account_home, self.allow_unified)
+        else {
+            return false;
+        };
+        if current_kind != self.token_kind || current_path != self.src_token_path {
+            return false;
+        }
         let Ok(meta) = fs::symlink_metadata(&self.src_token_path) else {
             return false;
         };
@@ -284,12 +404,15 @@ impl UsageTokenGuard {
         FileMetadataSnapshot::from_metadata(&meta) == self.src_snapshot
     }
 
-    /// Explicitly removes the staged token file inside `usage-home`.
+    /// Explicitly removes the staged token file (and unified session marker, if any) inside `usage-home`.
     pub fn cleanup(&mut self) -> Result<(), QuotaError> {
         if self.cleaned {
             return Ok(());
         }
         remove_file_if_present(&self.usage_token_path)?;
+        if let Some(marker) = &self.usage_marker_path {
+            remove_file_if_present(marker)?;
+        }
         self.cleaned = true;
         Ok(())
     }
@@ -300,11 +423,22 @@ impl Drop for UsageTokenGuard {
         if self.cleaned {
             return;
         }
-        if let Err(err) = remove_file_if_present(&self.usage_token_path) {
+        let token_res = remove_file_if_present(&self.usage_token_path);
+        let marker_res = self
+            .usage_marker_path
+            .as_ref()
+            .map(|p| remove_file_if_present(p))
+            .transpose();
+        if let Err(err) = token_res {
             tracing::warn!(
                 path = %self.usage_token_path.display(),
                 error = %err,
                 "failed to remove staged usage-home token file on drop"
+            );
+        } else if let Err(err) = marker_res {
+            tracing::warn!(
+                error = %err,
+                "failed to remove staged usage-home unified marker file on drop"
             );
         } else {
             self.cleaned = true;
@@ -312,17 +446,23 @@ impl Drop for UsageTokenGuard {
     }
 }
 
-/// Removes any staged or leftover `.antigravity-oauth-token*` artifacts from
+/// Removes any staged or leftover OAuth token / unified-session artifacts from
 /// `<account_home>/usage-home/.gemini/antigravity-cli/` as well as any orphaned
 /// `.antigravity-oauth-token.sync-*` temp files from `<account_home>/antigravity-acp/`
-/// (never touching `<account_home>/antigravity-acp/antigravity-oauth-token`).
+/// (never touching `<account_home>/antigravity-acp/antigravity-oauth-token*`).
 pub fn purge_usage_home_tokens(account_home: &Path) -> Result<usize, QuotaError> {
     let cli_dir = usage_cli_dir(account_home);
     let mut removed = 0usize;
 
-    let token_path = cli_dir.join(OAUTH_TOKEN_FILENAME);
-    if remove_file_if_present(&token_path)? {
-        removed += 1;
+    for filename in [
+        OAUTH_TOKEN_FILENAME,
+        OAUTH_UNIFIED_TOKEN_FILENAME,
+        OAUTH_UNIFIED_SESSION_MARKER_FILENAME,
+    ] {
+        let path = cli_dir.join(filename);
+        if remove_file_if_present(&path)? {
+            removed += 1;
+        }
     }
 
     match fs::read_dir(&cli_dir) {
@@ -369,17 +509,16 @@ pub fn account_token_path(account_home: &Path) -> PathBuf {
         .join(OAUTH_TOKEN_FILENAME)
 }
 
-/// Returns `true` when `<account_home>/antigravity-acp/antigravity-oauth-token` exists as a
-/// non-empty, regular, non-symlink, non-reparse file.
+/// Returns `true` when `account_home` has an active non-empty regular non-symlink OAuth token
+/// (either unified or legacy per `AGY_UNIFIED_LOGIN` in `base_env`).
+pub fn has_active_oauth_token(account_home: &Path, base_env: &[(String, String)]) -> bool {
+    resolve_active_oauth_token(account_home, allow_unified_login(base_env)).is_some()
+}
+
+/// Returns `true` when `account_home` has an active non-empty, regular, non-symlink OAuth token
+/// file (using the current process's `AGY_UNIFIED_LOGIN` setting).
 pub fn has_regular_oauth_token(account_home: &Path) -> bool {
-    let token_path = account_token_path(account_home);
-    fs::symlink_metadata(&token_path)
-        .map(|meta| {
-            !is_symlink_or_reparse(&token_path, &meta)
-                && meta.file_type().is_file()
-                && meta.len() > 0
-        })
-        .unwrap_or(false)
+    resolve_active_oauth_token(account_home, allow_unified_login_from_env()).is_some()
 }
 
 fn usage_cli_dir(account_home: &Path) -> PathBuf {
@@ -414,7 +553,8 @@ pub async fn probe_account_usage(
         }
     }
 
-    if !has_regular_oauth_token(account_home) {
+    let allow_unified = allow_unified_login(base_env);
+    if resolve_active_oauth_token(account_home, allow_unified).is_none() {
         let _ = purge_usage_home_tokens(account_home);
         return Err(QuotaError::AuthRequired {
             account_id: account_id.clone(),
@@ -423,7 +563,7 @@ pub async fn probe_account_usage(
         });
     }
 
-    let mut token_guard = UsageTokenGuard::stage(account_home)?;
+    let mut token_guard = UsageTokenGuard::stage_with_unified(account_home, allow_unified)?;
     let isolated_temp = IsolatedTempDir::create(tmp_root)?;
     let spawn_env = build_spawn_env_for_platform(
         base_env.iter().cloned(),
@@ -625,13 +765,11 @@ pub fn parse_usage_cli_output(
 
     let mut snapshots = Vec::new();
     for group in &parsed.command.data.groups {
-        let group_name = group
+        let explicit_group_name = group
             .name
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Antigravity")
-            .to_owned();
+            .filter(|s| !s.is_empty());
 
         let Some(buckets) = group.buckets.as_deref() else {
             continue;
@@ -644,13 +782,16 @@ pub fn parse_usage_cli_output(
             if !fraction.is_finite() {
                 continue;
             }
+            let group_name = explicit_group_name
+                .map(str::to_owned)
+                .unwrap_or_else(|| infer_group_name_from_bucket_id(&bucket.id));
             let clamped = fraction.clamp(0.0, 1.0);
             let window = QuotaWindowKind::from_wire_str(bucket.window.as_deref().unwrap_or(""));
             let resets_at = parse_non_epoch_reset_time(bucket.reset_time.as_deref());
 
             snapshots.push(QuotaBucketSnapshot {
                 account_id: account_id.clone(),
-                group_name: group_name.clone(),
+                group_name,
                 bucket_id: bucket.id.clone(),
                 window,
                 remaining_fraction: clamped,
@@ -662,12 +803,45 @@ pub fn parse_usage_cli_output(
     }
 
     if snapshots.is_empty() {
+        let all_empty_buckets = !parsed.command.data.groups.is_empty()
+            && parsed
+                .command
+                .data
+                .groups
+                .iter()
+                .all(|g| g.buckets.as_deref().unwrap_or(&[]).is_empty());
+        let admin_managed = all_empty_buckets
+            && parsed.command.data.groups.iter().any(|g| {
+                g.description
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|desc| {
+                        desc.to_ascii_lowercase()
+                            .contains("contact your administrator for usage details")
+                    })
+            });
+        if admin_managed {
+            return Err(QuotaError::QuotaReportingUnsupported(
+                "Managed Antigravity account does not report CLI usage limits (contact your administrator for usage details).".to_owned(),
+            ));
+        }
         return Err(QuotaError::ProbeFailed(
             "Antigravity did not return usable quota information.".to_owned(),
         ));
     }
 
     Ok((snapshots, parsed))
+}
+
+fn infer_group_name_from_bucket_id(bucket_id: &str) -> String {
+    let lower = bucket_id.trim().to_ascii_lowercase();
+    if lower.starts_with("gemini-") {
+        QUOTA_GROUP_GEMINI.to_owned()
+    } else if lower.starts_with("3p-") {
+        QUOTA_GROUP_CLAUDE_GPT.to_owned()
+    } else {
+        "Antigravity".to_owned()
+    }
 }
 
 fn parse_non_epoch_reset_time(raw: Option<&str>) -> Option<DateTime<Utc>> {
@@ -891,6 +1065,7 @@ pub fn aggregate_pool_usage(
         .into_iter()
         .map(|(name, buckets)| UsageGroupOutput {
             name: Some(name),
+            description: None,
             buckets: Some(buckets),
         })
         .collect();
@@ -2607,5 +2782,100 @@ mod tests {
                 .get("AGY_CA_CERT")
                 .is_some_and(serde_json::Value::is_null)
         );
+    }
+
+    #[test]
+    fn unified_oauth_token_staging_selection_and_purge_match_agy_1_5_30() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let acct_home = tmp.path().join("acct-unified");
+        let acp_dir = acct_home.join(ANTIGRAVITY_APP_DATA_DIR);
+        fs::create_dir_all(&acp_dir).expect("mkdir acp");
+
+        // Legacy token present, unified marker present WITHOUT unified token -> must NOT fall back
+        // to legacy when unified login is enabled (`antigravityUsageLimits.ts`).
+        fs::write(acp_dir.join(OAUTH_TOKEN_FILENAME), "legacy-token").expect("legacy");
+        fs::write(acp_dir.join(OAUTH_UNIFIED_SESSION_MARKER_FILENAME), "").expect("marker");
+        assert!(resolve_active_oauth_token(&acct_home, true).is_none());
+        // With AGY_UNIFIED_LOGIN=0 (`allow_unified=false`), falls back to legacy token.
+        assert_eq!(
+            resolve_active_oauth_token(&acct_home, false).map(|(k, _)| k),
+            Some(ActiveOAuthTokenKind::Legacy)
+        );
+        assert!(!allow_unified_login(&[(
+            "AGY_UNIFIED_LOGIN".to_owned(),
+            "0".to_owned()
+        )]));
+        assert!(allow_unified_login(&[]));
+
+        // Add unified token -> selects Unified and stages both unified token and marker.
+        fs::write(acp_dir.join(OAUTH_UNIFIED_TOKEN_FILENAME), "unified-token").expect("unified");
+        let mut guard =
+            UsageTokenGuard::stage_with_unified(&acct_home, true).expect("stage unified");
+        assert_eq!(guard.token_kind(), ActiveOAuthTokenKind::Unified);
+        assert!(guard.token_path().is_file());
+        assert!(
+            guard
+                .usage_home()
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join(OAUTH_UNIFIED_SESSION_MARKER_FILENAME)
+                .is_file()
+        );
+        guard.cleanup().expect("cleanup unified");
+        assert!(!guard.token_path().exists());
+        assert!(
+            !guard
+                .usage_home()
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join(OAUTH_UNIFIED_SESSION_MARKER_FILENAME)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn parse_usage_cli_output_handles_managed_admin_description_and_bucket_id_inference() {
+        let acct = AccountId::from("acct-managed");
+        let now = Utc::now();
+
+        let managed_json = r#"{
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "response": "",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Managed",
+                        "description": "Contact your administrator for usage details.",
+                        "buckets": []
+                    }]
+                }
+            }
+        }"#;
+        let err = parse_usage_cli_output(&acct, managed_json, now)
+            .expect_err("managed account must return QuotaReportingUnsupported");
+        assert!(err.is_quota_reporting_unsupported());
+
+        let unnamed_group_json = r#"{
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "response": "",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "buckets": [
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.7, "reset_time": "2026-12-28T00:00:00Z"},
+                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.5, "reset_time": "2026-12-28T00:00:00Z"}
+                        ]
+                    }]
+                }
+            }
+        }"#;
+        let (buckets, _) = parse_usage_cli_output(&acct, unnamed_group_json, now)
+            .expect("bucket id prefix inference should succeed");
+        assert_eq!(buckets[0].group_name, QUOTA_GROUP_GEMINI);
+        assert_eq!(buckets[1].group_name, QUOTA_GROUP_CLAUDE_GPT);
     }
 }

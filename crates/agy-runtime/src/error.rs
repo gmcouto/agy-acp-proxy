@@ -93,7 +93,7 @@ pub enum RuntimeError {
         reason: String,
     },
 
-    /// Upstream `agy` reported an incompatible or broken version (`< 1.5.0`).
+    /// Upstream `agy` reported an incompatible or broken version (`< 1.5.1`).
     #[error("unsupported agy version '{version}' at '{}'", path.display())]
     IncompatibleVersion {
         /// Candidate executable path.

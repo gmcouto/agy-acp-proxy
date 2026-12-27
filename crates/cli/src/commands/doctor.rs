@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use agy_proxy_core::{
     AGY_ACP_PROXY_DATA_DIR_ENV, ANTIGRAVITY_APP_DATA_DIR, AccountRecord, DATA_DIR_SIDECAR_FILENAME,
     DaemonSettings, DoctorCheck, DoctorCheckStatus, DoctorReport, IpcClientRole, IpcRequest,
-    IpcResponse, LinkHealthStatus, OAUTH_TOKEN_FILENAME, ProxyScheme, SENTINEL_TOKEN_CONTENT,
-    SHARED_ANTIGRAVITY_SUBDIRS, USAGE_SYNC_TEMP_PREFIX, USAGE_TEMP_PREFIX, bin_dir,
-    normalize_path_best_effort, read_sidecar_data_dir, redact_proxy_url_for_display, tmp_root,
+    IpcResponse, LinkHealthStatus, OAUTH_TOKEN_FILENAME, OAUTH_UNIFIED_SESSION_MARKER_FILENAME,
+    OAUTH_UNIFIED_TOKEN_FILENAME, ProxyScheme, SENTINEL_TOKEN_CONTENT, SHARED_ANTIGRAVITY_SUBDIRS,
+    USAGE_SYNC_TEMP_PREFIX, USAGE_TEMP_PREFIX, bin_dir, normalize_path_best_effort,
+    read_sidecar_data_dir, redact_proxy_url_for_display, tmp_root,
     validate_and_normalize_proxy_url,
 };
 use agy_proxy_ipc::{RuntimePaths, is_daemon_lock_held};
@@ -254,7 +255,7 @@ pub fn run_offline_doctor_with(
                     bin.path.display()
                 ),
                 (Some(v), DoctorCheckStatus::Fail) => format!(
-                    "Resolved upstream agy '{}' (version {v}) is below minimum 1.5.0.",
+                    "Resolved upstream agy '{}' (version {v}) is below minimum 1.5.1.",
                     bin.path.display()
                 ),
                 (None, _) => format!(
@@ -1068,11 +1069,40 @@ fn check_drop_in_sentinel_offline(
     let has_auth = accounts
         .iter()
         .any(|a| a.enabled && a.auth_status.is_authenticated());
-    let token_path = t3_dir
-        .join(ANTIGRAVITY_APP_DATA_DIR)
-        .join(OAUTH_TOKEN_FILENAME);
+    let acp_dir = t3_dir.join(ANTIGRAVITY_APP_DATA_DIR);
+    let token_path = acp_dir.join(OAUTH_TOKEN_FILENAME);
+    let unified_marker = acp_dir.join(OAUTH_UNIFIED_SESSION_MARKER_FILENAME);
+    let unified_token = acp_dir.join(OAUTH_UNIFIED_TOKEN_FILENAME);
     let token_exists = fs::symlink_metadata(&token_path).is_ok();
+    let unified_marker_exists = fs::symlink_metadata(&unified_marker).is_ok();
+    let unified_token_exists = fs::symlink_metadata(&unified_token).is_ok();
     let is_sentinel = is_t3_sentinel_marker(&token_path);
+
+    if unified_marker_exists && !unified_token_exists {
+        return Some(DoctorCheck {
+            name: "drop_in_sentinel".to_owned(),
+            status: DoctorCheckStatus::Warn,
+            message: format!(
+                "T3 Drop-In profile '{}' has an orphan '{}' marker without '{}'; T3 Usage -> Limits will treat the profile as signed out until that stale marker is removed.",
+                t3_dir.display(),
+                OAUTH_UNIFIED_SESSION_MARKER_FILENAME,
+                OAUTH_UNIFIED_TOKEN_FILENAME,
+            ),
+            repaired: false,
+        });
+    }
+
+    if unified_marker_exists && unified_token_exists {
+        return Some(DoctorCheck {
+            name: "drop_in_sentinel".to_owned(),
+            status: DoctorCheckStatus::Pass,
+            message: format!(
+                "T3 Drop-In profile '{}' preserves pre-existing unified user OAuth token.",
+                t3_dir.display()
+            ),
+            repaired: false,
+        });
+    }
 
     if (has_auth && token_exists) || (!has_auth && !token_exists) {
         return Some(DoctorCheck {
@@ -1394,11 +1424,17 @@ fn purge_stale_usage_home_tokens(account_home: &Path) -> io::Result<()> {
         .join("usage-home")
         .join(".gemini")
         .join("antigravity-cli");
-    let token_path = cli_dir.join(OAUTH_TOKEN_FILENAME);
-    match fs::remove_file(&token_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+    for filename in [
+        OAUTH_TOKEN_FILENAME,
+        OAUTH_UNIFIED_TOKEN_FILENAME,
+        OAUTH_UNIFIED_SESSION_MARKER_FILENAME,
+    ] {
+        let path = cli_dir.join(filename);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
     }
     if let Ok(entries) = fs::read_dir(&cli_dir) {
         for entry in entries.flatten() {

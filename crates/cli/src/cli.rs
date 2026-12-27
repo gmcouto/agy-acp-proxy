@@ -18,6 +18,12 @@ pub struct Cli {
     #[arg(long = "data-dir", global = true, value_name = "PATH")]
     pub data_dir: Option<PathBuf>,
 
+    /// Drop-in compatibility flag accepted before `usage` or `acp` (`t3code/antigravityUsageLimits.ts`
+    /// invokes `agy --log-file <usageHome>/usage.log usage --json`). Non-global so trailing
+    /// `agy acp --log-file <path>` flags remain in [`AcpArgs::raw_args`].
+    #[arg(long = "log-file", hide = true, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Commands,
@@ -165,6 +171,10 @@ pub struct UsageArgs {
     /// Emit `agy usage --json` compatible JSON output to stdout.
     #[arg(long)]
     pub json: bool,
+
+    /// Drop-in compatibility flag accepted after `usage` if passed by external callers.
+    #[arg(long = "log-file", hide = true, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
 }
 
 /// Arguments accepted by `agy-acp-proxy accounts`.
@@ -739,8 +749,32 @@ mod tests {
             Cli::try_parse_from(["agy-acp-proxy", "usage", "--json"])
                 .expect("usage")
                 .command,
-            Commands::Usage(UsageArgs { json: true })
+            Commands::Usage(UsageArgs { json: true, .. })
         ));
+
+        // T3 Code Drop-In (`antigravityUsageLimits.ts`) invokes `agy --log-file <usageHome>/usage.log usage --json`.
+        let parsed_t3_usage = Cli::try_parse_from([
+            "agy",
+            "--log-file",
+            "/tmp/t3-agy-usage-abc/usage.log",
+            "usage",
+            "--json",
+        ])
+        .expect("t3 drop-in --log-file before usage --json");
+        assert_eq!(
+            parsed_t3_usage.log_file,
+            Some(PathBuf::from("/tmp/t3-agy-usage-abc/usage.log"))
+        );
+        assert!(matches!(
+            parsed_t3_usage.command,
+            Commands::Usage(UsageArgs { json: true, .. })
+        ));
+
+        // `agy acp --help` must trigger clap DisplayHelp (exit code 0), never hang stdin.
+        let acp_help_err = Cli::try_parse_from(["agy", "acp", "--help"])
+            .expect_err("acp --help should display help");
+        assert_eq!(acp_help_err.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert_eq!(acp_help_err.exit_code(), 0);
 
         for args in [
             vec!["agy-acp-proxy", "accounts", "list", "--json"],

@@ -2452,6 +2452,9 @@ pub struct StateUpdate {
     /// Optional error payload on `"idle"` failure transitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Value>,
+    /// Optional ACP v2 snapshot of active background work (`terminal`, `tool_call`, `subagent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Vec<Value>>,
     /// Reserved ACP `_meta` object.
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Map<String, Value>>,

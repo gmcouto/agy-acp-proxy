@@ -137,10 +137,10 @@ async fn dispatch_ipc_request(
 
         IpcRequest::GetRuntimeProxyConfig => {
             if client.client_role != IpcClientRole::AcpProxy {
-                return IpcResponse::Error {
-                    code: IpcErrorCode::Forbidden,
-                    message: "GetRuntimeProxyConfig is restricted to ACP proxy workers".to_owned(),
-                };
+                return IpcResponse::error(
+                    IpcErrorCode::Forbidden,
+                    "GetRuntimeProxyConfig is restricted to ACP proxy workers",
+                );
             }
             match state.storage.get_proxy_runtime_config().await {
                 Ok(cfg) => IpcResponse::RuntimeProxyConfig(cfg),
@@ -909,9 +909,11 @@ async fn handle_record_turn_outcome(
         }
         TurnOutcomeClassification::TransientEdge404
         | TurnOutcomeClassification::BrokenSessionSignature
+        | TurnOutcomeClassification::BrokenSessionMedia { .. }
         | TurnOutcomeClassification::ProviderError { .. } => {
             // Never record cooldowns or account auth errors for transient edge 404s,
-            // corrupted thinking signatures (`threadDisposition: broken`), or generic errors.
+            // corrupted thinking signatures or invalid media (`threadDisposition: broken`),
+            // or generic errors.
             return Ok(());
         }
     }

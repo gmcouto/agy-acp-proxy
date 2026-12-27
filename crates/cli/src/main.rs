@@ -98,7 +98,21 @@ fn main() -> ExitCode {
 async fn dispatch(cli: Cli) -> anyhow::Result<()> {
     let data_dir = cli.data_dir.as_deref();
     match cli.command {
-        Commands::Acp(args) => commands::acp::run(args, data_dir).await,
+        Commands::Acp(mut args) => {
+            if let Some(log_file) = cli.log_file
+                && !args
+                    .raw_args
+                    .iter()
+                    .any(|a| a == "--log-file" || a.to_string_lossy().starts_with("--log-file="))
+            {
+                let mut prefixed = Vec::with_capacity(args.raw_args.len() + 2);
+                prefixed.push(std::ffi::OsString::from("--log-file"));
+                prefixed.push(log_file.into_os_string());
+                prefixed.extend(args.raw_args);
+                args.raw_args = prefixed;
+            }
+            commands::acp::run(args, data_dir).await
+        }
         Commands::Daemon(args) => commands::daemon::run(args, data_dir).await,
         Commands::Ui(args) => commands::ui::run(args, data_dir).await,
         Commands::Usage(args) => commands::usage::run(args, data_dir).await,

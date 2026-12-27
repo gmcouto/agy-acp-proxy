@@ -2,12 +2,13 @@
 
 use agy_proxy_acp_protocol::{
     AUTH_REQUIRED, AcpCodecError, INTERNAL_ERROR, INVALID_PARAMS, IdRemapError, JsonRpcError,
-    METHOD_NOT_FOUND, RESOURCE_NOT_FOUND,
+    METHOD_NOT_FOUND, QUOTA_EXCEEDED, RESOURCE_NOT_FOUND,
 };
 use agy_proxy_core::{DomainValidationError, IpcErrorCode, PathResolutionError};
 use agy_proxy_ipc::IpcError;
 use agy_proxy_quota::QuotaError;
 use agy_proxy_runtime::RuntimeError;
+use chrono::{DateTime, SecondsFormat, Utc};
 use thiserror::Error;
 
 /// Errors raised by `agy-proxy-session` during CLI flag parsing, daemon IPC, `--login`,
@@ -49,6 +50,8 @@ pub enum ProxySessionError {
         code: IpcErrorCode,
         /// Human-readable error message.
         message: String,
+        /// Optional RFC 3339 reset timestamp (populated for [`IpcErrorCode::AllAccountsCooledDown`]).
+        reset_at: Option<DateTime<Utc>>,
     },
 
     /// OAuth URL or submission validation failed (never echoes secrets).
@@ -82,12 +85,25 @@ impl ProxySessionError {
     pub fn to_json_rpc_error(&self, web_ui_url: Option<&str>) -> JsonRpcError {
         match self {
             Self::UpstreamRpc(err) => err.clone(),
-            Self::DaemonRejected { code, message } => match code {
+            Self::DaemonRejected {
+                code,
+                message,
+                reset_at,
+            } => match code {
                 IpcErrorCode::AllAccountsUnauthenticated => auth_required_rpc_error(web_ui_url),
+                IpcErrorCode::AllAccountsCooledDown => match reset_at {
+                    Some(ts) => JsonRpcError::with_data(
+                        QUOTA_EXCEEDED,
+                        message.clone(),
+                        serde_json::json!({
+                            "resetsAt": ts.to_rfc3339_opts(SecondsFormat::Secs, true),
+                        }),
+                    ),
+                    None => JsonRpcError::new(QUOTA_EXCEEDED, message.clone()),
+                },
                 IpcErrorCode::NotFound => JsonRpcError::new(RESOURCE_NOT_FOUND, message.clone()),
                 IpcErrorCode::InvalidRequest => JsonRpcError::new(INVALID_PARAMS, message.clone()),
-                IpcErrorCode::AllAccountsCooledDown
-                | IpcErrorCode::NoEntitledAccount
+                IpcErrorCode::NoEntitledAccount
                 | IpcErrorCode::NoEligibleAccount
                 | IpcErrorCode::SessionLocked
                 | IpcErrorCode::Unauthorized
@@ -143,24 +159,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn daemon_rejected_only_maps_all_accounts_unauthenticated_to_auth_required() {
+    fn daemon_rejected_maps_auth_and_quota_exceeded_codes_accurately() {
         let auth_err = ProxySessionError::DaemonRejected {
             code: IpcErrorCode::AllAccountsUnauthenticated,
             message: "no authenticated accounts".to_owned(),
+            reset_at: None,
         }
         .to_json_rpc_error(Some("http://127.0.0.1:4242/#token=secret"));
         assert_eq!(auth_err.code, AUTH_REQUIRED);
         assert!(auth_err.message.contains("http://127.0.0.1:4242/"));
         assert!(!auth_err.message.contains("secret"));
 
+        let reset_ts = DateTime::parse_from_rfc3339("2026-12-27T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let quota_err = ProxySessionError::DaemonRejected {
+            code: IpcErrorCode::AllAccountsCooledDown,
+            message: "all eligible accounts are currently cooled down".to_owned(),
+            reset_at: Some(reset_ts),
+        }
+        .to_json_rpc_error(Some("http://127.0.0.1:4242"));
+        assert_eq!(quota_err.code, QUOTA_EXCEEDED);
+        assert_eq!(
+            quota_err
+                .data
+                .as_ref()
+                .and_then(|d| d.get("resetsAt"))
+                .and_then(|v| v.as_str()),
+            Some("2026-12-27T18:00:00Z")
+        );
+
         for (code, msg) in [
             (
                 IpcErrorCode::NoEntitledAccount,
                 "no eligible account supports model 'gemini-pro-orchestrator-neon'",
-            ),
-            (
-                IpcErrorCode::AllAccountsCooledDown,
-                "all eligible accounts are currently cooled down",
             ),
             (IpcErrorCode::NoEligibleAccount, "no eligible account"),
             (
@@ -171,6 +203,7 @@ mod tests {
             let rpc = ProxySessionError::DaemonRejected {
                 code,
                 message: msg.to_owned(),
+                reset_at: None,
             }
             .to_json_rpc_error(Some("http://127.0.0.1:4242"));
             assert_eq!(

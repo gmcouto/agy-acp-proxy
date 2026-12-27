@@ -3082,10 +3082,10 @@ async fn e2e_daemon_stop_legacy_daemon_without_drain_capability() {
                     IpcResponse::Ok
                 }
                 IpcRequest::Ping => IpcResponse::Ok,
-                other => IpcResponse::Error {
-                    code: IpcErrorCode::InvalidRequest,
-                    message: format!("legacy v0.3.0 daemon does not support {other:?}"),
-                },
+                other => IpcResponse::error(
+                    IpcErrorCode::InvalidRequest,
+                    format!("legacy v0.3.0 daemon does not support {other:?}"),
+                ),
             }
         }
     }

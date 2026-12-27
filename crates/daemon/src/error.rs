@@ -164,6 +164,7 @@ impl DaemonError {
     /// Maps this error into an [`IpcResponse::Error`] payload for local IPC clients.
     pub fn into_ipc_response(self) -> IpcResponse {
         let message = self.to_string();
+        let mut reset_at = None;
         let code = match self {
             Self::NotFound(_) => IpcErrorCode::NotFound,
             Self::InvalidInput(_) | Self::Json(_) => IpcErrorCode::InvalidRequest,
@@ -175,7 +176,10 @@ impl DaemonError {
                 RoutingError::NoAccountsConfigured | RoutingError::AllAccountsUnauthenticated => {
                     IpcErrorCode::AllAccountsUnauthenticated
                 }
-                RoutingError::AllAccountsCooledDown { .. } => IpcErrorCode::AllAccountsCooledDown,
+                RoutingError::AllAccountsCooledDown { earliest_reset_at } => {
+                    reset_at = earliest_reset_at;
+                    IpcErrorCode::AllAccountsCooledDown
+                }
                 RoutingError::NoEntitledAccount { .. } => IpcErrorCode::NoEntitledAccount,
                 RoutingError::Internal(_) => IpcErrorCode::Internal,
             },
@@ -201,42 +205,31 @@ impl DaemonError {
             | Self::Path(_)
             | Self::Internal(_) => IpcErrorCode::Internal,
         };
-        IpcResponse::Error { code, message }
+        IpcResponse::error_with_reset_at(code, message, reset_at)
     }
 }
 
 /// Converts a [`ControlError`] returned by control-plane methods into [`IpcResponse::Error`].
 pub fn control_error_to_ipc_response(err: ControlError) -> IpcResponse {
     match err {
-        ControlError::NotFound(message) => IpcResponse::Error {
-            code: IpcErrorCode::NotFound,
-            message,
-        },
-        ControlError::InvalidInput(message) => IpcResponse::Error {
-            code: IpcErrorCode::InvalidRequest,
-            message,
-        },
-        ControlError::Conflict(message) => IpcResponse::Error {
-            code: IpcErrorCode::Conflict,
-            message,
-        },
+        ControlError::NotFound(message) => IpcResponse::error(IpcErrorCode::NotFound, message),
+        ControlError::InvalidInput(message) => {
+            IpcResponse::error(IpcErrorCode::InvalidRequest, message)
+        }
+        ControlError::Conflict(message) => IpcResponse::error(IpcErrorCode::Conflict, message),
         ControlError::ActiveLeaseConflict {
             account_id,
             active_sessions,
-        } => IpcResponse::Error {
-            code: IpcErrorCode::Conflict,
-            message: format!(
-                "account '{account_id}' has {active_sessions} active session lease(s)"
-            ),
-        },
-        ControlError::PreconditionFailed(message) => IpcResponse::Error {
-            code: IpcErrorCode::InvalidRequest,
-            message,
-        },
-        ControlError::Timeout(message) | ControlError::Internal(message) => IpcResponse::Error {
-            code: IpcErrorCode::Internal,
-            message,
-        },
+        } => IpcResponse::error(
+            IpcErrorCode::Conflict,
+            format!("account '{account_id}' has {active_sessions} active session lease(s)"),
+        ),
+        ControlError::PreconditionFailed(message) => {
+            IpcResponse::error(IpcErrorCode::InvalidRequest, message)
+        }
+        ControlError::Timeout(message) | ControlError::Internal(message) => {
+            IpcResponse::error(IpcErrorCode::Internal, message)
+        }
     }
 }
 

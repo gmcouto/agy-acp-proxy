@@ -36,6 +36,13 @@ pub const ANTIGRAVITY_MIN_ACP_VERSION: &str = "1.5.1";
 /// Minimum upstream `agy` version supporting `agy usage --json`.
 pub const ANTIGRAVITY_USAGE_MIN_VERSION: &str = "1.5.22";
 
+/// Minimum upstream `agy` version supporting `_meta.antigravity.eagerMcpServers`.
+pub const ANTIGRAVITY_EAGER_MCP_MIN_VERSION: &str = "1.5.26";
+
+/// Minimum upstream `agy` version expanding leading `~` in user `skills.json` paths
+/// and defaulting to unified login tokens (`AGY_UNIFIED_LOGIN`).
+pub const ANTIGRAVITY_SKILLS_HOME_MIN_VERSION: &str = "1.5.30";
+
 /// Antigravity app-data folder name passed via `--app-data-dir`.
 pub const ANTIGRAVITY_APP_DATA_DIR: &str = "antigravity-acp";
 
@@ -45,6 +52,15 @@ pub const SENTINEL_TOKEN_CONTENT: &str = "proxy-pool-managed\n";
 
 /// OAuth token filename managed exclusively by unmodified `agy`.
 pub const OAUTH_TOKEN_FILENAME: &str = "antigravity-oauth-token";
+
+/// Unified OAuth token filename used by `agy >= 1.5.30` when `AGY_UNIFIED_LOGIN` is active.
+pub const OAUTH_UNIFIED_TOKEN_FILENAME: &str = "antigravity-oauth-token-unified";
+
+/// Session marker filename indicating an `agy >= 1.5.30` profile uses the unified OAuth token.
+pub const OAUTH_UNIFIED_SESSION_MARKER_FILENAME: &str = "antigravity-oauth-token-unified-session";
+
+/// Environment variable controlling `agy >= 1.5.30` unified login token mode (enabled by default when unset).
+pub const AGY_UNIFIED_LOGIN_ENV: &str = "AGY_UNIFIED_LOGIN";
 
 /// Temporary file prefix used when staging opaque OAuth tokens into `usage-home`.
 pub const USAGE_TEMP_PREFIX: &str = ".antigravity-oauth-token.tmp-";

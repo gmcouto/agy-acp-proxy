@@ -5,7 +5,8 @@
 //! - Rejects any non-blank complete line containing malformed JSON or invalid JSON-RPC 2.0 frames.
 //! - Tolerates an incomplete/truncated trailing line (including truncated UTF-8) ONLY at clean EOF
 //!   so an upstream crash exit status can be surfaced cleanly.
-//! - Enforces a bounded 16 MiB maximum line size (`MAX_LINE_BYTES`).
+//! - Enforces a bounded 64 MiB maximum line size (`MAX_LINE_BYTES`) to accommodate T3 Code's
+//!   30 MiB decoded (~40 MiB base64) inline media prompt budget plus surrounding JSON overhead.
 //! - Never writes diagnostics or errors to `stdout`.
 
 use std::fmt;
@@ -24,8 +25,11 @@ use tokio_util::codec::{Decoder, Encoder};
 /// JSON-RPC protocol version string required on all frames.
 pub const JSONRPC_VERSION: &str = "2.0";
 
-/// Maximum permitted NDJSON line length in bytes (`16 MiB`).
-pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum permitted NDJSON line length in bytes (`64 MiB`).
+///
+/// T3 Code allows up to `30 MiB` of decoded inline images and `10 MiB` WAV audio (`~40 MiB` base64)
+/// in a single `session/prompt` frame (`AntigravityAcpSupport.ts`).
+pub const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// JSON-RPC 2.0 error code: Invalid JSON was received by the server.
 pub const PARSE_ERROR: i32 = -32700;
@@ -43,6 +47,10 @@ pub const REQUEST_CANCELLED: i32 = -32800;
 pub const AUTH_REQUIRED: i32 = -32000;
 /// ACP JSON-RPC error code: Referenced session or resource was not found.
 pub const RESOURCE_NOT_FOUND: i32 = -32002;
+/// ACP JSON-RPC error code (v1.36.0): Account or pool quota has been exceeded.
+///
+/// May carry `data: { "resetsAt": "<RFC3339>" }` (`packages/provider-acp-registry/src/server/adapter.ts`).
+pub const QUOTA_EXCEEDED: i32 = -32003;
 
 /// Typed errors produced by the strict ACP NDJSON codec.
 #[derive(Debug, Error)]
@@ -1009,7 +1017,8 @@ mod tests {
         assert_eq!(REQUEST_CANCELLED, -32800);
         assert_eq!(AUTH_REQUIRED, -32000);
         assert_eq!(RESOURCE_NOT_FOUND, -32002);
-        assert_eq!(MAX_LINE_BYTES, 16 * 1024 * 1024);
+        assert_eq!(QUOTA_EXCEEDED, -32003);
+        assert_eq!(MAX_LINE_BYTES, 64 * 1024 * 1024);
     }
 
     #[test]

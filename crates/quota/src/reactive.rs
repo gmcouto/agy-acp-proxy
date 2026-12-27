@@ -37,7 +37,7 @@ static API_ERROR_PREFIX_RE: LazyLock<Option<Regex>> =
 static API_ERROR_STATUS_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^([A-Z_]+|\d{3}[^,\n]*)").ok());
 static STATUS_ERROR_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)").ok());
+    LazyLock::new(|| Regex::new(r"([A-Z_]+|\d{3}) \(code (\d{3})\): (\P{Cc}+)").ok());
 static ERROR_JSON_START_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"\{\s*"error"\s*:"#).ok());
 static QUOTA_EXHAUSTED_RE: LazyLock<Option<Regex>> =
@@ -45,6 +45,26 @@ static QUOTA_EXHAUSTED_RE: LazyLock<Option<Regex>> =
 static INVALID_THINKING_SIGNATURE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
         r"\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)",
+    )
+    .ok()
+});
+static INLINE_MEDIA_BUDGET_EXCEEDED_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\bmediaresolve: request inline media budget exceeded\b").ok());
+static INVALID_MEDIA_MESSAGE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"^Unable to process input: the file or media data is empty, corrupted, or malformed\.",
+    )
+    .ok()
+});
+static INVALID_MEDIA_GO_DETAILS_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\breason:INVALID_MEDIA\b").ok());
+static STREAM_IDLE_TIMEOUT_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)\brequest failed: stream idle timeout\b").ok());
+static NETWORK_ISSUE_BANNER_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)encountered a network issue connecting to the server").ok());
+static TRANSPORT_ERROR_LINE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\bunexpected EOF\b|\bEOF\b|\bconnection reset by peer\b|\bbroken pipe\b|\bnetwork is unreachable\b|\bno such host\b|\bTLS handshake timeout\b|\bi/o timeout\b|\bcontext deadline exceeded\b|\bconnection refused\b|\buse of closed network connection\b)",
     )
     .ok()
 });
@@ -397,17 +417,54 @@ pub fn classify_step_and_stop_reason(
         return TurnOutcomeClassification::BrokenSessionSignature;
     }
 
+    // Precedence 2b: INLINE_MEDIA_BUDGET_EXCEEDED (never cool down or fail over; broken thread)
+    if INLINE_MEDIA_BUDGET_EXCEEDED_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(text))
+    {
+        return TurnOutcomeClassification::BrokenSessionMedia {
+            message:
+                "Antigravity rejected the turn because inline media exceeded the request budget."
+                    .to_owned(),
+        };
+    }
+
     // Precedence 3: balanced-JSON 403 PERMISSION_DENIED VALIDATION_REQUIRED
     if let Some(validation_url) = verification_error_info(text) {
         return TurnOutcomeClassification::ValidationRequired { validation_url };
     }
 
     let Some((http_status, message, status_name)) = api_error else {
+        if STREAM_IDLE_TIMEOUT_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(text))
+            || NETWORK_ISSUE_BANNER_RE
+                .as_ref()
+                .is_some_and(|re| re.is_match(text))
+            || TRANSPORT_ERROR_LINE_RE
+                .as_ref()
+                .is_some_and(|re| re.is_match(text))
+        {
+            return TurnOutcomeClassification::ProviderError {
+                message: "Antigravity lost the network stream before the turn finished.".to_owned(),
+                retryable: true,
+            };
+        }
         return TurnOutcomeClassification::ProviderError {
             message: "Antigravity stopped this turn because of an error.".to_owned(),
             retryable: false,
         };
     };
+
+    // Precedence 3b: 400 INVALID_ARGUMENT INVALID_MEDIA (never cool down or fail over; broken thread)
+    if http_status == 400
+        && status_name == "INVALID_ARGUMENT"
+        && is_invalid_media_error(text, &message)
+    {
+        return TurnOutcomeClassification::BrokenSessionMedia {
+            message: message.trim().to_owned(),
+        };
+    }
 
     // Precedence 4: 429 or RESOURCE_EXHAUSTED
     if http_status == 429 || status_name == "RESOURCE_EXHAUSTED" {
@@ -453,6 +510,12 @@ const PROXY_OR_TRANSPORT_MARKERS: &[&str] = &[
     "x509:",
     "failed to verify certificate",
     "no such host",
+    "broken pipe",
+    "context deadline exceeded",
+    "use of closed network connection",
+    "stream idle timeout",
+    "stream reading error",
+    "network issue connecting to the server",
 ];
 
 /// Returns `true` when `message` indicates a proxy or network-transport error rather than an
@@ -472,25 +535,79 @@ pub fn is_proxy_or_transport_error(message: &str) -> bool {
     PROXY_407_RE.as_ref().is_some_and(|re| re.is_match(message))
 }
 
-/// Classifies upstream JSON-RPC error `(code, message)` responses for sign-in / subscription errors
-/// (`-32000`, `-32603` starting with `"No browser is available here"`, or containing
-/// `"SUBSCRIPTION_REQUIRED"`), excluding proxy and network-transport failures detected by
-/// [`is_proxy_or_transport_error`].
-pub fn classify_rpc_auth_error(code: i64, message: &str) -> Option<TurnOutcomeClassification> {
-    if message.contains("SUBSCRIPTION_REQUIRED") {
+/// Extracts optional human-readable detail text from a JSON-RPC `error.data` payload (`string` or
+/// `{ "details": "<string>" }`, matching `t3code/packages/provider-acp-registry/src/server/auth.ts`).
+pub fn extract_rpc_error_data_detail(data: Option<&serde_json::Value>) -> Option<&str> {
+    let val = data?;
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then_some(trimmed);
+    }
+    val.get("details")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Extracts an RFC 3339 `resetsAt` timestamp from a JSON-RPC `-32003` (`QUOTA_EXCEEDED`) `error.data`
+/// payload (`t3code/packages/provider-acp-registry/src/server/adapter.ts`).
+pub fn extract_rpc_quota_reset_at(data: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
+    let raw = data?
+        .get("resetsAt")
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Classifies upstream JSON-RPC error `(code, message, data)` responses for ACP v1.36.0 quota
+/// exhaustion (`-32003` with optional `data.resetsAt`) and sign-in / subscription errors (`-32000`,
+/// `-32603` `"No browser is available here"`, or `"SUBSCRIPTION_REQUIRED"` in either `message` or
+/// `data`/`data.details`), excluding proxy and network-transport failures.
+pub fn classify_rpc_error(
+    code: i64,
+    message: &str,
+    data: Option<&serde_json::Value>,
+) -> Option<TurnOutcomeClassification> {
+    if code == i64::from(agy_proxy_acp_protocol::QUOTA_EXCEEDED) {
+        let reset_at = extract_rpc_quota_reset_at(data).or_else(|| reset_at_from(message, None));
+        return Some(TurnOutcomeClassification::QuotaExhausted {
+            group_hint: None,
+            reset_at,
+        });
+    }
+
+    let detail = extract_rpc_error_data_detail(data);
+    if message.contains("SUBSCRIPTION_REQUIRED")
+        || detail.is_some_and(|d| d.contains("SUBSCRIPTION_REQUIRED"))
+    {
         return Some(TurnOutcomeClassification::AccountAuthFailed {
             subscription_required: true,
         });
     }
-    if is_proxy_or_transport_error(message) {
+    if is_proxy_or_transport_error(message) || detail.is_some_and(is_proxy_or_transport_error) {
         return None;
     }
-    if code == -32000 || (code == -32603 && message.starts_with("No browser is available here")) {
+    if code == -32000
+        || (code == -32603
+            && (message.starts_with("No browser is available here")
+                || detail.is_some_and(|d| d.starts_with("No browser is available here"))))
+    {
         return Some(TurnOutcomeClassification::AccountAuthFailed {
             subscription_required: false,
         });
     }
     None
+}
+
+/// Classifies upstream JSON-RPC error `(code, message)` responses without `error.data`.
+/// Prefer [`classify_rpc_error`] whenever `error.data` is available.
+pub fn classify_rpc_auth_error(code: i64, message: &str) -> Option<TurnOutcomeClassification> {
+    classify_rpc_error(code, message, None)
 }
 
 #[derive(Debug)]
@@ -664,18 +781,56 @@ fn extract_api_error(text: &str) -> Option<(u16, String, String)> {
     None
 }
 
+fn is_invalid_media_error(text: &str, message: &str) -> bool {
+    if INVALID_MEDIA_MESSAGE_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(message.trim()))
+        || INVALID_MEDIA_GO_DETAILS_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(text))
+    {
+        return true;
+    }
+    let Some(re) = ERROR_JSON_START_RE.as_ref() else {
+        return false;
+    };
+    for found in re.find_iter(text) {
+        let Some(json_slice) = balanced_json_object(text, found.start()) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<ErrorJsonEnvelope>(json_slice) else {
+            continue;
+        };
+        if parsed.error.details.iter().any(|detail| {
+            detail.get("reason").and_then(serde_json::Value::as_str) == Some("INVALID_MEDIA")
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_status_error(text: &str) -> Option<(u16, String, String)> {
     let re = STATUS_ERROR_RE.as_ref()?;
     for cap in re.captures_iter(text) {
         let whole = cap.get(0)?;
-        let prev_char = text[..whole.start()].chars().next_back();
-        if prev_char.is_some_and(|c| c.is_ascii_uppercase() || c == '_') {
-            continue;
+        let status_name = cap.get(1)?.as_str();
+        // Only reject preceding uppercase/underscore when status_name is symbolic (`[A-Z_]+`);
+        // a numeric status like `429 (code 429)` in protobuf blobs may be preceded by an ASCII
+        // uppercase length byte (`AntigravityTurnOutcome.ts`).
+        if status_name
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
+        {
+            let prev_char = text[..whole.start()].chars().next_back();
+            if prev_char.is_some_and(|c| c.is_ascii_uppercase() || c == '_') {
+                continue;
+            }
         }
-        let status_name = cap.get(1)?.as_str().to_owned();
         let http_status: u16 = cap.get(2)?.as_str().parse().ok()?;
         let message = cap.get(3)?.as_str().to_owned();
-        return Some((http_status, message, status_name));
+        return Some((http_status, message, status_name.to_owned()));
     }
     None
 }
@@ -1636,6 +1791,128 @@ mod tests {
         );
         assert_eq!(
             classify_rpc_auth_error(-32603, "SUBSCRIPTION_REQUIRED: plan expired"),
+            Some(TurnOutcomeClassification::AccountAuthFailed {
+                subscription_required: true,
+            })
+        );
+    }
+
+    #[test]
+    fn numeric_status_errors_media_errors_transport_lines_and_acp_32003_classify_accurately() {
+        // 1. Numeric HTTP status error, including preceded by an ASCII uppercase protobuf length byte.
+        let num_429 = classify_step_and_stop_reason(
+            Some("end_turn"),
+            Some("A429 (code 429): Too Many Requests; Resets in 10m"),
+            false,
+            Some(
+                DateTime::parse_from_rfc3339("2026-12-27T12:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+        );
+        assert!(matches!(
+            num_429,
+            TurnOutcomeClassification::QuotaExhausted {
+                reset_at: Some(_),
+                ..
+            }
+        ));
+
+        let num_404 = classify_step_and_stop_reason(
+            Some("end_turn"),
+            Some("B404 (code 404): Model not found"),
+            false,
+            None,
+        );
+        assert_eq!(num_404, TurnOutcomeClassification::UnentitledModel404);
+
+        // 2. INLINE_MEDIA_BUDGET_EXCEEDED and 400 INVALID_ARGUMENT INVALID_MEDIA -> BrokenSessionMedia.
+        let media_budget = classify_step_and_stop_reason(
+            Some("end_turn"),
+            Some("mediaresolve: request inline media budget exceeded (32 MiB > 30 MiB)"),
+            false,
+            None,
+        );
+        assert!(matches!(
+            media_budget,
+            TurnOutcomeClassification::BrokenSessionMedia { .. }
+        ));
+
+        let invalid_media_go = classify_step_and_stop_reason(
+            Some("end_turn"),
+            Some("INVALID_ARGUMENT (code 400): bad attachment reason:INVALID_MEDIA"),
+            false,
+            None,
+        );
+        assert!(matches!(
+            invalid_media_go,
+            TurnOutcomeClassification::BrokenSessionMedia { .. }
+        ));
+
+        let invalid_media_json = classify_step_and_stop_reason(
+            Some("end_turn"),
+            Some(
+                r#"INVALID_ARGUMENT (code 400): bad payload {"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"INVALID_MEDIA"}]}}"#,
+            ),
+            false,
+            None,
+        );
+        assert!(matches!(
+            invalid_media_json,
+            TurnOutcomeClassification::BrokenSessionMedia { .. }
+        ));
+
+        // 3. Stream idle timeout / transport lines -> retryable ProviderError.
+        let idle_timeout = classify_step_and_stop_reason(
+            Some("end_turn"),
+            Some("request failed: stream idle timeout"),
+            true,
+            None,
+        );
+        assert!(matches!(
+            idle_timeout,
+            TurnOutcomeClassification::ProviderError {
+                retryable: true,
+                ..
+            }
+        ));
+
+        // 4. Expanded transport markers protect -32000 from false Unauthenticated.
+        assert!(is_proxy_or_transport_error("write tcp: broken pipe"));
+        assert!(is_proxy_or_transport_error("context deadline exceeded"));
+        assert!(is_proxy_or_transport_error(
+            "use of closed network connection"
+        ));
+        assert_eq!(
+            classify_rpc_error(-32000, "stream idle timeout", None),
+            None
+        );
+
+        // 5. ACP v1.36.0 -32003 QUOTA_EXCEEDED with data.resetsAt & data.details auth inspection.
+        let quota_rpc = classify_rpc_error(
+            -32003,
+            "Quota exceeded",
+            Some(&serde_json::json!({ "resetsAt": "2026-12-27T18:30:00Z" })),
+        );
+        assert_eq!(
+            quota_rpc,
+            Some(TurnOutcomeClassification::QuotaExhausted {
+                group_hint: None,
+                reset_at: Some(
+                    DateTime::parse_from_rfc3339("2026-12-27T18:30:00Z")
+                        .unwrap()
+                        .with_timezone(&Utc)
+                ),
+            })
+        );
+
+        let data_sub = classify_rpc_error(
+            -32603,
+            "Internal error",
+            Some(&serde_json::json!({ "details": "SUBSCRIPTION_REQUIRED" })),
+        );
+        assert_eq!(
+            data_sub,
             Some(TurnOutcomeClassification::AccountAuthFailed {
                 subscription_required: true,
             })

@@ -132,9 +132,8 @@ pub fn can_query_usage_pool(
 
 fn path_contains_usage_home(path: &Path) -> bool {
     path.components().any(|comp| {
-        comp.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case("usage-home")
+        let lower = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        lower == "usage-home" || lower.starts_with("t3-agy-usage-")
     })
 }
 
@@ -360,6 +359,17 @@ mod tests {
             None,
             Some(bare_argv0),
             Some(&fallback_exe),
+        ));
+
+        // Phantom-daemon guard also blocks T3's new ephemeral `t3-agy-usage-*` temp home dirs.
+        assert!(path_contains_usage_home(Path::new(
+            "/tmp/t3-agy-usage-abc123/.local/share/agy-acp-proxy"
+        )));
+        assert!(!can_query_usage_pool(
+            Path::new("/tmp/t3-agy-usage-abc123/.local/share/agy-acp-proxy"),
+            false,
+            true,
+            false
         ));
     }
 }

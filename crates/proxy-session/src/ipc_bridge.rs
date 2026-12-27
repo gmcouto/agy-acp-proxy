@@ -340,9 +340,15 @@ impl DaemonBridge {
             Err(err) => return Err(ProxySessionError::Ipc(err)),
         };
         match resp {
-            IpcResponse::Error { code, message } => {
-                Err(ProxySessionError::DaemonRejected { code, message })
-            }
+            IpcResponse::Error {
+                code,
+                message,
+                reset_at,
+            } => Err(ProxySessionError::DaemonRejected {
+                code,
+                message,
+                reset_at,
+            }),
             other => Ok(other),
         }
     }

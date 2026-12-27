@@ -18,7 +18,7 @@ pub use discovery::{
     check_current_env_not_recursive, check_not_recursive_env, classify_agy_version,
     is_antigravity_cli_name, parse_agy_version, probe_candidate_version_sync,
     probe_candidate_version_sync_with_timeout, resolve_agy_binary, resolve_agy_binary_with_prober,
-    validate_local_executable,
+    validate_local_executable, vendor_cli_install_dirs, with_vendor_cli_install_path,
 };
 pub use env::{
     DEFAULT_SSH_CONNECTION, EnvMode, LINUX_CA_BUNDLE_CANDIDATES, build_spawn_env,
@@ -28,9 +28,11 @@ pub use env::{
 pub use error::{RetryPolicy, RuntimeError};
 pub use home::{
     DEFAULT_MCP_READY_TIMEOUT, McpSyncReport, SentinelSyncOutcome, default_user_gemini_dir,
-    ensure_canonical_shared_root, inspect_account_home, provision_account_home,
-    safe_delete_account_home, safe_delete_account_home_with_policy, sync_t3_sentinel,
-    sync_windows_rule_copies, wait_for_account_mcp_ready_and_mirror,
+    ensure_canonical_shared_root, inspect_account_home, is_disk_full_exit, mirror_builtin_skills,
+    parse_language_server_http_port_from_log, provision_account_home,
+    read_antigravity_profile_mcp_names, safe_delete_account_home,
+    safe_delete_account_home_with_policy, sync_t3_sentinel, sync_windows_rule_copies,
+    wait_for_account_mcp_ready_and_mirror, wait_for_account_mcp_ready_with_log,
 };
 pub use login::{
     ANTIGRAVITY_AUTH_STDOUT_PREFIX, DEFAULT_LOGIN_COMPLETE_TIMEOUT, DEFAULT_LOGIN_URL_TIMEOUT,

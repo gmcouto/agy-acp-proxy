@@ -90,7 +90,7 @@ pub async fn start_login(
         && caps.is_broken
     {
         return Err(DaemonError::PreconditionFailed(format!(
-            "upstream agy version {} is below minimum supported 1.5.0",
+            "upstream agy version {} is below minimum supported 1.5.1",
             caps.version
         )));
     }
@@ -289,7 +289,7 @@ pub async fn refresh_auth(
         && caps.is_broken
     {
         return Err(DaemonError::PreconditionFailed(format!(
-            "upstream agy version {} is below minimum supported 1.5.0",
+            "upstream agy version {} is below minimum supported 1.5.1",
             caps.version
         )));
     }

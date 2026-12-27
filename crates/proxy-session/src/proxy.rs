@@ -20,10 +20,9 @@ use agy_proxy_core::{
     TurnOutcomeClassification, normalize_path_best_effort,
 };
 use agy_proxy_ipc::{IpcClient, IpcClientConfig, IpcError, read_daemon_info};
-use agy_proxy_quota::classify_rpc_auth_error;
+use agy_proxy_quota::classify_rpc_error;
 use agy_proxy_runtime::{
-    DEFAULT_MCP_READY_TIMEOUT, check_current_env_not_recursive,
-    wait_for_account_mcp_ready_and_mirror,
+    DEFAULT_MCP_READY_TIMEOUT, check_current_env_not_recursive, wait_for_account_mcp_ready_with_log,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -42,7 +41,7 @@ use crate::session::{
 };
 
 const IDLE_TICK_INTERVAL: Duration = Duration::from_secs(5);
-const SETUP_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const SETUP_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DEFERRED_REQUESTS: usize = 64;
 const DRAIN_TEARDOWN_RESERVE_MS: u64 = 1_500;
@@ -1782,7 +1781,7 @@ async fn handle_session_new(
                 Err(err) => {
                     let auth_cls = match &err {
                         ProxySessionError::UpstreamRpc(rpc) => {
-                            classify_rpc_auth_error(i64::from(rpc.code), &rpc.message)
+                            classify_rpc_error(i64::from(rpc.code), &rpc.message, rpc.data.as_ref())
                         }
                         _ => None,
                     };
@@ -1859,13 +1858,14 @@ async fn handle_session_new(
                 .await?;
             guard.track_upstream_pid(&native_id);
 
-            let spawned_at = live_up
+            let (spawned_at, effective_log_file) = live_up
                 .as_ref()
-                .map(|u| u.spawned_at)
-                .unwrap_or_else(std::time::SystemTime::now);
-            let _ = wait_for_account_mcp_ready_and_mirror(
+                .map(|u| (u.spawned_at, u.effective_log_file.clone()))
+                .unwrap_or_else(|| (std::time::SystemTime::now(), None));
+            let _ = wait_for_account_mcp_ready_with_log(
                 &account.gemini_home,
                 settings.t3_profile_dir.as_deref(),
+                effective_log_file.as_deref(),
                 spawned_at,
                 DEFAULT_MCP_READY_TIMEOUT,
             )
@@ -1898,6 +1898,7 @@ async fn handle_session_new(
                 extra: req.extra,
                 selected_model: None,
                 routing_model: None,
+                model_explicitly_set: false,
                 selected_thought_level: None,
                 selected_mode: None,
                 selected_options: Map::new(),
@@ -1913,6 +1914,7 @@ async fn handle_session_new(
                         metadata.selected_model.as_deref() != Some(&resolved.display_model);
                     metadata.selected_model = Some(resolved.display_model);
                     metadata.routing_model = resolved.routing_model;
+                    metadata.model_explicitly_set = true;
                     if let Some(tl) = resolved.inferred_thought_level {
                         metadata.selected_thought_level = Some(tl);
                     } else if model_changed {
@@ -1974,6 +1976,7 @@ async fn handle_session_new(
             return Err(ProxySessionError::DaemonRejected {
                 code: IpcErrorCode::AllAccountsUnauthenticated,
                 message: "All accounts are unauthenticated".to_owned(),
+                reset_at: None,
             });
         }
 
@@ -2237,7 +2240,7 @@ async fn bootstrap_session_load_or_resume(
                 let res_val = match live_up
                     .as_mut()
                     .ok_or_else(|| ProxySessionError::Protocol("upstream missing".to_owned()))?
-                    .send_internal_rpc(
+                    .send_internal_rpc_with_inactivity_timeout(
                         method,
                         Some(raw_params.clone()),
                         SETUP_RPC_TIMEOUT,
@@ -2249,9 +2252,11 @@ async fn bootstrap_session_load_or_resume(
                     Ok(val) => val,
                     Err(err) => {
                         let auth_cls = match &err {
-                            ProxySessionError::UpstreamRpc(rpc) => {
-                                classify_rpc_auth_error(i64::from(rpc.code), &rpc.message)
-                            }
+                            ProxySessionError::UpstreamRpc(rpc) => classify_rpc_error(
+                                i64::from(rpc.code),
+                                &rpc.message,
+                                rpc.data.as_ref(),
+                            ),
                             _ => None,
                         };
                         if let Some(up_done) = live_up.take() {
@@ -2291,9 +2296,12 @@ async fn bootstrap_session_load_or_resume(
                     }
                 };
 
-                let _ = wait_for_account_mcp_ready_and_mirror(
+                let effective_log_file =
+                    live_up.as_ref().and_then(|u| u.effective_log_file.clone());
+                let _ = wait_for_account_mcp_ready_with_log(
                     &account.gemini_home,
                     settings.t3_profile_dir.as_deref(),
+                    effective_log_file.as_deref(),
                     spawned_at,
                     DEFAULT_MCP_READY_TIMEOUT,
                 )
@@ -2332,6 +2340,7 @@ async fn bootstrap_session_load_or_resume(
                         extra: extra_map,
                         selected_model: None,
                         routing_model: None,
+                        model_explicitly_set: false,
                         selected_thought_level: None,
                         selected_mode: None,
                         selected_options: Map::new(),
@@ -2379,6 +2388,7 @@ async fn bootstrap_session_load_or_resume(
                 return Err(ProxySessionError::DaemonRejected {
                     code: IpcErrorCode::AllAccountsUnauthenticated,
                     message: "All accounts are unauthenticated".to_owned(),
+                    reset_at: None,
                 });
             }
 
@@ -2525,7 +2535,7 @@ async fn handle_session_list(
                 Err(err) => {
                     let auth_cls = match &err {
                         ProxySessionError::UpstreamRpc(rpc) => {
-                            classify_rpc_auth_error(i64::from(rpc.code), &rpc.message)
+                            classify_rpc_error(i64::from(rpc.code), &rpc.message, rpc.data.as_ref())
                         }
                         _ => None,
                     };
@@ -2561,6 +2571,7 @@ async fn handle_session_list(
             return Err(ProxySessionError::DaemonRejected {
                 code: IpcErrorCode::AllAccountsUnauthenticated,
                 message: "All accounts are unauthenticated".to_owned(),
+                reset_at: None,
             });
         }
 
@@ -3077,7 +3088,7 @@ async fn remove_shared_session_artifacts_blocking(
 
         let conv_dir = shared_root.join("conversations");
         if ensure_real_dir_if_exists(&conv_dir)? {
-            for suffix in [".db", ".db-wal", ".db-shm", ".db-journal"] {
+            for suffix in [".db", ".db-wal", ".db-shm", ".db-journal", ".meta"] {
                 let candidate = conv_dir.join(format!("{session_id}{suffix}"));
                 remove_real_file_if_exists(&candidate)?;
             }
@@ -3133,6 +3144,7 @@ fn unknown_session_error(session_id: &str) -> ProxySessionError {
     ProxySessionError::DaemonRejected {
         code: IpcErrorCode::NotFound,
         message: format!("Unknown session '{session_id}'"),
+        reset_at: None,
     }
 }
 

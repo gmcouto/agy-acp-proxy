@@ -655,5 +655,32 @@ pub enum IpcResponse {
         code: IpcErrorCode,
         /// Human-readable error message.
         message: String,
+        /// Optional RFC3339 reset timestamp (populated for [`IpcErrorCode::AllAccountsCooledDown`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reset_at: Option<DateTime<Utc>>,
     },
+}
+
+impl IpcResponse {
+    /// Constructs an [`IpcResponse::Error`] without a reset timestamp.
+    pub fn error(code: IpcErrorCode, message: impl Into<String>) -> Self {
+        Self::Error {
+            code,
+            message: message.into(),
+            reset_at: None,
+        }
+    }
+
+    /// Constructs an [`IpcResponse::Error`] with an optional reset timestamp.
+    pub fn error_with_reset_at(
+        code: IpcErrorCode,
+        message: impl Into<String>,
+        reset_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self::Error {
+            code,
+            message: message.into(),
+            reset_at,
+        }
+    }
 }

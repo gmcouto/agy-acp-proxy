@@ -32,10 +32,22 @@ pub fn run_usage(scenario: &MockScenario, version: &str, trace: &TraceLogger) ->
         return ExitCode::from(1);
     };
 
-    let token_path = home_dir
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("antigravity-oauth-token");
+    let cli_dir = home_dir.join(".gemini").join("antigravity-cli");
+    let allow_unified = std::env::var("AGY_UNIFIED_LOGIN")
+        .ok()
+        .map(|val| {
+            matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "" | "1" | "true" | "on"
+            )
+        })
+        .unwrap_or(true);
+    let unified_marker = cli_dir.join("antigravity-oauth-token-unified-session");
+    let token_path = if allow_unified && unified_marker.exists() {
+        cli_dir.join("antigravity-oauth-token-unified")
+    } else {
+        cli_dir.join("antigravity-oauth-token")
+    };
     if !token_path.is_file() {
         eprintln!("Error: Please sign in to view account usage.");
         trace.log_exit("usage", 1);

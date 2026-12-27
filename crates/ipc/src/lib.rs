@@ -121,10 +121,10 @@ mod tests {
                         "test-data",
                     )))
                 }
-                other => IpcResponse::Error {
-                    code: IpcErrorCode::InvalidRequest,
-                    message: format!("unexpected test request: {other:?}"),
-                },
+                other => IpcResponse::error(
+                    IpcErrorCode::InvalidRequest,
+                    format!("unexpected test request: {other:?}"),
+                ),
             }
         }
 

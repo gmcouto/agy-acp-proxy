@@ -158,7 +158,7 @@ pub async fn send_ipc(
 ) -> anyhow::Result<IpcResponse> {
     let resp = client.request_with_timeout(request, timeout).await?;
     match resp {
-        IpcResponse::Error { code, message } => {
+        IpcResponse::Error { code, message, .. } => {
             anyhow::bail!("daemon error ({code:?}): {message}");
         }
         other => Ok(other),

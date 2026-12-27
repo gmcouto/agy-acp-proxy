@@ -203,8 +203,9 @@ impl IpcClient {
             IpcMessageKind::Response(IpcResponse::Error {
                 code: IpcErrorCode::Unauthorized,
                 message,
+                ..
             }) => return Err(IpcError::Unauthorized(message)),
-            IpcMessageKind::Response(IpcResponse::Error { code, message }) => {
+            IpcMessageKind::Response(IpcResponse::Error { code, message, .. }) => {
                 return Err(IpcError::Remote { code, message });
             }
             _ => {

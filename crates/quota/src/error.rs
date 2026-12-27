@@ -28,6 +28,11 @@ pub enum QuotaError {
         token_missing: bool,
     },
 
+    /// Account is managed/enterprise and `agy usage --json` reports that quota limits are not
+    /// exposed to the CLI ("Contact your administrator for usage details").
+    #[error("antigravity usage reporting is unsupported for this account: {0}")]
+    QuotaReportingUnsupported(String),
+
     /// `agy usage --json` failed to spawn, timed out, exited non-zero, or returned invalid JSON.
     #[error("antigravity usage probe failed: {0}")]
     ProbeFailed(String),
@@ -70,6 +75,11 @@ impl QuotaError {
     /// Returns `true` when this error indicates the account needs sign-in.
     pub fn is_auth_required(&self) -> bool {
         matches!(self, Self::AuthRequired { .. })
+    }
+
+    /// Returns `true` when this error indicates managed/enterprise quota reporting is unavailable.
+    pub fn is_quota_reporting_unsupported(&self) -> bool {
+        matches!(self, Self::QuotaReportingUnsupported(_))
     }
 
     /// Returns `true` when this error represents a general usage probe failure or timeout.

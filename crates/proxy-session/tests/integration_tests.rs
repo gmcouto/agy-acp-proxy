@@ -3155,10 +3155,10 @@ async fn steered_prompt_drains_cleanly_on_failover_failure_and_usage_update_is_s
         .expect("both base and steered prompts must receive errors when failover fails");
 
         // `acc-1` is still authenticated (only cooled down after quota exhaustion) while `acc-2`
-        // failed auth, so routing returns `AllAccountsCooledDown` -> `INTERNAL_ERROR` (-32603),
-        // NOT `AUTH_REQUIRED` (-32000).
-        assert_eq!(e1.unwrap().code, INTERNAL_ERROR);
-        assert_eq!(e2.unwrap().code, INTERNAL_ERROR);
+        // failed auth, so routing returns `AllAccountsCooledDown` -> ACP v1.36.0 `QUOTA_EXCEEDED`
+        // (-32003), NOT `AUTH_REQUIRED` (-32000).
+        assert_eq!(e1.unwrap().code, agy_proxy_acp_protocol::QUOTA_EXCEEDED);
+        assert_eq!(e2.unwrap().code, agy_proxy_acp_protocol::QUOTA_EXCEEDED);
         assert!(daemon.state.active_leases.read().await.is_empty());
 
         client.close_and_wait().await;
@@ -6809,8 +6809,15 @@ async fn gen2_terminal_errors_emit_internal_error_for_non_auth_and_auth_required
         let err = await_gen2_idle_error(&mut client, side).await;
         assert_eq!(
             err.get("code").and_then(Value::as_i64),
-            Some(i64::from(INTERNAL_ERROR)),
-            "Gen 2 AllAccountsCooledDown must emit INTERNAL_ERROR (-32603), got: {err}"
+            Some(i64::from(agy_proxy_acp_protocol::QUOTA_EXCEEDED)),
+            "Gen 2 AllAccountsCooledDown must emit QUOTA_EXCEEDED (-32003), got: {err}"
+        );
+        assert!(
+            err.get("data")
+                .and_then(|d| d.get("resetsAt"))
+                .and_then(Value::as_str)
+                .is_some(),
+            "Gen 2 AllAccountsCooledDown must include data.resetsAt, got: {err}"
         );
 
         client.close_and_wait().await;

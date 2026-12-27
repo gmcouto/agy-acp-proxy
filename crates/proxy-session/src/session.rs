@@ -25,14 +25,14 @@ use agy_proxy_core::{
     TurnOutcomeClassification, normalize_path_best_effort, tmp_root,
 };
 use agy_proxy_quota::{
-    TurnStepBaseline, classify_rpc_auth_error, inspect_turn_outcome_resilient, snapshot_baseline,
+    TurnStepBaseline, classify_rpc_error, inspect_turn_outcome_resilient, snapshot_baseline,
     snapshot_steered_baseline,
 };
 use agy_proxy_runtime::{
     AgyVersionCapabilities, DEFAULT_MCP_READY_TIMEOUT, DEFAULT_SHUTDOWN_GRACE, DiscoveredAgyBinary,
     EnvMode, IsolatedTempDir, ManagedAgyProcess, build_spawn_env_from_process,
-    default_user_gemini_dir, ensure_canonical_shared_root, provision_account_home,
-    wait_for_account_mcp_ready_and_mirror,
+    default_user_gemini_dir, ensure_canonical_shared_root, is_disk_full_exit,
+    mirror_builtin_skills, provision_account_home, wait_for_account_mcp_ready_with_log,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
@@ -48,8 +48,9 @@ use crate::error::ProxySessionError;
 use crate::ipc_bridge::{DaemonBridge, FailoverLeaseParams, infer_cooldown_scope};
 
 const INIT_RPC_TIMEOUT: Duration = Duration::from_secs(90);
-const SETUP_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const SETUP_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BUFFERED_UPDATES: usize = 64;
 const MAX_BUFFERED_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_FAILOVERS_CAP: usize = 16;
@@ -298,6 +299,10 @@ pub struct SessionMetadata {
     pub selected_model: Option<String>,
     /// Resolved router catalog model slug (`None` for unlisted custom models).
     pub routing_model: Option<String>,
+    /// `true` once the client explicitly invoked `session/set_config_option("model", ...)`,
+    /// `session/set_model`, or `--model`. Ensures `sync_config_to_session` binds the model on
+    /// upstream `agy` even when it matches the advertised `currentValue` (`resendCurrentValue`).
+    pub model_explicitly_set: bool,
     /// Selected `thought_level` slug.
     pub selected_thought_level: Option<String>,
     /// Selected mode slug.
@@ -374,6 +379,7 @@ impl SessionMetadata {
             extra: extra_override,
             selected_model: state.selected_model.clone(),
             routing_model,
+            model_explicitly_set: state.selected_model.is_some(),
             selected_thought_level,
             selected_mode: state.selected_mode.clone(),
             selected_options,
@@ -527,6 +533,10 @@ pub struct LiveUpstream {
     pub version_caps: Option<AgyVersionCapabilities>,
     /// Timestamp captured immediately prior to spawn (used for `mcp/` mtime comparison).
     pub spawned_at: SystemTime,
+    /// Effective log file path passed to this upstream `agy` child (`--log-file` / `--cli_log_file`
+    /// or per-child `<isolated_temp>/agy.log`), used for `GetMcpServerStates` readiness polling
+    /// and disk-full crash diagnosis.
+    pub effective_log_file: Option<PathBuf>,
     /// Effective runtime proxy fingerprint injected when this child was spawned.
     pub(crate) spawned_proxy_fingerprint: String,
     /// Initial `configOptions` reported by upstream on `session/new` / `session/resume`.
@@ -537,6 +547,10 @@ pub struct LiveUpstream {
     pub base_options_authoritative: bool,
     /// Model slug currently active on this live upstream child.
     pub applied_model: Option<String>,
+    /// `true` once a model selection RPC (`session/set_config_option("model", ...)` or
+    /// `session/set_model`) has succeeded on this live child (`AntigravityAcpSupport.ts`
+    /// `resendCurrentValue` parity).
+    pub model_bound: bool,
     /// `thought_level` currently active on this live upstream child.
     pub applied_thought_level: Option<String>,
     /// Mode currently active on this live upstream child.
@@ -587,6 +601,7 @@ impl LiveUpstream {
             downstream,
             None,
             None,
+            false,
         )
         .await
     }
@@ -618,6 +633,7 @@ impl LiveUpstream {
             downstream,
             expected_generation,
             None,
+            false,
         )
         .await
     }
@@ -648,6 +664,7 @@ impl LiveUpstream {
             downstream,
             None,
             Some(cancel),
+            true,
         )
         .await
     }
@@ -679,6 +696,7 @@ impl LiveUpstream {
             downstream,
             expected_generation,
             Some(cancel),
+            true,
         )
         .await
     }
@@ -696,6 +714,7 @@ impl LiveUpstream {
         downstream: &DownstreamSink,
         expected_generation: Option<AcpGeneration>,
         cancel: Option<CancellationToken>,
+        truncate_caller_log: bool,
     ) -> Result<Self, UpstreamSpawnFailure> {
         ensure_canonical_shared_root(&settings.canonical_shared_root)
             .map_err(ProxySessionError::from)?;
@@ -717,7 +736,27 @@ impl LiveUpstream {
             },
             Some(runtime_proxy),
         );
-        let acp_args = launch_args.build_upstream_acp_args(&account.gemini_home);
+        let mut acp_args = launch_args.build_upstream_acp_args(&account.gemini_home);
+        let effective_log_file = if let Some(caller_log) = launch_args
+            .log_file
+            .as_ref()
+            .or(launch_args.cli_log_file.as_ref())
+        {
+            if truncate_caller_log && caller_log.is_file() {
+                // Clear prior child's HTTP port / crash lines so T3's first-match regex reads
+                // this replacement child's port cleanly (`AntigravityAcpSupport.ts`).
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(caller_log);
+            }
+            Some(caller_log.clone())
+        } else {
+            let child_log = isolated_temp.path().join("agy.log");
+            acp_args.push(std::ffi::OsString::from("--log-file"));
+            acp_args.push(child_log.as_os_str().to_os_string());
+            Some(child_log)
+        };
         let canonical_cwd = normalize_path_best_effort(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let spawned_at = SystemTime::now();
 
@@ -755,10 +794,12 @@ impl LiveUpstream {
             },
             version_caps: agy_bin.capabilities.clone(),
             spawned_at,
+            effective_log_file,
             spawned_proxy_fingerprint,
             base_options: Vec::new(),
             base_options_authoritative: false,
             applied_model: None,
+            model_bound: false,
             applied_thought_level: None,
             applied_mode: None,
             applied_extra: Map::new(),
@@ -862,6 +903,14 @@ impl LiveUpstream {
             return Err(fail);
         }
 
+        if let Some(t3_profile) = settings.t3_profile_dir.clone() {
+            let acct_home = account.gemini_home.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = mirror_builtin_skills(&acct_home, &t3_profile);
+            })
+            .await;
+        }
+
         Ok(upstream)
     }
 
@@ -870,19 +919,33 @@ impl LiveUpstream {
         self.process.pid()
     }
 
-    /// Gracefully terminates the child process tree, awaits full exit (checkpointing SQLite WAL),
-    /// reaps the isolated per-process temp directory, and aborts reader tasks.
-    pub async fn shutdown(mut self) {
+    /// Gracefully terminates the child process tree, checks whether the exit indicates a full disk
+    /// (`code == 2` + Go log line) before retiring the isolated temp directory, reaps the temp
+    /// directory, and aborts reader tasks.
+    pub async fn shutdown_checking_disk_full(mut self) -> bool {
         self.reader_task.abort();
-        let _ = self
+        let status = self
             .process
-            .graceful_shutdown_and_reap_temp(DEFAULT_SHUTDOWN_GRACE)
-            .await;
+            .graceful_shutdown_keep_temp(DEFAULT_SHUTDOWN_GRACE)
+            .await
+            .ok()
+            .flatten();
+        let exit_code = status.and_then(|s| s.code());
+        let disk_full = is_disk_full_exit(exit_code, self.effective_log_file.as_deref());
+        let _ = self.process.reap_temp_dir().await;
         let _ = tokio::time::timeout(Duration::from_millis(500), self.stderr_task).await;
+        disk_full
     }
 
-    /// Sends an internal JSON-RPC request to upstream `agy` and awaits its correlated response,
-    /// handling interleaved Agent->Client callbacks and optionally suppressing replay updates.
+    /// Gracefully terminates the child process tree, awaits full exit (checkpointing SQLite WAL),
+    /// reaps the isolated per-process temp directory, and aborts reader tasks.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_checking_disk_full().await;
+    }
+
+    /// Sends an internal JSON-RPC request to upstream `agy` and awaits its correlated response
+    /// with a fixed overall deadline, handling interleaved Agent->Client callbacks and optionally
+    /// suppressing replay updates.
     pub async fn send_internal_rpc(
         &mut self,
         method: &str,
@@ -891,13 +954,68 @@ impl LiveUpstream {
         downstream: &DownstreamSink,
         suppress_replay: bool,
     ) -> Result<Value, ProxySessionError> {
+        self.send_internal_rpc_inner(
+            method,
+            params,
+            timeout_dur,
+            downstream,
+            suppress_replay,
+            false,
+        )
+        .await
+    }
+
+    /// Sends an internal JSON-RPC request whose `timeout_dur` resets on every incoming upstream
+    /// notification or callback (`t3code/AcpSessionRuntime.ts` 90s activity-resetting replay
+    /// timeout for `session/load`, `session/resume`, and `session/fork`).
+    pub async fn send_internal_rpc_with_inactivity_timeout(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        timeout_dur: Duration,
+        downstream: &DownstreamSink,
+        suppress_replay: bool,
+    ) -> Result<Value, ProxySessionError> {
+        self.send_internal_rpc_inner(
+            method,
+            params,
+            timeout_dur,
+            downstream,
+            suppress_replay,
+            true,
+        )
+        .await
+    }
+
+    async fn send_internal_rpc_inner(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        timeout_dur: Duration,
+        downstream: &DownstreamSink,
+        suppress_replay: bool,
+        reset_timeout_on_activity: bool,
+    ) -> Result<Value, ProxySessionError> {
         let upstream_id = self.remapper.allocate_upstream_internal()?;
         let req = JsonRpcRequest::new(JsonRpcId::from(upstream_id), method.to_owned(), params);
         self.writer.write_request(&req).await?;
 
         let fut = async {
             loop {
-                let ev = self.rx.recv().await.ok_or_else(|| {
+                let maybe_ev = if reset_timeout_on_activity {
+                    tokio::time::timeout(timeout_dur, self.rx.recv())
+                        .await
+                        .map_err(|_| {
+                            ProxySessionError::Protocol(format!(
+                                "timed out after {}s of inactivity waiting for upstream {method}",
+                                timeout_dur.as_secs()
+                            ))
+                        })?
+                } else {
+                    self.rx.recv().await
+                };
+
+                let ev = maybe_ev.ok_or_else(|| {
                     ProxySessionError::Protocol(format!(
                         "upstream agy exited unexpectedly while awaiting {method} response"
                     ))
@@ -939,12 +1057,147 @@ impl LiveUpstream {
             }
         };
 
-        tokio::time::timeout(timeout_dur, fut).await.map_err(|_| {
-            ProxySessionError::Protocol(format!(
-                "timed out after {}s waiting for upstream {method}",
-                timeout_dur.as_secs()
-            ))
-        })?
+        if reset_timeout_on_activity {
+            fut.await
+        } else {
+            tokio::time::timeout(timeout_dur, fut).await.map_err(|_| {
+                ProxySessionError::Protocol(format!(
+                    "timed out after {}s waiting for upstream {method}",
+                    timeout_dur.as_secs()
+                ))
+            })?
+        }
+    }
+
+    /// Writes pending config mutations (`mode`, `model`, `thought_level`, extra options) directly
+    /// onto the upstream stdin pipe without awaiting replies on `self.rx`, preserving strict pipe
+    /// ordering before a concurrent follow-up `session/prompt` while an earlier prompt remains
+    /// open on the wire (`t3code/packages/provider-acp/src/server/adapter.ts` `retireFinishedSilentPrompt`).
+    pub async fn write_pending_config_nonblocking(
+        &mut self,
+        meta: &SessionMetadata,
+    ) -> Result<(), ProxySessionError> {
+        let sid = &meta.session_id;
+
+        if let Some(mode) = meta.selected_mode.as_deref()
+            && self.applied_mode.as_deref() != Some(mode)
+        {
+            let (method, params) = if let Some(mode_config_id) = self
+                .base_options
+                .iter()
+                .find(|o| o.is_mode_option())
+                .map(|o| o.effective_id().to_owned())
+            {
+                let req =
+                    SetConfigOptionRequest::select(self.generation, sid, &mode_config_id, mode);
+                (
+                    methods::SESSION_SET_CONFIG_OPTION,
+                    serde_json::to_value(req)?,
+                )
+            } else {
+                let req = SetSessionModeRequest {
+                    session_id: sid.clone(),
+                    mode_id: mode.to_owned(),
+                    meta: None,
+                    extra: Map::new(),
+                };
+                (methods::SESSION_SET_MODE, serde_json::to_value(req)?)
+            };
+            let id = self.remapper.allocate_upstream_internal()?;
+            let rpc = JsonRpcRequest::new(JsonRpcId::from(id), method.to_owned(), Some(params));
+            self.writer.write_request(&rpc).await?;
+            self.applied_mode = Some(mode.to_owned());
+        }
+
+        if let Some(display_model) = meta.selected_model.as_deref() {
+            let upstream_model = self
+                .pick_upstream_model_slug(display_model, meta.routing_model.as_deref())
+                .to_owned();
+            if self.applied_model.as_deref() != Some(upstream_model.as_str())
+                || (!self.model_bound && meta.model_explicitly_set)
+            {
+                let model_config_id = find_model_config_option(&self.base_options)
+                    .map(|o| o.effective_id().to_owned())
+                    .unwrap_or_else(|| "model".to_owned());
+                let req = SetConfigOptionRequest::select(
+                    self.generation,
+                    sid,
+                    &model_config_id,
+                    upstream_model.as_str(),
+                );
+                let params = serde_json::to_value(req)?;
+                let id = self.remapper.allocate_upstream_internal()?;
+                let rpc = JsonRpcRequest::new(
+                    JsonRpcId::from(id),
+                    methods::SESSION_SET_CONFIG_OPTION.to_owned(),
+                    Some(params),
+                );
+                self.writer.write_request(&rpc).await?;
+                self.applied_model = Some(upstream_model);
+                self.model_bound = true;
+                self.base_options_authoritative = false;
+                self.applied_thought_level = None;
+            }
+        }
+
+        if let Some(thought) = meta.selected_thought_level.as_deref()
+            && self.applied_thought_level.as_deref() != Some(thought)
+        {
+            let (should_apply, thought_config_id) = decide_thought_level_sync(
+                &self.base_options,
+                self.base_options_authoritative,
+                thought,
+            );
+            if should_apply {
+                let req = SetConfigOptionRequest::select(
+                    self.generation,
+                    sid,
+                    &thought_config_id,
+                    thought,
+                );
+                let params = serde_json::to_value(req)?;
+                let id = self.remapper.allocate_upstream_internal()?;
+                let rpc = JsonRpcRequest::new(
+                    JsonRpcId::from(id),
+                    methods::SESSION_SET_CONFIG_OPTION.to_owned(),
+                    Some(params),
+                );
+                self.writer.write_request(&rpc).await?;
+                self.applied_thought_level = Some(thought.to_owned());
+            }
+        }
+
+        for (key, value) in &meta.selected_options {
+            if self.applied_extra.get(key) != Some(value) {
+                let value_type = if value.is_boolean() {
+                    Some("boolean".to_owned())
+                } else {
+                    match self.generation {
+                        AcpGeneration::Gen1 => None,
+                        AcpGeneration::Gen2 => Some("id".to_owned()),
+                    }
+                };
+                let req = SetConfigOptionRequest {
+                    session_id: sid.clone(),
+                    config_id: key.clone(),
+                    value_type,
+                    value: value.clone(),
+                    meta: None,
+                    extra: Map::new(),
+                };
+                let params = serde_json::to_value(req)?;
+                let id = self.remapper.allocate_upstream_internal()?;
+                let rpc = JsonRpcRequest::new(
+                    JsonRpcId::from(id),
+                    methods::SESSION_SET_CONFIG_OPTION.to_owned(),
+                    Some(params),
+                );
+                self.writer.write_request(&rpc).await?;
+                self.applied_extra.insert(key.clone(), value.clone());
+            }
+        }
+
+        Ok(())
     }
 
     /// Flushes any pending `mode` / `model` / `thought_level` / extra config differences onto this
@@ -1011,7 +1264,9 @@ impl LiveUpstream {
             let upstream_model = self
                 .pick_upstream_model_slug(display_model, meta.routing_model.as_deref())
                 .to_owned();
-            if self.applied_model.as_deref() != Some(upstream_model.as_str()) {
+            if self.applied_model.as_deref() != Some(upstream_model.as_str())
+                || (!self.model_bound && meta.model_explicitly_set)
+            {
                 let model_config_id = find_model_config_option(&self.base_options)
                     .map(|o| o.effective_id().to_owned())
                     .unwrap_or_else(|| "model".to_owned());
@@ -1113,6 +1368,7 @@ impl LiveUpstream {
                     }
                 }
                 self.applied_model = Some(upstream_model);
+                self.model_bound = true;
                 if !updated_from_response {
                     // Switching model via legacy `session/set_model` or an empty/partial
                     // `configOptions` response leaves `self.base_options` stale for the old model;
@@ -1204,6 +1460,7 @@ impl LiveUpstream {
 
     /// Updates `base_options` and tracked `applied_*` fields from an upstream [`SessionSetupResponse`].
     pub fn record_setup_response(&mut self, setup: &SessionSetupResponse) {
+        self.model_bound = false;
         if let Some(opts) = &setup.config_options {
             self.base_options = opts.clone();
             self.applied_model = find_model_config_option(opts)
@@ -1543,6 +1800,7 @@ pub fn spawn_session_actor_with_generation(
         pending_callbacks: HashMap::new(),
         pending_internal_replies: HashMap::new(),
         in_progress_tools: HashMap::new(),
+        has_gen2_background_work: false,
         queued_commands: VecDeque::new(),
         pending_proxy_recycle: false,
         last_activity: Instant::now(),
@@ -1615,6 +1873,7 @@ struct SessionActor {
     pending_callbacks: HashMap<i32, PendingCallback>,
     pending_internal_replies: HashMap<i32, oneshot::Sender<Result<Value, ProxySessionError>>>,
     in_progress_tools: HashMap<String, ToolTrackState>,
+    has_gen2_background_work: bool,
     queued_commands: VecDeque<SessionCommand>,
     pending_proxy_recycle: bool,
     last_activity: Instant,
@@ -1630,7 +1889,7 @@ impl SessionActor {
     }
 
     fn has_outliving_tools(&self) -> bool {
-        self.in_progress_tools.values().any(|t| t.outlives_prompt)
+        self.has_gen2_background_work || self.in_progress_tools.values().any(|t| t.outlives_prompt)
     }
 
     fn is_safe_to_recycle_upstream(&self) -> bool {
@@ -1853,6 +2112,15 @@ impl SessionActor {
         self.last_activity = Instant::now();
         let target_gen = self.target_generation();
 
+        let config_id = req.config_id.trim();
+        let is_model_mutation = config_id == "model"
+            || self
+                .meta
+                .base_options
+                .iter()
+                .find(|o| o.effective_id() == config_id)
+                .is_some_and(|o| o.is_model_option());
+
         let (resp, persisted) = {
             let cfg = self.ctx.config.read().await;
             let resp = cfg
@@ -1872,6 +2140,9 @@ impl SessionActor {
                         msg,
                     ))
                 })?;
+            if is_model_mutation {
+                self.meta.model_explicitly_set = true;
+            }
             (resp, self.meta.to_persisted_state())
         };
 
@@ -1972,7 +2243,7 @@ impl SessionActor {
 
         // Client-initiated `session/load` / `session/resume`: DO NOT suppress `_meta.isReplay`!
         let val = up
-            .send_internal_rpc(
+            .send_internal_rpc_with_inactivity_timeout(
                 method,
                 Some(params),
                 SETUP_RPC_TIMEOUT,
@@ -1985,9 +2256,10 @@ impl SessionActor {
         self.meta.seed_from_setup_response(&setup);
 
         let settings = self.ctx.config.read().await.settings.clone();
-        let _ = wait_for_account_mcp_ready_and_mirror(
+        let _ = wait_for_account_mcp_ready_with_log(
             &up.account.gemini_home,
             settings.t3_profile_dir.as_deref(),
+            up.effective_log_file.as_deref(),
             up.spawned_at,
             DEFAULT_MCP_READY_TIMEOUT,
         )
@@ -2040,7 +2312,7 @@ impl SessionActor {
 
         let fork_params = serde_json::to_value(&req)?;
         let val = up
-            .send_internal_rpc(
+            .send_internal_rpc_with_inactivity_timeout(
                 methods::SESSION_FORK,
                 Some(fork_params),
                 SETUP_RPC_TIMEOUT,
@@ -2092,6 +2364,7 @@ impl SessionActor {
             },
             selected_model: self.meta.selected_model.clone(),
             routing_model: self.meta.routing_model.clone(),
+            model_explicitly_set: self.meta.model_explicitly_set,
             selected_thought_level: self.meta.selected_thought_level.clone(),
             selected_mode: self.meta.selected_mode.clone(),
             selected_options: self.meta.selected_options.clone(),
@@ -2254,6 +2527,13 @@ impl SessionActor {
                 &turn_baseline,
             )
             .await;
+
+            if let Some(up) = self.upstream.as_mut()
+                && let Err(err) = up.write_pending_config_nonblocking(&self.meta).await
+            {
+                let _ = reply.send(Err(err));
+                return;
+            }
 
             let mut turn = ActiveTurn {
                 client_req_id,
@@ -2741,7 +3021,7 @@ impl SessionActor {
                 };
 
                 let resume_outcome: Result<Result<Value, ProxySessionError>, InterruptAction> = {
-                    let resume_fut = up.send_internal_rpc(
+                    let resume_fut = up.send_internal_rpc_with_inactivity_timeout(
                         methods::SESSION_RESUME,
                         Some(resume_params),
                         SETUP_RPC_TIMEOUT,
@@ -2795,9 +3075,11 @@ impl SessionActor {
                     }
                     Err(err) => {
                         let auth_class = match &err {
-                            ProxySessionError::UpstreamRpc(rpc) => {
-                                classify_rpc_auth_error(i64::from(rpc.code), &rpc.message)
-                            }
+                            ProxySessionError::UpstreamRpc(rpc) => classify_rpc_error(
+                                i64::from(rpc.code),
+                                &rpc.message,
+                                rpc.data.as_ref(),
+                            ),
                             _ => None,
                         };
                         up.shutdown().await;
@@ -2828,9 +3110,10 @@ impl SessionActor {
             }
 
             let t3_profile_dir = self.ctx.config.read().await.settings.t3_profile_dir.clone();
-            let _ = wait_for_account_mcp_ready_and_mirror(
+            let _ = wait_for_account_mcp_ready_with_log(
                 &up.account.gemini_home,
                 t3_profile_dir.as_deref(),
+                up.effective_log_file.as_deref(),
                 up.spawned_at,
                 DEFAULT_MCP_READY_TIMEOUT,
             )
@@ -3002,14 +3285,34 @@ impl SessionActor {
             return;
         };
 
-        // Track `toolOutlivesPrompt` & tool statuses regardless of turn state.
+        // Track `toolOutlivesPrompt` & tool statuses for root-session tool calls only.
+        // Forwarded child subagent tool calls (`<childUuid>:<callId>`, `AntigravityProtocol.ts`)
+        // belong to detached child sessions and must NOT pollute `in_progress_tools` or flush the
+        // root turn's zero-output failover buffer.
         let mut tool_updated = false;
-        match &envelope.update {
+        let is_forwarded_child_update = match &envelope.update {
             SessionUpdate::ToolCall(tc) | SessionUpdate::ToolCallUpdate(tc) => {
-                self.update_tool_tracking(tc);
-                tool_updated = true;
+                if is_forwarded_child_tool_call(&tc.tool_call_id, &self.meta.session_id) {
+                    true
+                } else {
+                    self.update_tool_tracking(tc);
+                    tool_updated = true;
+                    false
+                }
             }
-            _ => {}
+            SessionUpdate::ToolCallContentChunk(chunk) => {
+                is_forwarded_child_tool_call(&chunk.tool_call_id, &self.meta.session_id)
+            }
+            _ => false,
+        };
+
+        // Track ACP v2 `state_update.background` snapshots (`effect-acp/src/compat.ts`) so active
+        // background terminals/tools/subagents block idle eviction and upstream recycling.
+        if let SessionUpdate::StateUpdate(ref st) = envelope.update {
+            self.has_gen2_background_work = st
+                .background
+                .as_ref()
+                .is_some_and(|items| !items.is_empty());
         }
 
         // Rewrite any upstream `config_option_update` so Account B's subset never clobbers the union picker.
@@ -3068,15 +3371,16 @@ impl SessionActor {
                     | SessionUpdate::Notice(_)
                     | SessionUpdate::UsageUpdate(_)
             );
-            let forces_flush = matches!(
-                envelope.update,
-                SessionUpdate::ToolCall(_)
-                    | SessionUpdate::ToolCallUpdate(_)
-                    | SessionUpdate::Plan(_)
-                    | SessionUpdate::PlanUpdate(_)
-                    | SessionUpdate::TerminalUpdate(_)
-                    | SessionUpdate::TerminalOutputChunk(_)
-            );
+            let forces_flush = !is_forwarded_child_update
+                && matches!(
+                    envelope.update,
+                    SessionUpdate::ToolCall(_)
+                        | SessionUpdate::ToolCallUpdate(_)
+                        | SessionUpdate::Plan(_)
+                        | SessionUpdate::PlanUpdate(_)
+                        | SessionUpdate::TerminalUpdate(_)
+                        | SessionUpdate::TerminalOutputChunk(_)
+                );
 
             if is_bufferable && !turn.flushed_output {
                 let estimated_bytes = notif
@@ -3215,11 +3519,22 @@ impl SessionActor {
         let result_val = match resp.into_result() {
             Ok(v) => v,
             Err(err) => {
-                // Move matching turn to front if needed for handling (normally turn_idx == 0).
-                if turn_idx > 0
-                    && let Some(t) = self.active_turns.remove(turn_idx)
-                {
-                    self.active_turns.push_front(t);
+                // When a non-front concurrent prompt fails while an earlier prompt remains open
+                // on the wire (e.g. T3 `retireFinishedSilentPrompt` detached command + follow-up
+                // turn), fail ONLY that turn without killing upstream or reordering Turn 0.
+                if turn_idx > 0 {
+                    if let Some(mut turn) = self.active_turns.remove(turn_idx) {
+                        if let Some(cls) =
+                            classify_rpc_error(i64::from(err.code), &err.message, err.data.as_ref())
+                        {
+                            self.record_outcome_best_effort(&cls).await;
+                        }
+                        Self::flush_turn_buffer(&self.ctx.downstream, &mut turn).await;
+                        if let Some(tx) = turn.reply.take() {
+                            let _ = tx.send(Err(ProxySessionError::UpstreamRpc(err)));
+                        }
+                    }
+                    return;
                 }
                 self.handle_prompt_rpc_error_or_failover(
                     ProxySessionError::UpstreamRpc(err),
@@ -3257,10 +3572,40 @@ impl SessionActor {
         }
 
         // Gen 1 synchronous completion.
-        if turn_idx > 0
-            && let Some(t) = self.active_turns.remove(turn_idx)
-        {
-            self.active_turns.push_front(t);
+        // If a non-front concurrent prompt finishes while Turn 0 is still open on the wire
+        // (e.g. T3 `retireFinishedSilentPrompt`), complete ONLY that turn without killing
+        // upstream or disrupting Turn 0.
+        if turn_idx > 0 {
+            if let Some(mut done) = self.active_turns.remove(turn_idx) {
+                if !done.cancel_requested {
+                    let shared_root = self
+                        .ctx
+                        .config
+                        .read()
+                        .await
+                        .settings
+                        .canonical_shared_root
+                        .clone();
+                    let classification = inspect_turn_outcome_blocking(
+                        shared_root,
+                        done.baseline.clone(),
+                        parsed.stop_reason.as_deref(),
+                    )
+                    .await;
+                    self.record_outcome_best_effort(&classification).await;
+                }
+                Self::flush_turn_buffer(&self.ctx.downstream, &mut done).await;
+                self.meta.last_turn_at = Some(Utc::now());
+                let _ = self
+                    .ctx
+                    .bridge
+                    .save_session_state(self.meta.to_persisted_state())
+                    .await;
+                if let Some(tx) = done.reply.take() {
+                    let _ = tx.send(Ok(parsed));
+                }
+            }
+            return;
         }
         self.finalize_active_turn_gen1(parsed, cmd_rx).await;
     }
@@ -3366,9 +3711,9 @@ impl SessionActor {
             && let Some(err_val) = state_upd.error.as_ref()
             && let Some(code) = err_val.get("code").and_then(Value::as_i64)
             && let Some(msg) = err_val.get("message").and_then(Value::as_str)
-            && let Some(auth_cls) = classify_rpc_auth_error(code, msg)
+            && let Some(rpc_cls) = classify_rpc_error(code, msg, err_val.get("data"))
         {
-            classification = auth_cls;
+            classification = rpc_cls;
         }
 
         if self.should_failover_classification(&classification) && self.can_attempt_failover().await
@@ -3452,7 +3797,8 @@ impl SessionActor {
         cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     ) {
         if let ProxySessionError::UpstreamRpc(ref rpc) = err
-            && let Some(classification) = classify_rpc_auth_error(i64::from(rpc.code), &rpc.message)
+            && let Some(classification) =
+                classify_rpc_error(i64::from(rpc.code), &rpc.message, rpc.data.as_ref())
             && self.can_attempt_failover().await
         {
             self.execute_turn_failover(classification, cmd_rx).await;
@@ -3490,7 +3836,7 @@ impl SessionActor {
         let can_failover =
             !self.active_turns.is_empty() && !cancelled && self.can_attempt_failover().await;
 
-        self.stop_upstream_and_clear_pid().await;
+        let disk_full = self.stop_upstream_and_clear_pid_checking_disk_full().await;
         if self.active_turns.is_empty() {
             self.clear_pending_callbacks();
             self.release_lease_if_no_upstream().await;
@@ -3511,7 +3857,10 @@ impl SessionActor {
             return;
         }
 
-        if can_failover {
+        // Suppress `UpstreamCrashRecovery` failover on disk-full exits (`code == 2` + Go log line,
+        // `AntigravityPromptFailure.ts`): spawning additional PyInstaller children worsens disk
+        // exhaustion and masks the storage-full root cause.
+        if can_failover && !disk_full {
             self.execute_turn_failover_with_reason(
                 SwitchReason::UpstreamCrashRecovery,
                 None,
@@ -3524,9 +3873,16 @@ impl SessionActor {
         } else {
             self.clear_pending_callbacks();
             self.release_lease_if_no_upstream().await;
-            let err = ProxySessionError::Protocol(
-                "upstream agy process exited unexpectedly during turn".to_owned(),
-            );
+            let err = if disk_full {
+                ProxySessionError::Protocol(
+                    "Antigravity could not save the turn because its disk or database was full."
+                        .to_owned(),
+                )
+            } else {
+                ProxySessionError::Protocol(
+                    "upstream agy process exited unexpectedly during turn".to_owned(),
+                )
+            };
             while let Some(mut turn) = self.active_turns.pop_front() {
                 Self::flush_turn_buffer(&self.ctx.downstream, &mut turn).await;
                 if let Some(tx) = turn.reply.take() {
@@ -3549,6 +3905,15 @@ impl SessionActor {
     }
 
     async fn can_attempt_failover(&self) -> bool {
+        // Never kill/failover the live `agy` process while outliving background tools/subagents
+        // are active, or while multiple concurrent prompts exist and any of them has already
+        // flushed output downstream (e.g. T3 `retireFinishedSilentPrompt` detached turn).
+        if self.has_outliving_tools() {
+            return false;
+        }
+        if self.active_turns.len() > 1 && self.active_turns.iter().any(|t| t.flushed_output) {
+            return false;
+        }
         let Some(turn) = self.active_turns.front() else {
             return false;
         };
@@ -4041,7 +4406,7 @@ impl SessionActor {
                 .send_internal_rpc(
                     methods::SESSION_CLOSE,
                     Some(params),
-                    CONTROL_RPC_TIMEOUT,
+                    CLOSE_RPC_TIMEOUT,
                     &self.ctx.downstream,
                     true,
                 )
@@ -4118,15 +4483,22 @@ impl SessionActor {
     }
 
     async fn stop_upstream_and_clear_pid(&mut self) {
+        let _ = self.stop_upstream_and_clear_pid_checking_disk_full().await;
+    }
+
+    async fn stop_upstream_and_clear_pid_checking_disk_full(&mut self) -> bool {
         for (_, tx) in self.pending_internal_replies.drain() {
             let _ = tx.send(Err(ProxySessionError::Protocol(
-                "upstream agy process stopped before completing request".to_owned(),
+                "upstream agy stopped before internal request completed".to_owned(),
             )));
         }
-        if let Some(up) = self.upstream.take() {
-            up.shutdown().await;
-        }
+        let disk_full = if let Some(up) = self.upstream.take() {
+            up.shutdown_checking_disk_full().await
+        } else {
+            false
+        };
         self.in_progress_tools.clear();
+        self.has_gen2_background_work = false;
         self.pending_proxy_recycle = false;
         if self.lock_held {
             let _ = self
@@ -4135,6 +4507,7 @@ impl SessionActor {
                 .update_session_upstream_pid(&self.meta.session_id, None)
                 .await;
         }
+        disk_full
     }
 
     fn clear_pending_callbacks(&mut self) {
@@ -4307,19 +4680,34 @@ fn apply_tool_call_update(in_progress: &mut HashMap<String, ToolTrackState>, tc:
     entry.outlives_prompt = entry.meta_outlives || is_schedule_title || (is_execute && !is_daemon);
 }
 
+/// Returns `true` when `tool_call_id` follows `agy acp`'s forwarded child subagent convention
+/// `<childUuid>:<callId>` where `<childUuid>` is a valid UUID distinct from `root_session_id`
+/// (`t3code/apps/server/src/provider/acp/AntigravityProtocol.ts`).
+fn is_forwarded_child_tool_call(tool_call_id: &str, root_session_id: &str) -> bool {
+    let Some((prefix, suffix)) = tool_call_id.split_once(':') else {
+        return false;
+    };
+    let prefix = prefix.trim();
+    if suffix.trim().is_empty() || prefix.is_empty() {
+        return false;
+    }
+    if prefix.eq_ignore_ascii_case(root_session_id.trim()) {
+        return false;
+    }
+    uuid::Uuid::parse_str(prefix).is_ok()
+}
+
 fn is_mid_turn_continuation_safe(
-    flushed_output: bool,
+    _flushed_output: bool,
     pending_callbacks_empty: bool,
     in_progress: &HashMap<String, ToolTrackState>,
 ) -> bool {
-    if !flushed_output {
-        return true;
-    }
     let has_dangling = in_progress.values().any(|t| {
-        matches!(
-            t.status.as_deref(),
-            None | Some("pending") | Some("in_progress")
-        )
+        t.outlives_prompt
+            || matches!(
+                t.status.as_deref(),
+                None | Some("pending") | Some("in_progress")
+            )
     });
     pending_callbacks_empty && !has_dangling
 }
@@ -4412,7 +4800,8 @@ fn translate_callback_response(
 
 fn classify_spawn_rpc_error(err: ProxySessionError) -> UpstreamSpawnFailure {
     if let ProxySessionError::UpstreamRpc(ref rpc) = err
-        && let Some(classification) = classify_rpc_auth_error(i64::from(rpc.code), &rpc.message)
+        && let Some(classification) =
+            classify_rpc_error(i64::from(rpc.code), &rpc.message, rpc.data.as_ref())
     {
         return UpstreamSpawnFailure::AuthRejected {
             classification,
@@ -4558,6 +4947,7 @@ mod tests {
             extra: extra_map.clone(),
             selected_model: Some("claude-opus-4-6-thinking".to_owned()),
             routing_model: Some("claude-opus-4-6-thinking".to_owned()),
+            model_explicitly_set: false,
             selected_thought_level: None,
             selected_mode: Some("yolo".to_owned()),
             selected_options: Map::new(),
@@ -4735,6 +5125,7 @@ mod tests {
             extra: Map::new(),
             selected_model: Some("gpt-5.4".to_owned()),
             routing_model: Some("gpt-5.4".to_owned()),
+            model_explicitly_set: false,
             selected_thought_level: None,
             selected_mode: None,
             selected_options: Map::new(),
@@ -4839,5 +5230,44 @@ mod tests {
             Some(i64::from(agy_proxy_acp_protocol::INTERNAL_ERROR))
         );
         assert!(plain_val.get("data").is_none());
+    }
+
+    #[test]
+    fn forwarded_child_tool_call_detection_and_mid_turn_safety_rules() {
+        let root_sid = "11111111-1111-4111-8111-111111111111";
+        let child_sid = "22222222-2222-4222-8222-222222222222";
+
+        assert!(is_forwarded_child_tool_call(
+            &format!("{child_sid}:call-1"),
+            root_sid
+        ));
+        assert!(!is_forwarded_child_tool_call(
+            &format!("{root_sid}:call-1"),
+            root_sid
+        ));
+        assert!(!is_forwarded_child_tool_call("not-a-uuid:call-1", root_sid));
+        assert!(!is_forwarded_child_tool_call("tc-plain", root_sid));
+        assert!(!is_forwarded_child_tool_call(
+            &format!("{child_sid}:   "),
+            root_sid
+        ));
+
+        // Even when `flushed_output == false`, a pending callback or outliving tool must block
+        // mid-turn failover so detached commands/callbacks are never destroyed.
+        assert!(!is_mid_turn_continuation_safe(
+            false,
+            false,
+            &HashMap::new()
+        ));
+        let mut tools = HashMap::new();
+        tools.insert(
+            "exec-1".to_owned(),
+            ToolTrackState {
+                status: Some("in_progress".to_owned()),
+                outlives_prompt: true,
+                ..Default::default()
+            },
+        );
+        assert!(!is_mid_turn_continuation_safe(false, true, &tools));
     }
 }

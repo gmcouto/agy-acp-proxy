@@ -1104,7 +1104,7 @@ async fn run_doctor_checks(state: &DaemonState, repair_links: bool) -> DaemonRes
                     bin.path.display()
                 ),
                 (Some(v), DoctorCheckStatus::Fail) => format!(
-                    "Resolved upstream agy '{}' (version {v}) is below minimum 1.5.0.",
+                    "Resolved upstream agy '{}' (version {v}) is below minimum 1.5.1.",
                     bin.path.display()
                 ),
                 (None, _) => format!(

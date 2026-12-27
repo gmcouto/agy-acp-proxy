@@ -19,6 +19,10 @@ pub struct Cli {
     #[arg(short = 'V', long = "version", global = true)]
     pub version: bool,
 
+    /// Global log file path accepted before `usage` or `acp` (`t3code/antigravityUsageLimits.ts`).
+    #[arg(long = "log-file", global = true)]
+    pub log_file: Option<PathBuf>,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -67,10 +71,6 @@ pub struct AcpArgs {
     /// Optional CLI log file flag accepted for drop-in compatibility.
     #[arg(long = "cli_log_file")]
     pub cli_log_file: Option<PathBuf>,
-
-    /// Optional log file flag accepted for drop-in compatibility.
-    #[arg(long = "log-file")]
-    pub log_file: Option<PathBuf>,
 
     /// Optional IDE MCP port accepted for drop-in compatibility.
     #[arg(long = "ide-mcp-port")]

@@ -503,6 +503,13 @@ pub enum TurnOutcomeClassification {
     /// Claude rejected a corrupted thinking signature (`INVALID_THINKING_SIGNATURE`).
     /// Must NEVER cool down or fail over; passed through so T3 marks thread broken.
     BrokenSessionSignature,
+    /// Upstream rejected oversized or corrupted inline media (`INLINE_MEDIA_BUDGET_EXCEEDED`
+    /// or `400 INVALID_ARGUMENT` / `INVALID_MEDIA`).
+    /// Must NEVER cool down or fail over; passed through so T3 marks thread broken.
+    BrokenSessionMedia {
+        /// Human-readable diagnostic error message.
+        message: String,
+    },
     /// Upstream RPC returned `-32000`, `-32603 "No browser is available here"`, or `SUBSCRIPTION_REQUIRED`.
     AccountAuthFailed {
         /// `true` when `SUBSCRIPTION_REQUIRED` was detected.
@@ -603,6 +610,9 @@ pub struct UsageGroupOutput {
     /// Group name (e.g., `"Gemini Models"`, `"Claude and GPT models"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional descriptive note (e.g., managed/enterprise admin quota message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<Value>,
     /// Buckets belonging to this quota group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buckets: Option<Vec<UsageBucketOutput>>,

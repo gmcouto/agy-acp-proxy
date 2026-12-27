@@ -1369,10 +1369,10 @@ mod tests {
 
         let err_forbidden = IpcEnvelope {
             id: 9,
-            payload: IpcMessageKind::Response(IpcResponse::Error {
-                code: IpcErrorCode::Forbidden,
-                message: "forbidden".to_owned(),
-            }),
+            payload: IpcMessageKind::Response(IpcResponse::error(
+                IpcErrorCode::Forbidden,
+                "forbidden",
+            )),
         };
         let decoded_err: IpcEnvelope =
             serde_json::from_str(&serde_json::to_string(&err_forbidden).expect("ser")).expect("de");

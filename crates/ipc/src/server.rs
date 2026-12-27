@@ -462,10 +462,10 @@ async fn handle_connection<S, H>(
                 if !constant_time_eq_token(&auth_token, &expected_token) {
                     let err_env = IpcEnvelope {
                         id: env.id,
-                        payload: IpcMessageKind::Response(IpcResponse::Error {
-                            code: IpcErrorCode::Unauthorized,
-                            message: "invalid IPC authentication token".to_owned(),
-                        }),
+                        payload: IpcMessageKind::Response(IpcResponse::error(
+                            IpcErrorCode::Unauthorized,
+                            "invalid IPC authentication token",
+                        )),
                     };
                     let _ = writer.send_envelope(&err_env).await;
                     return;
@@ -473,12 +473,12 @@ async fn handle_connection<S, H>(
                 if protocol_version != IPC_PROTOCOL_VERSION {
                     let err_env = IpcEnvelope {
                         id: env.id,
-                        payload: IpcMessageKind::Response(IpcResponse::Error {
-                            code: IpcErrorCode::InvalidRequest,
-                            message: format!(
+                        payload: IpcMessageKind::Response(IpcResponse::error(
+                            IpcErrorCode::InvalidRequest,
+                            format!(
                                 "unsupported IPC protocol version {protocol_version}; expected {IPC_PROTOCOL_VERSION}"
                             ),
-                        }),
+                        )),
                     };
                     let _ = writer.send_envelope(&err_env).await;
                     return;
@@ -495,10 +495,10 @@ async fn handle_connection<S, H>(
             IpcMessageKind::Request(_) => {
                 let err_env = IpcEnvelope {
                     id: env.id,
-                    payload: IpcMessageKind::Response(IpcResponse::Error {
-                        code: IpcErrorCode::InvalidRequest,
-                        message: "first IPC request must be Hello".to_owned(),
-                    }),
+                    payload: IpcMessageKind::Response(IpcResponse::error(
+                        IpcErrorCode::InvalidRequest,
+                        "first IPC request must be Hello",
+                    )),
                 };
                 let _ = writer.send_envelope(&err_env).await;
                 return;
@@ -506,10 +506,10 @@ async fn handle_connection<S, H>(
             IpcMessageKind::Response(_) | IpcMessageKind::Push(_) => {
                 let err_env = IpcEnvelope {
                     id: env.id,
-                    payload: IpcMessageKind::Response(IpcResponse::Error {
-                        code: IpcErrorCode::InvalidRequest,
-                        message: "unexpected IPC frame kind before Hello".to_owned(),
-                    }),
+                    payload: IpcMessageKind::Response(IpcResponse::error(
+                        IpcErrorCode::InvalidRequest,
+                        "unexpected IPC frame kind before Hello",
+                    )),
                 };
                 let _ = writer.send_envelope(&err_env).await;
                 return;
@@ -575,10 +575,10 @@ async fn handle_connection<S, H>(
                 IpcMessageKind::Request(IpcRequest::Hello { .. }) => {
                     let err_env = IpcEnvelope {
                         id: env.id,
-                        payload: IpcMessageKind::Response(IpcResponse::Error {
-                            code: IpcErrorCode::InvalidRequest,
-                            message: "Hello already completed on this connection".to_owned(),
-                        }),
+                        payload: IpcMessageKind::Response(IpcResponse::error(
+                            IpcErrorCode::InvalidRequest,
+                            "Hello already completed on this connection",
+                        )),
                     };
                     if outbound_tx.send(err_env).await.is_err() {
                         break;
@@ -613,10 +613,10 @@ async fn handle_connection<S, H>(
                 IpcMessageKind::Response(_) | IpcMessageKind::Push(_) => {
                     let err_env = IpcEnvelope {
                         id: env.id,
-                        payload: IpcMessageKind::Response(IpcResponse::Error {
-                            code: IpcErrorCode::InvalidRequest,
-                            message: "clients may only send IPC request frames".to_owned(),
-                        }),
+                        payload: IpcMessageKind::Response(IpcResponse::error(
+                            IpcErrorCode::InvalidRequest,
+                            "clients may only send IPC request frames",
+                        )),
                     };
                     if outbound_tx.send(err_env).await.is_err() {
                         break;

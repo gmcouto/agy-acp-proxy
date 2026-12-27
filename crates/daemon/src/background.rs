@@ -24,7 +24,7 @@ use agy_proxy_core::{
 };
 use agy_proxy_quota::{
     DEFAULT_USAGE_PROBE_TIMEOUT, QuotaError, RefreshTrigger, ScheduledProbe, SchedulerPoolInput,
-    TurnStepBaseline, aggregate_pool_usage, classify_rpc_auth_error, classify_step_and_stop_reason,
+    TurnStepBaseline, aggregate_pool_usage, classify_rpc_error, classify_step_and_stop_reason,
     has_regular_oauth_token, inspect_turn_outcome_detailed, is_valid_session_id,
     probe_account_usage, select_due_accounts, snapshot_baseline,
 };
@@ -445,8 +445,11 @@ where
         Err(rpc_err) => {
             if let Some(TurnOutcomeClassification::AccountAuthFailed {
                 subscription_required,
-            }) = classify_rpc_auth_error(i64::from(rpc_err.code), &rpc_err.message)
-            {
+            }) = classify_rpc_error(
+                i64::from(rpc_err.code),
+                &rpc_err.message,
+                rpc_err.data.as_ref(),
+            ) {
                 let new_status = if subscription_required {
                     AuthStatus::SubscriptionRequired
                 } else {
@@ -495,8 +498,11 @@ where
             Err(rpc_err) => {
                 if let Some(TurnOutcomeClassification::AccountAuthFailed {
                     subscription_required,
-                }) = classify_rpc_auth_error(i64::from(rpc_err.code), &rpc_err.message)
-                {
+                }) = classify_rpc_error(
+                    i64::from(rpc_err.code),
+                    &rpc_err.message,
+                    rpc_err.data.as_ref(),
+                ) {
                     let new_status = if subscription_required {
                         AuthStatus::SubscriptionRequired
                     } else {
@@ -1571,7 +1577,7 @@ async fn finalize_account_test_result(
             .and_then(Value::as_str)
             .unwrap_or("Upstream returned prompt error");
         classification = code
-            .and_then(|c| classify_rpc_auth_error(c, msg))
+            .and_then(|c| classify_rpc_error(c, msg, err_val.get("data")))
             .unwrap_or(TurnOutcomeClassification::ProviderError {
                 message: msg.to_owned(),
                 retryable: false,
@@ -1646,6 +1652,9 @@ fn summarize_classification_for_test(
             Some("Upstream rejected thinking signature (INVALID_THINKING_SIGNATURE).".to_owned()),
             None,
         ),
+        TurnOutcomeClassification::BrokenSessionMedia { message } => {
+            (false, Some(message.clone()), None)
+        }
         TurnOutcomeClassification::AccountAuthFailed {
             subscription_required,
         } => {
@@ -1683,14 +1692,14 @@ fn early_failure_outcome(
 }
 
 fn classify_rpc_error_fallback(code: i64, message: &str) -> TurnOutcomeClassification {
-    classify_rpc_auth_error(code, message).unwrap_or(TurnOutcomeClassification::ProviderError {
+    classify_rpc_error(code, message, None).unwrap_or(TurnOutcomeClassification::ProviderError {
         message: message.to_owned(),
         retryable: false,
     })
 }
 
 fn model_rejection_failure(target_model: &str, code: i64, message: &str) -> EarlyTestFailure {
-    let classification = classify_rpc_auth_error(code, message)
+    let classification = classify_rpc_error(code, message, None)
         .unwrap_or(TurnOutcomeClassification::UnentitledModel404);
     EarlyTestFailure {
         error: format!("model '{target_model}' rejected ({code}): {message}"),
@@ -1882,7 +1891,19 @@ pub async fn get_pool_usage(
                                         state.storage.list_active_cooldowns(Utc::now()).await?;
                                 }
                                 Err(QuotaError::UnsupportedVersion(_)) => {
-                                    agy_version = Some("1.5.0".to_owned());
+                                    agy_version = Some("1.5.1".to_owned());
+                                }
+                                Err(QuotaError::QuotaReportingUnsupported(msg)) => {
+                                    let now = Utc::now();
+                                    state
+                                        .quota_scheduler
+                                        .record_probe_outcome(&primary.id, now, None, true)
+                                        .await;
+                                    tracing::info!(
+                                        account_id = %primary.id,
+                                        reason = %msg,
+                                        "account does not report CLI usage limits (managed/enterprise)"
+                                    );
                                 }
                                 Err(QuotaError::AuthRequired {
                                     token_missing: true,
@@ -2382,6 +2403,20 @@ async fn execute_probe_batch(
                         );
                     }
                     Some((account_id, DaemonError::Quota(err)))
+                }
+                Err(QuotaError::QuotaReportingUnsupported(msg)) => {
+                    // Managed/enterprise account does not expose CLI quota limits; record as
+                    // completed without failure backoff so scheduler doesn't retry-storm.
+                    state_clone
+                        .quota_scheduler
+                        .record_probe_outcome(&account_id, now, None, true)
+                        .await;
+                    tracing::info!(
+                        account_id = %account_id,
+                        reason = %msg,
+                        "account does not report CLI usage limits (managed/enterprise)"
+                    );
+                    None
                 }
                 Err(err) => {
                     state_clone

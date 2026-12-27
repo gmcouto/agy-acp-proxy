@@ -43,7 +43,7 @@ pub enum AgyBinarySource {
 pub struct AgyVersionCapabilities {
     /// Parsed semantic version.
     pub version: Version,
-    /// `< 1.5.0` — refused by T3 Code as broken.
+    /// `< 1.5.1` — refused by T3 Code as broken (`model-manifest.json` / `antigravityServesT3Code`).
     pub is_broken: bool,
     /// `>= 1.5.0` — steers an active turn via a follow-up `session/prompt`.
     pub supports_prompt_steering: bool,
@@ -51,6 +51,10 @@ pub struct AgyVersionCapabilities {
     pub antigravity_serves_t3_code: bool,
     /// `>= 1.5.22` — supports `agy usage --json`.
     pub supports_usage_cli: bool,
+    /// `>= 1.5.26` — supports `_meta.antigravity.eagerMcpServers`.
+    pub supports_eager_mcp_servers: bool,
+    /// `>= 1.5.30` — expands leading `~` in user `skills.json` and defaults to unified login tokens.
+    pub expands_skills_config_home: bool,
 }
 
 /// Verified upstream unmodified `agy` / `antigravity` executable metadata.
@@ -199,10 +203,12 @@ pub fn parse_agy_version(raw: &str) -> Option<Version> {
 /// Classifies compatibility capabilities for a parsed upstream `agy` version.
 pub fn classify_agy_version(version: &Version) -> AgyVersionCapabilities {
     AgyVersionCapabilities {
-        is_broken: *version < Version::new(1, 5, 0),
+        is_broken: *version < Version::new(1, 5, 1),
         supports_prompt_steering: *version >= Version::new(1, 5, 0),
         antigravity_serves_t3_code: *version >= Version::new(1, 5, 1),
         supports_usage_cli: *version >= Version::new(1, 5, 22),
+        supports_eager_mcp_servers: *version >= Version::new(1, 5, 26),
+        expands_skills_config_home: *version >= Version::new(1, 5, 30),
         version: version.clone(),
     }
 }
@@ -232,10 +238,63 @@ pub fn check_current_env_not_recursive() -> Result<(), RuntimeError> {
     check_not_recursive_env(pairs)
 }
 
-/// Resolves the unmodified upstream `agy` binary with precedence:
+/// Standard standalone vendor CLI install directories (`t3code/AntigravityInstallation.ts` /
+/// `withVendorCliInstallPath`): `~/.local/bin` on Unix, `%LOCALAPPDATA%\agy\bin` (and
+/// `%USERPROFILE%\AppData\Local\agy\bin`) on Windows.
+pub fn vendor_cli_install_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(local).join("agy").join("bin"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            let fallback = PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("agy")
+                .join("bin");
+            if !dirs.iter().any(|d| paths_equal_platform(d, &fallback)) {
+                dirs.push(fallback);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(home).join(".local").join("bin"));
+        } else if let Ok(home) = etcetera::home_dir() {
+            dirs.push(home.join(".local").join("bin"));
+        }
+    }
+    dirs
+}
+
+/// Appends [`vendor_cli_install_dirs`] to an optional `PATH` string (deduplicated) so standalone
+/// vendor-installed `agy` binaries are discovered even if the caller's `PATH` does not include
+/// `~/.local/bin` or `%LOCALAPPDATA%\agy\bin`.
+pub fn with_vendor_cli_install_path(path_env: Option<&str>) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = path_env
+        .map(|s| std::env::split_paths(s).collect())
+        .unwrap_or_default();
+    for vendor_dir in vendor_cli_install_dirs() {
+        if !dirs.iter().any(|d| paths_equal_platform(d, &vendor_dir)) {
+            dirs.push(vendor_dir);
+        }
+    }
+    if dirs.is_empty() {
+        return path_env.map(str::to_owned);
+    }
+    join_path_env(&dirs)
+        .ok()
+        .or_else(|| path_env.map(str::to_owned))
+}
+
+/// Resolves the unmodified upstream `agy` binary with T3 Code's precedence (`AntigravityInstallation.ts`):
 /// 1. `explicit` configured path/command
-/// 2. T3 Code managed installation under `<t3_state_dir>/tools/antigravity-acp/<platform>-<arch>`
-/// 3. Entries in `path_env` (skipping `<data_dir>/bin`)
+/// 2. Compatible `agy` on `PATH` (including vendor standalone install dirs, skipping `<data_dir>/bin`)
+/// 3. T3 Code managed installation under `<t3_state_dir>/tools/antigravity-acp/<platform>-<arch>`
+/// 4. Fallback to any remaining incompatible/unversioned `PATH` candidate
 ///
 /// Every candidate passes the self-recursion guard (`<data_dir>/bin` exclusion, canonical path
 /// equality, SHA-256 + size equality with `current_exe()`, and `<candidate> --version` probe).
@@ -246,11 +305,12 @@ pub fn resolve_agy_binary(
     path_env: Option<&str>,
 ) -> Result<DiscoveredAgyBinary, RuntimeError> {
     let current_exe = std::env::current_exe().ok();
+    let effective_path = with_vendor_cli_install_path(path_env);
     resolve_agy_binary_with_prober(
         explicit,
         t3_state_dir,
         data_dir,
-        path_env,
+        effective_path.as_deref(),
         current_exe.as_deref(),
         |candidate| probe_candidate_version_sync(candidate, data_dir),
     )
@@ -276,6 +336,24 @@ where
         return resolve_explicit_binary(explicit_path, path_env, &guard_ctx, &mut probe_version);
     }
 
+    // 1. Prefer a compatible PATH candidate (matches T3 Code `AntigravityInstallation.resolve`).
+    let mut path_fallback: Option<DiscoveredAgyBinary> = None;
+    let mut path_err: Option<RuntimeError> = None;
+    if let Some(path_str) = path_env {
+        match resolve_from_path_env(path_str, &guard_ctx, &mut probe_version) {
+            Ok(bin) if bin.capabilities.as_ref().is_some_and(|c| !c.is_broken) => {
+                return Ok(bin);
+            }
+            Ok(bin) => {
+                path_fallback = Some(bin);
+            }
+            Err(err) => {
+                path_err = Some(err);
+            }
+        }
+    }
+
+    // 2. Fall back to T3 Code's managed installation when no compatible PATH candidate was found.
     if let Some(state_dir) = t3_state_dir
         && let Some(managed) =
             try_resolve_t3_managed_binary(state_dir, &guard_ctx, &mut probe_version)?
@@ -283,12 +361,16 @@ where
         return Ok(managed);
     }
 
-    if let Some(path_str) = path_env {
-        return resolve_from_path_env(path_str, &guard_ctx, &mut probe_version);
+    // 3. Fall back to any incompatible/unversioned PATH candidate so diagnostics surface it clearly.
+    if let Some(bin) = path_fallback {
+        return Ok(bin);
+    }
+    if let Some(err) = path_err {
+        return Err(err);
     }
 
     Err(RuntimeError::BinaryNotFound(
-        "no explicit binary, T3 managed installation, or PATH candidates found".to_owned(),
+        "no explicit binary, PATH candidates, or T3 managed installation found".to_owned(),
     ))
 }
 
@@ -538,6 +620,7 @@ where
 
     let mut last_self_recursion: Option<RuntimeError> = None;
     let mut last_invalid: Option<RuntimeError> = None;
+    let mut first_incompatible: Option<DiscoveredAgyBinary> = None;
 
     for dir in std::env::split_paths(path_str) {
         if dir.as_os_str().is_empty() || guard_ctx.is_in_bin_dir(&dir) {
@@ -554,7 +637,14 @@ where
                 guard_ctx,
                 probe_version,
             ) {
-                Ok(bin) => return Ok(bin),
+                Ok(bin) if bin.capabilities.as_ref().is_some_and(|c| !c.is_broken) => {
+                    return Ok(bin);
+                }
+                Ok(bin) => {
+                    if first_incompatible.is_none() {
+                        first_incompatible = Some(bin);
+                    }
+                }
                 Err(err @ RuntimeError::SelfRecursionDetected(_)) => {
                     tracing::warn!(candidate = %candidate.display(), "skipping agy-acp-proxy shim on PATH");
                     last_self_recursion = Some(err);
@@ -567,6 +657,9 @@ where
         }
     }
 
+    if let Some(bin) = first_incompatible {
+        return Ok(bin);
+    }
     if let Some(err) = last_self_recursion {
         return Err(err);
     }
@@ -971,22 +1064,36 @@ mod tests {
         assert!(!v149.supports_usage_cli);
 
         let v150 = classify_agy_version(&Version::new(1, 5, 0));
-        assert!(!v150.is_broken);
+        assert!(v150.is_broken);
         assert!(v150.supports_prompt_steering);
         assert!(!v150.antigravity_serves_t3_code);
         assert!(!v150.supports_usage_cli);
+        assert!(!v150.supports_eager_mcp_servers);
+        assert!(!v150.expands_skills_config_home);
 
         let v151 = classify_agy_version(&Version::new(1, 5, 1));
         assert!(!v151.is_broken);
         assert!(v151.supports_prompt_steering);
         assert!(v151.antigravity_serves_t3_code);
         assert!(!v151.supports_usage_cli);
+        assert!(!v151.supports_eager_mcp_servers);
+        assert!(!v151.expands_skills_config_home);
 
         let v1522 = classify_agy_version(&Version::new(1, 5, 22));
         assert!(!v1522.is_broken);
         assert!(v1522.supports_prompt_steering);
         assert!(v1522.antigravity_serves_t3_code);
         assert!(v1522.supports_usage_cli);
+        assert!(!v1522.supports_eager_mcp_servers);
+        assert!(!v1522.expands_skills_config_home);
+
+        let v1526 = classify_agy_version(&Version::new(1, 5, 26));
+        assert!(v1526.supports_eager_mcp_servers);
+        assert!(!v1526.expands_skills_config_home);
+
+        let v1530 = classify_agy_version(&Version::new(1, 5, 30));
+        assert!(v1530.supports_eager_mcp_servers);
+        assert!(v1530.expands_skills_config_home);
     }
 
     #[test]
@@ -1572,5 +1679,96 @@ mod tests {
         )
         .expect_err("link pointing to current_exe copy must be rejected");
         assert!(matches!(err_self, RuntimeError::SelfRecursionDetected(_)));
+    }
+
+    #[test]
+    fn discovery_prefers_compatible_path_over_t3_managed_and_falls_back_on_broken_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let t3_state = tmp.path().join("t3-state");
+        let path_dir = tmp.path().join("path-bin");
+
+        let release_id = "b".repeat(64);
+        let managed_root = t3_state
+            .join("tools")
+            .join("antigravity-acp")
+            .join(t3_platform_arch_dir());
+        let release_dir = managed_root.join("versions").join(&release_id);
+        let managed_name = if cfg!(windows) {
+            "agy.exe"
+        } else {
+            "antigravity"
+        };
+        let managed_exe = release_dir.join(managed_name);
+        let managed_payload = b"managed-1.5.22-binary";
+        make_executable_file(&managed_exe, managed_payload);
+        fs::write(
+            managed_root.join("active.json"),
+            serde_json::json!({ "releaseId": release_id }).to_string(),
+        )
+        .expect("active.json");
+        fs::write(
+            release_dir.join(".install-complete.json"),
+            serde_json::json!({
+                "releaseId": release_id,
+                "version": "1.5.22",
+                "executable": { "name": managed_name, "bytes": managed_payload.len() }
+            })
+            .to_string(),
+        )
+        .expect(".install-complete.json");
+
+        let path_exe_name = if cfg!(windows) { "agy.exe" } else { "agy" };
+        let path_exe = path_dir.join(path_exe_name);
+        make_executable_file(&path_exe, b"path-agy-binary");
+        let path_env = join_path_env(&[path_dir]).expect("path env");
+
+        // 1. Compatible PATH binary (>= 1.5.1) takes precedence over T3Managed.
+        let resolved_compat = resolve_agy_binary_with_prober(
+            None,
+            Some(&t3_state),
+            &data_dir,
+            Some(&path_env),
+            None,
+            |cand| {
+                let ver = if dunce::canonicalize(cand).ok() == dunce::canonicalize(&path_exe).ok() {
+                    "1.5.30\n"
+                } else {
+                    "1.5.22\n"
+                };
+                Ok(VersionProbeOutput {
+                    success: true,
+                    stdout: ver.to_owned(),
+                    stderr: String::new(),
+                })
+            },
+        )
+        .expect("compatible PATH wins over T3Managed");
+        assert_eq!(resolved_compat.source, AgyBinarySource::Path);
+        assert_eq!(resolved_compat.version, Some(Version::new(1, 5, 30)));
+
+        // 2. Broken PATH binary (1.5.0 < 1.5.1) falls back to T3Managed.
+        let resolved_fallback = resolve_agy_binary_with_prober(
+            None,
+            Some(&t3_state),
+            &data_dir,
+            Some(&path_env),
+            None,
+            |cand| {
+                let ver = if dunce::canonicalize(cand).ok() == dunce::canonicalize(&path_exe).ok() {
+                    "1.5.0\n"
+                } else {
+                    "1.5.22\n"
+                };
+                Ok(VersionProbeOutput {
+                    success: true,
+                    stdout: ver.to_owned(),
+                    stderr: String::new(),
+                })
+            },
+        )
+        .expect("T3Managed wins when PATH binary is broken (< 1.5.1)");
+        assert_eq!(resolved_fallback.source, AgyBinarySource::T3Managed);
+        assert_eq!(resolved_fallback.version, Some(Version::new(1, 5, 22)));
     }
 }

@@ -995,6 +995,7 @@ impl IpcServerHandler for TestDaemonState {
                             .set_account_auth_status(&account_id, status, Some(Utc::now()))
                             .await;
                     }
+                    TurnOutcomeClassification::BrokenSessionMedia { .. } => {}
                 }
                 IpcResponse::Ok
             }
@@ -1154,7 +1155,7 @@ impl TestDaemonState {
 }
 
 fn err_resp(code: IpcErrorCode, message: String) -> IpcResponse {
-    IpcResponse::Error { code, message }
+    IpcResponse::error(code, message)
 }
 
 fn routing_err_to_ipc(err: RoutingError) -> IpcResponse {
@@ -1162,8 +1163,12 @@ fn routing_err_to_ipc(err: RoutingError) -> IpcResponse {
         RoutingError::NoAccountsConfigured | RoutingError::AllAccountsUnauthenticated => {
             err_resp(IpcErrorCode::AllAccountsUnauthenticated, err.to_string())
         }
-        RoutingError::AllAccountsCooledDown { .. } => {
-            err_resp(IpcErrorCode::AllAccountsCooledDown, err.to_string())
+        RoutingError::AllAccountsCooledDown { earliest_reset_at } => {
+            IpcResponse::error_with_reset_at(
+                IpcErrorCode::AllAccountsCooledDown,
+                err.to_string(),
+                earliest_reset_at,
+            )
         }
         RoutingError::NoEntitledAccount { .. } => {
             err_resp(IpcErrorCode::NoEntitledAccount, err.to_string())

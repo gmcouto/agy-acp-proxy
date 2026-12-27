@@ -154,9 +154,10 @@ impl CachedRuntimeConfig {
             }
         }
 
-        if items.is_empty()
-            && let Some(model_opt) = find_model_config_option(fallback_options)
-        {
+        // Also union any unseen models advertised by the live session's `fallback_options` so
+        // newly released upstream models are immediately visible without waiting for a manual
+        // `refresh-models` (`t3code/AntigravityProvider.ts`).
+        if let Some(model_opt) = find_model_config_option(fallback_options) {
             for item in model_opt.select_items() {
                 if seen.insert(item.value.clone()) {
                     items.push(item.clone());
@@ -264,7 +265,15 @@ impl CachedRuntimeConfig {
             });
         }
 
-        Err(format!("Antigravity model '{trimmed}' is unavailable."))
+        // 5. Unlisted model pass-through (`t3code/AntigravityAcpSupport.ts` `allowUnlistedValue: true`):
+        //    allow newly added models to reach upstream `agy` authoritatively with `routing_model: None`.
+        Ok(ResolvedModelSelection {
+            display_model: trimmed.to_owned(),
+            routing_model: None,
+            inferred_thought_level: None,
+            thought_level_descriptor: None,
+            is_custom_model: true,
+        })
     }
 
     /// Looks up the `thought_level` descriptor for the currently selected model (handling legacy
@@ -391,11 +400,12 @@ impl CachedRuntimeConfig {
             if let Some(descriptor) = resolved.thought_level_descriptor {
                 if let Some(inferred) = resolved.inferred_thought_level {
                     *state_thought_level = Some(inferred);
-                } else if let Some(prev) = state_thought_level.as_deref()
-                    && descriptor.options.iter().any(|c| c.value == prev)
-                {
-                    // Preserve compatible previously selected thought level across model change.
                 } else {
+                    // Always adopt the target model's authoritative default `thought_level` rather
+                    // than carrying over the previous model's value, so T3 Code catalog probes
+                    // (`AntigravityDriver.publishCatalog` / `AntigravityProvider.ts`) learn each
+                    // model's true default. Clients with a user-selected effort follow immediately
+                    // with an explicit `session/set_config_option("thought_level", ...)`.
                     *state_thought_level = descriptor
                         .current_value
                         .or_else(|| descriptor.options.first().map(|c| c.value.clone()));
@@ -610,7 +620,7 @@ fn synthesized_initialize_response(req: &InitializeRequest, version: &str) -> In
                 "loadSession": true,
                 "promptCapabilities": { "embeddedContext": true, "image": true },
                 "mcpCapabilities": { "http": true, "sse": false },
-                "sessionCapabilities": { "delete": {}, "fork": {}, "list": {}, "resume": {} }
+                "sessionCapabilities": { "close": {}, "delete": {}, "fork": {}, "list": {}, "resume": {} }
             })),
             capabilities: None,
             auth_methods: None,
@@ -624,6 +634,7 @@ fn synthesized_initialize_response(req: &InitializeRequest, version: &str) -> In
             agent_capabilities: None,
             capabilities: Some(json!({
                 "session": {
+                    "close": {},
                     "delete": {},
                     "fork": {},
                     "list": {},
@@ -1099,5 +1110,112 @@ mod tests {
                 .is_none(),
             "model-less fallback_options must not leak thought_level onto models without it"
         );
+    }
+
+    #[test]
+    fn deferred_model_switch_adopts_target_default_thought_level_and_allows_unlisted_models() {
+        let mut cfg = sample_runtime_config(None);
+        // Add a second thinking model with overlapping options (`low`, `high`) but default `low`
+        // (whereas `gemini-3.8-flash` defaults to `high`).
+        cfg.catalog.models.push(MergedModelEntry {
+            model_id: "gemini-4-pro".to_owned(),
+            display_name: "Gemini 4 Pro".to_owned(),
+            description: None,
+            is_default: false,
+            is_exclusive: false,
+            entitled_accounts: vec![AccountId::from("acc-1")],
+            thought_level: Some(ThoughtLevelOption {
+                id: "thought_level".to_owned(),
+                name: "Thought Level".to_owned(),
+                description: None,
+                category: Some("thought_level".to_owned()),
+                current_value: Some("low".to_owned()),
+                options: vec![
+                    SelectChoice {
+                        value: "low".to_owned(),
+                        name: "Low".to_owned(),
+                        description: None,
+                        extra: Map::new(),
+                    },
+                    SelectChoice {
+                        value: "high".to_owned(),
+                        name: "High".to_owned(),
+                        description: None,
+                        extra: Map::new(),
+                    },
+                ],
+                extra: Map::new(),
+            }),
+        });
+
+        let mut model = Some("gemini-3.8-flash".to_owned());
+        let mut routing = Some("gemini-3.8-flash".to_owned());
+        let mut thought = Some("high".to_owned());
+        let mut mode = None;
+        let mut extra = Map::new();
+
+        // Switching to `gemini-4-pro` must report its authoritative default `"low"`, NOT carry over
+        // `"high"` from `gemini-3.8-flash` (critical for T3 catalog probes).
+        let req = SetConfigOptionRequest::select(
+            AcpGeneration::Gen1,
+            "00000000-0000-4000-8000-000000000003",
+            "model",
+            "gemini-4-pro",
+        );
+        let resp = cfg
+            .apply_deferred_set_config_option(
+                &req,
+                &[],
+                &mut model,
+                &mut routing,
+                &mut thought,
+                &mut mode,
+                &mut extra,
+                AcpGeneration::Gen1,
+            )
+            .expect("switch to gemini-4-pro");
+        assert_eq!(thought.as_deref(), Some("low"));
+        assert_eq!(
+            find_thought_level_config_option(&resp.config_options)
+                .and_then(|o| o.current_value_str()),
+            Some("low")
+        );
+
+        // Unlisted newly released model passes through (`allowUnlistedValue: true`) with
+        // `routing_model: None`.
+        let unlisted_req = SetConfigOptionRequest::select(
+            AcpGeneration::Gen1,
+            "00000000-0000-4000-8000-000000000003",
+            "model",
+            "gemini-5-preview-unlisted",
+        );
+        let unlisted_resp = cfg
+            .apply_deferred_set_config_option(
+                &unlisted_req,
+                &[],
+                &mut model,
+                &mut routing,
+                &mut thought,
+                &mut mode,
+                &mut extra,
+                AcpGeneration::Gen1,
+            )
+            .expect("unlisted model pass-through");
+        assert_eq!(model.as_deref(), Some("gemini-5-preview-unlisted"));
+        assert_eq!(routing, None);
+        assert!(find_thought_level_config_option(&unlisted_resp.config_options).is_none());
+
+        // Live `fallback_options` unseen model is unioned into `merged_model_select_items`.
+        let live_opts: Vec<SessionConfigOption> = serde_json::from_value(json!([{
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "gemini-live-new",
+            "options": [{ "value": "gemini-live-new", "name": "Gemini Live New" }]
+        }]))
+        .unwrap();
+        let merged = cfg.merged_model_select_items(&live_opts);
+        assert!(merged.iter().any(|m| m.value == "gemini-live-new"));
     }
 }

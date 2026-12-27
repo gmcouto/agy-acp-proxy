@@ -11,8 +11,8 @@ pub use codec::{
     AUTH_REQUIRED, AcpCodecError, AcpReader, AcpWriter, INTERNAL_ERROR, INVALID_PARAMS,
     INVALID_REQUEST, JSONRPC_VERSION, JsonRpcError, JsonRpcId, JsonRpcMessage, JsonRpcNotification,
     JsonRpcRequest, JsonRpcResponse, JsonRpcResponseOutcome, MAX_LINE_BYTES, METHOD_NOT_FOUND,
-    NdjsonCodec, PARSE_ERROR, REQUEST_CANCELLED, RESOURCE_NOT_FOUND, decode_ndjson_line,
-    encode_ndjson_line,
+    NdjsonCodec, PARSE_ERROR, QUOTA_EXCEEDED, REQUEST_CANCELLED, RESOURCE_NOT_FOUND,
+    decode_ndjson_line, encode_ndjson_line,
 };
 pub use id_remap::{
     DOWNSTREAM_AGENT_ID_START, IdRemapError, RequestIdRemapper, ResetMappings, UPSTREAM_ID_MIN,

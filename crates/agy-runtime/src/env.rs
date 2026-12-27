@@ -9,7 +9,7 @@ use agy_proxy_core::{AGY_ACP_PROXY_ACTIVE_ENV, ProxyRuntimeConfig, normalize_pat
 /// isolated files rather than the shared OS keyring (`antigravityAuthSupport.ts`).
 pub const DEFAULT_SSH_CONNECTION: &str = "127.0.0.1 0 127.0.0.1 0";
 
-/// Exact 18 ambient keys stripped case-insensitively by `t3code`'s `antigravityAuthSupport.ts`,
+/// Ambient keys stripped case-insensitively by `t3code`'s `antigravityAuthSupport.ts`,
 /// plus `TMP`, `TEMP`, `TMPDIR`, and `AGY_ACP_PROXY_ACTIVE`.
 const STRIPPED_KEYS_UPPER: &[&str] = &[
     "GEMINI_API_KEY",
@@ -24,6 +24,7 @@ const STRIPPED_KEYS_UPPER: &[&str] = &[
     "AGY_ACP_CCPA_PROJECT",
     "AGY_ACP_ENABLE_OAUTH",
     "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
     "AGY_CLI_DISABLE_AUTO_UPDATE",
     "GEMINI_HOME",
     "BROWSER",
@@ -207,9 +208,24 @@ where
     );
 
     let mut existing_ssh_connection: Option<String> = None;
+    let mut existing_real_home: Option<String> = None;
+    let mut existing_mise_config_dir: Option<String> = None;
+    let mut existing_mise_data_dir: Option<String> = None;
+    let mut existing_xdg_config_home: Option<String> = None;
+    let mut existing_xdg_data_home: Option<String> = None;
     for (k, v) in &raw_pairs {
         if k.eq_ignore_ascii_case("SSH_CONNECTION") && !v.trim().is_empty() {
             existing_ssh_connection = Some(v.clone());
+        } else if !is_windows && k == "HOME" && !v.trim().is_empty() {
+            existing_real_home = Some(v.clone());
+        } else if !is_windows && k == "MISE_CONFIG_DIR" && !v.trim().is_empty() {
+            existing_mise_config_dir = Some(v.clone());
+        } else if !is_windows && k == "MISE_DATA_DIR" && !v.trim().is_empty() {
+            existing_mise_data_dir = Some(v.clone());
+        } else if !is_windows && k == "XDG_CONFIG_HOME" && !v.trim().is_empty() {
+            existing_xdg_config_home = Some(v.clone());
+        } else if !is_windows && k == "XDG_DATA_HOME" && !v.trim().is_empty() {
+            existing_xdg_data_home = Some(v.clone());
         }
     }
 
@@ -289,6 +305,10 @@ where
     out.insert("TMPDIR".to_owned(), temp_dir);
 
     out.insert("AGY_ACP_FORCE_FILE_STORAGE".to_owned(), "1".to_owned());
+    out.insert(
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_owned(),
+        "1".to_owned(),
+    );
     out.insert("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "true".to_owned());
     out.insert(AGY_ACP_PROXY_ACTIVE_ENV.to_owned(), "1".to_owned());
 
@@ -306,6 +326,20 @@ where
             out.insert("SSH_CONNECTION".to_owned(), ssh);
             out.insert("HOME".to_owned(), clean_home.clone());
             out.insert("USERPROFILE".to_owned(), clean_home);
+            // Anchor mise directories to the real HOME before overriding HOME to usage_home,
+            // preventing `mise`-managed `agy` shims from failing (`antigravityAuthSupport.ts`).
+            if !is_windows && let Some(real_home) = existing_real_home {
+                if existing_mise_config_dir.is_none() {
+                    let config_root =
+                        existing_xdg_config_home.unwrap_or_else(|| format!("{real_home}/.config"));
+                    out.insert("MISE_CONFIG_DIR".to_owned(), format!("{config_root}/mise"));
+                }
+                if existing_mise_data_dir.is_none() {
+                    let data_root = existing_xdg_data_home
+                        .unwrap_or_else(|| format!("{real_home}/.local/share"));
+                    out.insert("MISE_DATA_DIR".to_owned(), format!("{data_root}/mise"));
+                }
+            }
         }
         EnvMode::VersionProbe { .. } => {}
     }
@@ -892,5 +926,109 @@ mod tests {
         assert!(!env.contains_key("HTTPS_PROXY"));
         assert!(!env.contains_key("all_proxy"));
         assert!(!env.contains_key("no_proxy"));
+    }
+
+    #[test]
+    fn forces_cli_file_token_storage_and_anchors_unix_mise_dirs_for_usage_mode() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let gemini_home = tmp.path().join("acct-1");
+        let usage_home = tmp.path().join("usage-home");
+        let isolated_tmp = tmp.path().join("tmp-1");
+
+        // 1. Ambient AGY_CLI_FORCE_FILE_TOKEN_STORAGE is stripped case-insensitively and set to "1".
+        let base_acp = vec![
+            (
+                "agy_cli_force_file_token_storage".to_owned(),
+                "0".to_owned(),
+            ),
+            ("HOME".to_owned(), "/home/alice".to_owned()),
+        ];
+        let env_acp = build_spawn_env_for_platform(
+            base_acp.clone(),
+            EnvMode::Acp {
+                gemini_home: &gemini_home,
+                temp_dir: &isolated_tmp,
+            },
+            None,
+            true,
+            false,
+            |_| false,
+        );
+        assert_eq!(
+            env_acp
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!env_acp.contains_key("agy_cli_force_file_token_storage"));
+
+        let env_login = build_spawn_env_for_platform(
+            base_acp,
+            EnvMode::Login {
+                gemini_home: &gemini_home,
+                temp_dir: &isolated_tmp,
+            },
+            None,
+            true,
+            false,
+            |_| false,
+        );
+        assert_eq!(
+            env_login
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // 2. Unix EnvMode::Usage anchors MISE_CONFIG_DIR / MISE_DATA_DIR to real HOME (and XDG_*).
+        let env_usage_default = build_spawn_env_for_platform(
+            vec![("HOME".to_owned(), "/home/alice".to_owned())],
+            EnvMode::Usage {
+                usage_home: &usage_home,
+                temp_dir: &isolated_tmp,
+            },
+            None,
+            true,
+            false,
+            |_| false,
+        );
+        assert_eq!(
+            env_usage_default
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env_usage_default.get("MISE_CONFIG_DIR").map(String::as_str),
+            Some("/home/alice/.config/mise")
+        );
+        assert_eq!(
+            env_usage_default.get("MISE_DATA_DIR").map(String::as_str),
+            Some("/home/alice/.local/share/mise")
+        );
+
+        let env_usage_xdg = build_spawn_env_for_platform(
+            vec![
+                ("HOME".to_owned(), "/home/alice".to_owned()),
+                ("XDG_CONFIG_HOME".to_owned(), "/custom/cfg".to_owned()),
+                ("MISE_DATA_DIR".to_owned(), "/explicit/mise-data".to_owned()),
+            ],
+            EnvMode::Usage {
+                usage_home: &usage_home,
+                temp_dir: &isolated_tmp,
+            },
+            None,
+            false,
+            false,
+            |_| false,
+        );
+        assert_eq!(
+            env_usage_xdg.get("MISE_CONFIG_DIR").map(String::as_str),
+            Some("/custom/cfg/mise")
+        );
+        assert_eq!(
+            env_usage_xdg.get("MISE_DATA_DIR").map(String::as_str),
+            Some("/explicit/mise-data")
+        );
     }
 }
